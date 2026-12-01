@@ -85,10 +85,10 @@ impl AppConfig {
     pub fn config_path() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                return dir.join("course-dubber.config.json");
+                return dir.join("video-dubber.config.json");
             }
         }
-        PathBuf::from("course-dubber.config.json")
+        PathBuf::from("video-dubber.config.json")
     }
 
     pub fn load_file_only() -> Self {

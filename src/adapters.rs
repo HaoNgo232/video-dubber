@@ -68,7 +68,7 @@ impl Translator for HttpTranslator {
             .collect();
 
         let prompt = format!(
-            "Translate the following course subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing (keep technical terms like Facebook Ads, Meta Business Suite, Pixel, Lookalike, Funnel clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.\n\n{}",
+            "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing (keep domain-specific and technical terms clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.\n\n{}",
             cues.len(),
             serde_json::to_string(&batch_input).unwrap()
         );

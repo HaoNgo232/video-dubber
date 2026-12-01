@@ -1,13 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use clap::Parser;
-use course_dubber::adapters::{
+use video_dubber::adapters::{
     check_environment, fetch_ninerouter_models, launch_vlc, open_folder_in_explorer, scan_course,
     FfmpegAudioProcessor, HttpTranslator, HttpTtsEngine,
 };
-use course_dubber::cli::{run_cli_with_engine, CliArgs};
-use course_dubber::engine::DubEngine;
-use course_dubber::seams::{AppConfig, CourseEvent, LessonItem, LessonStage};
+use video_dubber::cli::{run_cli_with_engine, CliArgs};
+use video_dubber::engine::DubEngine;
+use video_dubber::seams::{AppConfig, CourseEvent, LessonItem, LessonStage};
 use slint::{Model, ModelRc, SharedString, VecModel};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -149,7 +149,7 @@ fn perform_scan(ui: &AppWindow, lessons_state: &Arc<Mutex<Vec<LessonItem>>>) {
     let cfg = read_cfg_from_ui_no_save(ui);
     if cfg.input_dir.trim().is_empty() {
         refresh_visible_lessons(ui, &[], &HashMap::new());
-        ui.set_status_text(SharedString::from("Chọn thư mục khóa học để tự động quét bài học."));
+        ui.set_status_text(SharedString::from("Chọn thư mục video để tự động quét."));
         ui.set_progress(0.0);
         *lessons_state.lock().unwrap() = Vec::new();
         return;
@@ -162,7 +162,7 @@ fn perform_scan(ui: &AppWindow, lessons_state: &Arc<Mutex<Vec<LessonItem>>>) {
     let done_count = items.iter().filter(|i| i.has_srt_vi && i.has_audio_vi).count();
     refresh_visible_lessons(ui, &items, &HashMap::new());
     ui.set_status_text(SharedString::from(format!(
-        "Tìm thấy {} bài học ({} đã hoàn tất).",
+        "Tìm thấy {} video ({} đã hoàn tất).",
         count, done_count
     )));
     ui.set_progress(if count > 0 { done_count as f32 / count as f32 } else { 0.0 });
@@ -175,7 +175,7 @@ fn append_log(ui: &AppWindow, line: &str) {
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(dir.join("course-dubber.log"))
+                .open(dir.join("video-dubber.log"))
             {
                 use std::io::Write;
                 let _ = writeln!(f, "{}", line);
@@ -389,7 +389,7 @@ fn main() {
         ui.on_open_log_file(move || {
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(dir) = exe.parent() {
-                    let log_path = dir.join("course-dubber.log");
+                    let log_path = dir.join("video-dubber.log");
                     if !log_path.exists() {
                         let _ = std::fs::write(&log_path, "");
                     }

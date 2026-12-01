@@ -9,7 +9,7 @@ export struct LessonRow {
 }
 
 export component AppWindow inherits Window {
-    title: "Course Dubber — Dịch & Lồng tiếng Khóa học";
+    title: "Video Dubber — Dịch & Lồng tiếng Video";
     icon: @image-url("../assets/icon.png");
     preferred-width: 1120px;
     preferred-height: 760px;
@@ -39,7 +39,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-running: false;
     in-out property <bool> is-stopping: false;
     in-out property <float> progress: 0.0;
-    in-out property <string> status-text: "Chọn thư mục khóa học để tự động quét bài học.";
+    in-out property <string> status-text: "Chọn thư mục video để tự động quét.";
     in-out property <string> detail-text: "";
     in-out property <string> log-text: "";
 
@@ -80,7 +80,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 6px;
                     if root.sidebar-expanded : Text {
-                        text: "Course Dubber";
+                        text: "Video Dubber";
                         color: #E6ECEF;
                         font-size: 14px;
                         font-weight: 700;
@@ -111,7 +111,7 @@ export component AppWindow inherits Window {
                         padding-right: 10px;
                         spacing: 8px;
                         Text {
-                            text: root.sidebar-expanded ? "▶  Bài học" : "▶";
+                            text: root.sidebar-expanded ? "▶  Danh sách" : "▶";
                             color: root.active-tab == 0 ? #E6ECEF : #8A9BA3;
                             font-size: 13.5px;
                             font-weight: root.active-tab == 0 ? 600 : 400;
@@ -249,7 +249,7 @@ export component AppWindow inherits Window {
                         alignment: stretch;
 
                         Text {
-                            text: "Khóa học:";
+                            text: "Thư mục:";
                             color: #8A9BA3;
                             font-size: 13.5px;
                             vertical-alignment: center;
@@ -631,7 +631,7 @@ export component AppWindow inherits Window {
                             Button {
                                 height: 36px;
                                 width: 150px;
-                                text: "Quay lại Bài học";
+                                text: "Quay lại Danh sách";
                                 primary: true;
                                 clicked => { root.active-tab = 0; }
                             }

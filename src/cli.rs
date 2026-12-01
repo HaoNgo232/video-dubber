@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 #[derive(Parser, Debug)]
-#[command(name = "course-dubber", about = "Translate & dub course videos via 9Router + TTS")]
+#[command(name = "video-dubber", about = "Translate & dub videos via 9Router + TTS")]
 pub struct CliArgs {
     /// Run in headless CLI mode instead of opening the Slint GUI
     #[arg(long)]

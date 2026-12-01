@@ -1,9 +1,9 @@
-use course_dubber::adapters::{check_environment, scan_course};
-use course_dubber::seams::AppConfig;
-use course_dubber::engine::{
+use video_dubber::adapters::{check_environment, scan_course};
+use video_dubber::seams::AppConfig;
+use video_dubber::engine::{
     apply_edge_fade, compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence,
 };
-use course_dubber::srt::{
+use video_dubber::srt::{
     format_timestamp_ms, parse_srt_file, parse_timestamp_ms, write_srt_file, SrtEntry,
 };
 use std::fs;
@@ -20,7 +20,7 @@ impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("course_dubber_test_{}_{}_{}", prefix, pid, id));
+        let path = std::env::temp_dir().join(format!("video_dubber_test_{}_{}_{}", prefix, pid, id));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("failed to create temp test dir");
         Self { path }

@@ -1,9 +1,9 @@
-use course_dubber::cli::{run_cli_with_engine, CliArgs};
-use course_dubber::engine::{DubEngine, FALLBACK_TTS_MODEL, SAMPLE_RATE};
-use course_dubber::seams::{
+use video_dubber::cli::{run_cli_with_engine, CliArgs};
+use video_dubber::engine::{DubEngine, FALLBACK_TTS_MODEL, SAMPLE_RATE};
+use video_dubber::seams::{
     AppConfig, AudioProcessor, HttpError, LessonItem, Translator, TtsEngine,
 };
-use course_dubber::srt::{parse_srt_file, SrtEntry};
+use video_dubber::srt::{parse_srt_file, SrtEntry};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,7 +19,7 @@ impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "course_dubber_faults_{}_{}_{}",
+            "video_dubber_faults_{}_{}_{}",
             prefix,
             std::process::id(),
             id

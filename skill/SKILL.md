@@ -1,20 +1,20 @@
 ---
-name: course-dubber
+name: video-dubber
 description: >
   Translate course subtitles (.srt) into Vietnamese via 9Router (OpenCode Go / LLM) and synthesize
   timestamp-synced Vietnamese voiceover (.vi.m4a + .vi.srt) via 9Router TTS (Edge TTS / Google TTS) or VieNeu-TTS.
   Includes a Rust + Slint desktop GUI with one-click VLC playback (video + dubbed audio + Vietnamese subtitles) and a headless CLI mode for agents.
 ---
 
-# Course Dubber
+# Video Dubber
 
-- **Source & Releases**: `D:\Projects\course-dubber` (`https://github.com/HaoNgo232/course-dubber/releases`)
-- **Binary location**: `D:\Projects\course-dubber\target\release\course-dubber.exe` (or downloaded `course-dubber.exe` from GitHub Releases)
+- **Source & Releases**: `D:\Projects\video-dubber` (`https://github.com/HaoNgo232/video-dubber/releases`)
+- **Binary location**: `D:\Projects\video-dubber\target\release\video-dubber.exe` (or downloaded `video-dubber.exe` from GitHub Releases)
 
 ## 1. Headless CLI Mode (Recommended for Agents)
 
 ```powershell
-D:\Projects\course-dubber\target\release\course-dubber.exe --cli `
+D:\Projects\video-dubber\target\release\video-dubber.exe --cli `
   --input "d:\udemy\facebookmarketingsystem" `
   --output "d:\udemy\output_vi" `
   --url "http://localhost:20128" `
@@ -38,9 +38,9 @@ Useful flags:
 ## 2. GUI Mode (Slint Desktop App)
 
 ```powershell
-Start-Process D:\Projects\course-dubber\target\release\course-dubber.exe
+Start-Process D:\Projects\video-dubber\target\release\video-dubber.exe
 ```
 
 Features:
-- **3-tab collapsible Navigation Sidebar**: `Bài học` (auto-scans on startup/folder pick, granular stage statuses), `Cài đặt` (dynamic 9Router `/v1/models`, voice presets, environment preflight check), `Nhật ký` (copyable logs + `course-dubber.log`).
+- **3-tab collapsible Navigation Sidebar**: `Bài học` (auto-scans on startup/folder pick, granular stage statuses), `Cài đặt` (dynamic 9Router `/v1/models`, voice presets, environment preflight check), `Nhật ký` (copyable logs + `video-dubber.log`).
 - **One-click VLC playback**: `▶ Mở VLC` loads video + `.vi.m4a` + `.vi.srt` (`--no-sub-autodetect-file`).

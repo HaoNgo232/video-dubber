@@ -1,13 +1,13 @@
-use course_dubber::adapters::{scan_course, HttpTranslator};
-use course_dubber::engine::{
+use video_dubber::adapters::{scan_course, HttpTranslator};
+use video_dubber::engine::{
     compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence, DubEngine,
     FALLBACK_TTS_MODEL,
 };
-use course_dubber::seams::{
+use video_dubber::seams::{
     AppConfig, AudioProcessor, CourseEvent, HttpError, LessonItem, LessonStage, Translator,
     TtsEngine,
 };
-use course_dubber::srt::{parse_srt_file, SrtEntry};
+use video_dubber::srt::{parse_srt_file, SrtEntry};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -26,7 +26,7 @@ impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "course_dubber_reg_{}_{}_{}",
+            "video_dubber_reg_{}_{}_{}",
             prefix,
             std::process::id(),
             id
@@ -828,7 +828,7 @@ fn resilience_4_translator_disables_reasoning_and_falls_back_on_400() {
 
 #[test]
 fn resilience_5_sanitize_tts_text_escapes_xml_special_chars() {
-    let cleaned = course_dubber::engine::sanitize_tts_text("Bấm vào mục Hỏi & Đáp (Q&A) <test>.");
+    let cleaned = video_dubber::engine::sanitize_tts_text("Bấm vào mục Hỏi & Đáp (Q&A) <test>.");
     assert!(!cleaned.contains('&'));
     assert!(!cleaned.contains('<'));
     assert!(!cleaned.contains('>'));

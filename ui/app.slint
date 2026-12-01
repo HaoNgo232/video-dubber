@@ -37,6 +37,7 @@ export component AppWindow inherits Window {
     in-out property <[LessonRow]> visible-lessons: [];
     in-out property <int> error-count: 0;
     in-out property <bool> is-running: false;
+    in-out property <bool> is-stopping: false;
     in-out property <float> progress: 0.0;
     in-out property <string> status-text: "Chọn thư mục khóa học để tự động quét bài học.";
     in-out property <string> detail-text: "";
@@ -289,7 +290,8 @@ export component AppWindow inherits Window {
                         clicked => { root.retry-errors-clicked(); }
                     }
                     if root.is-running : Button {
-                        text: "Dừng";
+                        text: root.is-stopping ? "Đang dừng..." : "Dừng";
+                        enabled: !root.is-stopping;
                         clicked => { root.stop-clicked(); }
                     }
 
@@ -395,14 +397,16 @@ export component AppWindow inherits Window {
                                             y: (parent.height - self.height) / 2;
                                             background: row.status-kind == 2 ? #2A9D8F :
                                                         row.status-kind == 3 ? #EF4444 :
+                                                        row.status-kind == 4 ? #F59E0B :
                                                         row.status-kind == 1 ? #38BDF8 : #64748B;
                                         }
                                         Text {
                                             text: row.status;
                                             color: row.status-kind == 3 ? #FCA5A5 :
+                                                   row.status-kind == 4 ? #FCD34D :
                                                    row.status-kind == 1 ? #7DD3FC : #8A9BA3;
                                             font-size: 12px;
-                                            font-weight: row.status-kind == 1 || row.status-kind == 3 ? 600 : 400;
+                                            font-weight: row.status-kind == 1 || row.status-kind == 3 || row.status-kind == 4 ? 600 : 400;
                                             vertical-alignment: center;
                                         }
                                     }
@@ -447,9 +451,10 @@ export component AppWindow inherits Window {
 
                 ScrollView {
                     VerticalLayout {
-                        padding: 20px;
-                        spacing: 16px;
-                        max-width: 680px;
+                        padding: 24px;
+                        spacing: 18px;
+                        alignment: start;
+                        max-width: 720px;
 
                         Text {
                             text: "Cài đặt hệ thống";
@@ -458,121 +463,174 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                         }
 
-                        HorizontalLayout {
-                            spacing: 14px;
+                        // Section 1: 9Router Connection
+                        Rectangle {
+                            background: #0D1518;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: #1E2D35;
                             VerticalLayout {
-                                spacing: 6px;
-                                horizontal-stretch: 1;
-                                Text { text: "9Router URL"; color: #8A9BA3; font-size: 12px; }
-                                LineEdit { text <=> root.ninerouter-url; enabled: !root.is-running; }
-                            }
-                            VerticalLayout {
-                                spacing: 6px;
-                                horizontal-stretch: 1;
-                                Text { text: "9Router API Key (tự nhận NINEROUTER_KEY)"; color: #8A9BA3; font-size: 12px; }
-                                LineEdit {
-                                    text <=> root.ninerouter-key;
-                                    input-type: password;
-                                    placeholder-text: "Nhập API key...";
-                                    enabled: !root.is-running;
-                                }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 14px;
-                            VerticalLayout {
-                                spacing: 6px;
-                                horizontal-stretch: 1;
-                                Text { text: "Giọng đọc (TTS)"; color: #8A9BA3; font-size: 12px; }
-                                ComboBox {
-                                    enabled: !root.is-running;
-                                    current-index <=> root.voice-preset-idx;
-                                    model: [
-                                        "Giọng Nam (Edge TTS - Khuyên dùng)",
-                                        "Giọng Nữ (Edge TTS)",
-                                        "Google TTS (Nhanh, dễ 429)",
-                                        "VieNeu-TTS (Offline Docker)",
-                                        "Tùy chỉnh..."
-                                    ];
-                                    selected(val) => { root.voice-preset-changed(self.current-index); }
-                                }
-                                if root.voice-preset-idx == 4 : LineEdit {
-                                    text <=> root.tts-model;
-                                    enabled: !root.is-running;
-                                    placeholder-text: "vd: edge-tts/vi-VN-NamMinhNeural";
-                                }
-                                if root.voice-preset-idx == 3 : VerticalLayout {
-                                    spacing: 4px;
-                                    Text { text: "VieNeu-TTS URL"; color: #8A9BA3; font-size: 12px; }
-                                    LineEdit {
-                                        text <=> root.vieneu-url;
-                                        enabled: !root.is-running;
-                                        placeholder-text: "http://localhost:8000";
-                                    }
-                                }
-                            }
-
-                            VerticalLayout {
-                                spacing: 6px;
-                                horizontal-stretch: 1;
-                                Text { text: "Model dịch (9Router - tất cả provider)"; color: #8A9BA3; font-size: 12px; }
+                                padding: 14px;
+                                spacing: 12px;
+                                Text { text: "1. Kết nối 9Router"; color: #2A9D8F; font-size: 13.5px; font-weight: 600; }
                                 HorizontalLayout {
-                                    spacing: 8px;
-                                    ComboBox {
-                                        enabled: !root.is-running;
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        spacing: 6px;
                                         horizontal-stretch: 1;
-                                        current-index <=> root.chat-preset-idx;
-                                        model: root.chat-models;
-                                        selected(val) => { root.chat-preset-changed(self.current-index); }
+                                        Text { text: "9Router URL"; color: #8A9BA3; font-size: 12px; }
+                                        LineEdit { height: 36px; text <=> root.ninerouter-url; enabled: !root.is-running; }
                                     }
-                                    Button {
-                                        text: "Tải lại";
-                                        enabled: !root.is-running;
-                                        clicked => { root.refresh-models-clicked(); }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        horizontal-stretch: 1;
+                                        Text { text: "9Router API Key (tự nhận NINEROUTER_KEY)"; color: #8A9BA3; font-size: 12px; }
+                                        LineEdit {
+                                            height: 36px;
+                                            text <=> root.ninerouter-key;
+                                            input-type: password;
+                                            placeholder-text: "Nhập API key...";
+                                            enabled: !root.is-running;
+                                        }
                                     }
-                                }
-                                if root.chat-preset-idx >= root.chat-models.length - 1 : LineEdit {
-                                    text <=> root.chat-model;
-                                    enabled: !root.is-running;
-                                    placeholder-text: "vd: claude-go, ocg/deepseek-v4.1-flash...";
                                 }
                             }
                         }
 
-                        HorizontalLayout {
-                            spacing: 14px;
+                        // Section 2: Voice & Translation Models
+                        Rectangle {
+                            background: #0D1518;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: #1E2D35;
                             VerticalLayout {
-                                spacing: 6px;
-                                width: 220px;
-                                Text { text: "Số bài chạy song song"; color: #8A9BA3; font-size: 12px; }
-                                ComboBox {
-                                    enabled: !root.is-running;
-                                    current-index <=> root.jobs-preset-idx;
-                                    model: ["1 (Tuần tự)", "2 luồng", "3 luồng (Khuyên dùng)", "4 luồng", "6 luồng"];
+                                padding: 14px;
+                                spacing: 12px;
+                                Text { text: "2. Giọng đọc & Model dịch"; color: #2A9D8F; font-size: 13.5px; font-weight: 600; }
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    alignment: stretch;
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        horizontal-stretch: 1;
+                                        Text { text: "Giọng đọc (TTS)"; color: #8A9BA3; font-size: 12px; }
+                                        ComboBox {
+                                            height: 36px;
+                                            enabled: !root.is-running;
+                                            current-index <=> root.voice-preset-idx;
+                                            model: [
+                                                "Giọng Nam (Edge TTS - Khuyên dùng)",
+                                                "Giọng Nữ (Edge TTS)",
+                                                "Google TTS (Nhanh, dễ 429)",
+                                                "VieNeu-TTS (Offline Docker)",
+                                                "Tùy chỉnh..."
+                                            ];
+                                            selected(val) => { root.voice-preset-changed(self.current-index); }
+                                        }
+                                        if root.voice-preset-idx == 4 : LineEdit {
+                                            height: 36px;
+                                            text <=> root.tts-model;
+                                            enabled: !root.is-running;
+                                            placeholder-text: "vd: edge-tts/vi-VN-NamMinhNeural";
+                                        }
+                                        if root.voice-preset-idx == 3 : VerticalLayout {
+                                            spacing: 4px;
+                                            Text { text: "VieNeu-TTS URL"; color: #8A9BA3; font-size: 12px; }
+                                            LineEdit {
+                                                height: 36px;
+                                                text <=> root.vieneu-url;
+                                                enabled: !root.is-running;
+                                                placeholder-text: "http://localhost:8000";
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        horizontal-stretch: 1;
+                                        Text { text: "Model dịch (9Router - tất cả provider)"; color: #8A9BA3; font-size: 12px; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            ComboBox {
+                                                height: 36px;
+                                                enabled: !root.is-running;
+                                                horizontal-stretch: 1;
+                                                current-index <=> root.chat-preset-idx;
+                                                model: root.chat-models;
+                                                selected(val) => { root.chat-preset-changed(self.current-index); }
+                                            }
+                                            Button {
+                                                height: 36px;
+                                                width: 76px;
+                                                text: "Tải lại";
+                                                enabled: !root.is-running;
+                                                clicked => { root.refresh-models-clicked(); }
+                                            }
+                                        }
+                                        if root.chat-preset-idx >= root.chat-models.length - 1 : LineEdit {
+                                            height: 36px;
+                                            text <=> root.chat-model;
+                                            enabled: !root.is-running;
+                                            placeholder-text: "vd: claude-go, ocg/deepseek-v4.1-flash...";
+                                        }
+                                    }
                                 }
                             }
+                        }
+
+                        // Section 3: Concurrency & Output Folder
+                        Rectangle {
+                            background: #0D1518;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: #1E2D35;
                             VerticalLayout {
-                                spacing: 6px;
-                                horizontal-stretch: 1;
-                                Text { text: "Thư mục xuất (.vi.srt & .vi.m4a)"; color: #8A9BA3; font-size: 12px; }
+                                padding: 14px;
+                                spacing: 12px;
+                                Text { text: "3. Hiệu năng & Thư mục xuất"; color: #2A9D8F; font-size: 13.5px; font-weight: 600; }
                                 HorizontalLayout {
-                                    spacing: 8px;
-                                    LineEdit { text <=> root.output-dir; enabled: !root.is-running; horizontal-stretch: 1; }
-                                    Button { text: "Chọn..."; enabled: !root.is-running; clicked => { root.browse-output(); } }
-                                    Button { text: "Mở thư mục"; clicked => { root.open-output-folder(); } }
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        width: 220px;
+                                        Text { text: "Số luồng xử lý song song"; color: #8A9BA3; font-size: 12px; }
+                                        ComboBox {
+                                            height: 36px;
+                                            enabled: !root.is-running;
+                                            current-index <=> root.jobs-preset-idx;
+                                            model: ["1 (Tuần tự)", "2 luồng", "3 luồng (Khuyên dùng)", "4 luồng", "5 luồng", "6 luồng", "7 luồng", "8 luồng"];
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        horizontal-stretch: 1;
+                                        Text { text: "Thư mục xuất (.vi.srt & .vi.m4a)"; color: #8A9BA3; font-size: 12px; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            LineEdit { height: 36px; text <=> root.output-dir; enabled: !root.is-running; horizontal-stretch: 1; }
+                                            Button { height: 36px; width: 72px; text: "Chọn..."; enabled: !root.is-running; clicked => { root.browse-output(); } }
+                                            Button { height: 36px; width: 96px; text: "Mở thư mục"; clicked => { root.open-output-folder(); } }
+                                        }
+                                    }
                                 }
                             }
                         }
 
                         HorizontalLayout {
                             spacing: 10px;
+                            alignment: start;
                             Button {
+                                height: 36px;
+                                width: 170px;
                                 text: "Kiểm tra môi trường";
                                 enabled: !root.is-running;
                                 clicked => { root.check-env-clicked(); }
                             }
                             Button {
+                                height: 36px;
+                                width: 150px;
                                 text: "Quay lại Bài học";
                                 primary: true;
                                 clicked => { root.active-tab = 0; }

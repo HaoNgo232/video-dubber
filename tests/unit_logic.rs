@@ -314,10 +314,12 @@ fn test_compress_internal_silence() {
 
 #[test]
 fn test_check_environment_warns_when_vieneu_unavailable() {
-    let mut cfg = AppConfig::default();
-    cfg.tts_model = "vieneu-tts".to_string();
-    cfg.vieneu_url = "http://127.0.0.1:59999".to_string();
-    cfg.ninerouter_url = "http://127.0.0.1:59998".to_string();
+    let cfg = AppConfig {
+        tts_model: "vieneu-tts".to_string(),
+        vieneu_url: "http://127.0.0.1:59999".to_string(),
+        ninerouter_url: "http://127.0.0.1:59998".to_string(),
+        ..Default::default()
+    };
 
     let report = check_environment(&cfg);
     assert!(!report.vieneu_ok);

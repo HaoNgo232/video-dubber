@@ -168,7 +168,7 @@ fn bug3_trim_pcm_silence_handles_i16_min_without_panic() {
 fn bug3_compress_internal_silence_handles_i16_min_without_panic() {
     let mut samples = vec![0i16; 10_000];
     samples.push(i16::MIN);
-    samples.extend(std::iter::repeat(0i16).take(10_000));
+    samples.extend(std::iter::repeat_n(0i16, 10_000));
 
     let compressed = compress_internal_silence(&samples, 8_000, 48_000);
     assert!(

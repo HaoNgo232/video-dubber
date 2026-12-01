@@ -335,15 +335,14 @@ impl<'a> DubEngine<'a> {
                         "Đã dừng theo yêu cầu".to_string(),
                     ));
                 }
-                if attempt > 0 && self.retry_delay_ms > 0 {
-                    if Self::sleep_cancellable(self.retry_delay_ms * attempt as u64, cancel_flag) {
+                if attempt > 0 && self.retry_delay_ms > 0
+                    && Self::sleep_cancellable(self.retry_delay_ms * attempt as u64, cancel_flag) {
                         return Err((
                             "cancelled".to_string(),
                             translated.len(),
                             "Đã dừng theo yêu cầu".to_string(),
                         ));
                     }
-                }
                 match self.translator.translate_batch(cfg, chunk) {
                     Ok(out) if out.len() == chunk.len() => {
                         batch_out_opt = Some(out);
@@ -613,11 +612,10 @@ impl<'a> DubEngine<'a> {
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err("Đã dừng theo yêu cầu".to_string());
             }
-            if attempt > 0 && self.retry_delay_ms > 0 {
-                if Self::sleep_cancellable(self.retry_delay_ms, cancel_flag) {
+            if attempt > 0 && self.retry_delay_ms > 0
+                && Self::sleep_cancellable(self.retry_delay_ms, cancel_flag) {
                     return Err("Đã dừng theo yêu cầu".to_string());
                 }
-            }
             match self.tts.synthesize(cfg, active_tts_model, text) {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) => {
@@ -645,14 +643,13 @@ impl<'a> DubEngine<'a> {
                 if cancel_flag.load(Ordering::Relaxed) {
                     return Err("Đã dừng theo yêu cầu".to_string());
                 }
-                if attempt > 0 && self.retry_delay_ms > 0 {
-                    if Self::sleep_cancellable(
+                if attempt > 0 && self.retry_delay_ms > 0
+                    && Self::sleep_cancellable(
                         self.retry_delay_ms * (1 << attempt),
                         cancel_flag,
                     ) {
                         return Err("Đã dừng theo yêu cầu".to_string());
                     }
-                }
                 match self.tts.synthesize(cfg, active_tts_model, text) {
                     Ok(bytes) => return Ok(bytes),
                     Err(err) => {
@@ -746,8 +743,7 @@ pub fn compress_internal_silence(samples: &[i16], target_samples: usize, sample_
 pub fn sanitize_tts_text(text: &str) -> String {
     let replaced = text
         .replace('&', " và ")
-        .replace('<', " ")
-        .replace('>', " ");
+        .replace(['<', '>'], " ");
     replaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

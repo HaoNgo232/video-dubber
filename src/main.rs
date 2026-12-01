@@ -2,16 +2,17 @@
 
 use clap::Parser;
 use course_dubber::adapters::{
-    launch_vlc, open_folder_in_explorer, scan_course, FfmpegAudioProcessor, HttpTranslator,
-    HttpTtsEngine,
+    check_environment, fetch_ninerouter_models, launch_vlc, open_folder_in_explorer, scan_course,
+    FfmpegAudioProcessor, HttpTranslator, HttpTtsEngine,
 };
 use course_dubber::cli::{run_cli_with_engine, CliArgs};
 use course_dubber::engine::DubEngine;
 use course_dubber::seams::{AppConfig, LessonItem};
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 slint::include_modules!();
@@ -36,26 +37,47 @@ fn preset_from_voice_model(model: &str) -> i32 {
     }
 }
 
-fn chat_model_from_preset(idx: i32) -> Option<&'static str> {
-    match idx {
-        0 => Some("ocg/deepseek-v4.1-flash"),
-        1 => Some("ocg/mimo-v2.6-flash"),
-        2 => Some("oc/hy4-flash-free"),
-        _ => None,
+fn apply_models_to_ui(ui: &AppWindow, mut models: Vec<String>) {
+    let current = ui.get_chat_model().to_string();
+    if !current.trim().is_empty() && !models.iter().any(|m| m == &current) {
+        models.insert(0, current.clone());
     }
+    models.push("Tùy chỉnh...".to_string());
+
+    let selected_idx = models
+        .iter()
+        .position(|m| m == &current)
+        .unwrap_or_else(|| models.len().saturating_sub(1)) as i32;
+
+    let slint_models: Vec<SharedString> = models.into_iter().map(SharedString::from).collect();
+    ui.set_chat_models(ModelRc::from(Rc::new(VecModel::from(slint_models))));
+    ui.set_chat_preset_idx(selected_idx);
 }
 
-fn preset_from_chat_model(model: &str) -> i32 {
-    match model {
-        "ocg/deepseek-v4.1-flash" => 0,
-        "ocg/mimo-v2.6-flash" => 1,
-        "oc/hy4-flash-free" => 2,
+fn jobs_from_preset(idx: i32) -> usize {
+    match idx {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        3 => 4,
+        4 => 6,
         _ => 3,
     }
 }
 
-fn lesson_status_info(item: &LessonItem, is_running_idx: Option<usize>, idx: usize) -> (&'static str, i32) {
-    if is_running_idx == Some(idx) {
+fn preset_from_jobs(jobs: usize) -> i32 {
+    match jobs {
+        1 => 0,
+        2 => 1,
+        3 => 2,
+        4 => 3,
+        6..=8 => 4,
+        _ => 2,
+    }
+}
+
+fn lesson_status_info(item: &LessonItem, running_set: &HashSet<usize>, idx: usize) -> (&'static str, i32) {
+    if running_set.contains(&idx) {
         ("Đang chạy...", 1)
     } else if item.last_error.is_some() {
         ("Lỗi", 3)
@@ -68,14 +90,14 @@ fn lesson_status_info(item: &LessonItem, is_running_idx: Option<usize>, idx: usi
     }
 }
 
-fn refresh_visible_lessons(ui: &AppWindow, items: &[LessonItem], running_idx: Option<usize>) {
+fn refresh_visible_lessons(ui: &AppWindow, items: &[LessonItem], running_set: &HashSet<usize>) {
     let filter_mode = ui.get_filter_mode();
     let query = ui.get_search_query().to_string().to_lowercase();
     let mut err_count = 0i32;
     let mut rows = Vec::new();
 
     for (idx, it) in items.iter().enumerate() {
-        let (label, kind) = lesson_status_info(it, running_idx, idx);
+        let (label, kind) = lesson_status_info(it, running_set, idx);
         if kind == 3 {
             err_count += 1;
         }
@@ -104,16 +126,39 @@ fn refresh_visible_lessons(ui: &AppWindow, items: &[LessonItem], running_idx: Op
 fn read_cfg_from_ui(ui: &AppWindow) -> AppConfig {
     let mut cfg = AppConfig::load();
     cfg.ninerouter_url = ui.get_ninerouter_url().to_string();
-    let key = ui.get_ninerouter_key().to_string();
-    if !key.trim().is_empty() {
-        cfg.ninerouter_key = key;
-    }
+    cfg.ninerouter_key = ui.get_ninerouter_key().to_string();
+    cfg.vieneu_url = ui.get_vieneu_url().to_string();
     cfg.tts_model = ui.get_tts_model().to_string();
     cfg.chat_model = ui.get_chat_model().to_string();
+    cfg.concurrency = jobs_from_preset(ui.get_jobs_preset_idx());
     cfg.input_dir = ui.get_input_dir().to_string();
     cfg.output_dir = ui.get_output_dir().to_string();
     cfg.save();
     cfg
+}
+
+fn perform_scan(ui: &AppWindow, lessons_state: &Arc<Mutex<Vec<LessonItem>>>) {
+    let cfg = read_cfg_from_ui(ui);
+    if cfg.input_dir.trim().is_empty() {
+        refresh_visible_lessons(ui, &[], &HashSet::new());
+        ui.set_status_text(SharedString::from("Chọn thư mục khóa học để tự động quét bài học."));
+        ui.set_progress(0.0);
+        *lessons_state.lock().unwrap() = Vec::new();
+        return;
+    }
+    let items = scan_course(
+        PathBuf::from(&cfg.input_dir).as_path(),
+        PathBuf::from(&cfg.output_dir).as_path(),
+    );
+    let count = items.len();
+    let done_count = items.iter().filter(|i| i.has_srt_vi && i.has_audio_vi).count();
+    refresh_visible_lessons(ui, &items, &HashSet::new());
+    ui.set_status_text(SharedString::from(format!(
+        "Tìm thấy {} bài học ({} đã hoàn tất).",
+        count, done_count
+    )));
+    ui.set_progress(if count > 0 { done_count as f32 / count as f32 } else { 0.0 });
+    *lessons_state.lock().unwrap() = items;
 }
 
 fn append_log(ui: &AppWindow, line: &str) {
@@ -135,9 +180,14 @@ fn append_log(ui: &AppWindow, line: &str) {
     }
     current.push_str(line);
     if current.len() > 8000 {
-        let trim_at = current.len() - 6000;
+        let mut trim_at = current.len().saturating_sub(6000);
+        while trim_at < current.len() && !current.is_char_boundary(trim_at) {
+            trim_at += 1;
+        }
         if let Some(pos) = current[trim_at..].find('\n') {
             current = current[trim_at + pos + 1..].to_string();
+        } else {
+            current = current[trim_at..].to_string();
         }
     }
     ui.set_log_text(SharedString::from(current));
@@ -158,42 +208,139 @@ fn main() {
     let cfg = AppConfig::load();
     ui.set_ninerouter_url(SharedString::from(cfg.ninerouter_url.as_str()));
     ui.set_ninerouter_key(SharedString::from(cfg.ninerouter_key.as_str()));
+    ui.set_vieneu_url(SharedString::from(cfg.vieneu_url.as_str()));
     ui.set_tts_model(SharedString::from(cfg.tts_model.as_str()));
     ui.set_voice_preset_idx(preset_from_voice_model(&cfg.tts_model));
     ui.set_chat_model(SharedString::from(cfg.chat_model.as_str()));
-    ui.set_chat_preset_idx(preset_from_chat_model(&cfg.chat_model));
+    apply_models_to_ui(&ui, vec![cfg.chat_model.clone()]);
+    ui.set_jobs_preset_idx(preset_from_jobs(cfg.concurrency));
     ui.set_input_dir(SharedString::from(cfg.input_dir.as_str()));
     ui.set_output_dir(SharedString::from(cfg.output_dir.as_str()));
-    ui.set_show_settings(cfg.ninerouter_key.trim().is_empty());
+    if cfg.ninerouter_key.trim().is_empty() {
+        ui.set_active_tab(1);
+    }
 
     let lessons_state: Arc<Mutex<Vec<LessonItem>>> = Arc::new(Mutex::new(Vec::new()));
+    let running_set: Arc<Mutex<HashSet<usize>>> = Arc::new(Mutex::new(HashSet::new()));
     let cancel_flag = Arc::new(AtomicBool::new(false));
+
+    let spawn_fetch_models = {
+        let ui_weak = ui.as_weak();
+        move |url: String, key: String, show_err_in_log: bool| {
+            let ui_w = ui_weak.clone();
+            std::thread::spawn(move || match fetch_ninerouter_models(&url, &key) {
+                Ok(models) => {
+                    let count = models.len();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_w.upgrade() {
+                            apply_models_to_ui(&ui, models);
+                            append_log(&ui, &format!("Đã tải {} model từ 9Router.", count));
+                        }
+                    });
+                }
+                Err(err) => {
+                    if show_err_in_log {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                append_log(&ui, &err);
+                                ui.set_active_tab(2);
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    };
+
+    let spawn_env_check = {
+        let ui_weak = ui.as_weak();
+        move |check_cfg: AppConfig, log_ok: bool| {
+            let ui_w = ui_weak.clone();
+            std::thread::spawn(move || {
+                let report = check_environment(&check_cfg);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        if report.warnings.is_empty() {
+                            ui.set_env_warning(SharedString::from(""));
+                            if log_ok {
+                                append_log(&ui, "Kiểm tra môi trường: Tất cả thành phần (FFmpeg, VLC, 9Router, TTS) đều sẵn sàng.");
+                            }
+                        } else {
+                            let joined = report.warnings.join("\n• ");
+                            let msg = format!("• {}", joined);
+                            ui.set_env_warning(SharedString::from(msg.as_str()));
+                            for w in &report.warnings {
+                                append_log(&ui, &format!("[Cảnh báo môi trường] {}", w));
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    };
+
+    // Auto-scan course on startup + preflight environment check + fetch models
+    perform_scan(&ui, &lessons_state);
+    spawn_env_check(cfg.clone(), false);
+    spawn_fetch_models(cfg.ninerouter_url.clone(), cfg.ninerouter_key.clone(), false);
 
     // Presets
     {
         let ui_weak = ui.as_weak();
+        let spawn_env = spawn_env_check.clone();
         ui.on_voice_preset_changed(move |idx| {
             if let (Some(ui), Some(model)) = (ui_weak.upgrade(), voice_model_from_preset(idx)) {
                 ui.set_tts_model(SharedString::from(model));
+                let updated_cfg = read_cfg_from_ui(&ui);
+                spawn_env(updated_cfg, false);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let spawn_env = spawn_env_check.clone();
+        ui.on_check_env_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let updated_cfg = read_cfg_from_ui(&ui);
+                spawn_env(updated_cfg, true);
             }
         });
     }
     {
         let ui_weak = ui.as_weak();
         ui.on_chat_preset_changed(move |idx| {
-            if let (Some(ui), Some(model)) = (ui_weak.upgrade(), chat_model_from_preset(idx)) {
-                ui.set_chat_model(SharedString::from(model));
+            if let Some(ui) = ui_weak.upgrade() {
+                let models = ui.get_chat_models();
+                let count = models.row_count();
+                if idx >= 0 && (idx as usize) + 1 < count {
+                    if let Some(val) = models.row_data(idx as usize) {
+                        ui.set_chat_model(val);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let spawn_fetch = spawn_fetch_models.clone();
+        ui.on_refresh_models_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let url = ui.get_ninerouter_url().to_string();
+                let key = ui.get_ninerouter_key().to_string();
+                spawn_fetch(url, key, true);
             }
         });
     }
 
-    // Browse folders
+    // Browse folders (auto-scan immediately after selecting folder)
     {
         let ui_weak = ui.as_weak();
+        let lessons_state = lessons_state.clone();
         ui.on_browse_input(move || {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_input_dir(SharedString::from(folder.display().to_string()));
+                    perform_scan(&ui, &lessons_state);
                 }
             }
         });
@@ -215,7 +362,7 @@ fn main() {
                 let dir = PathBuf::from(ui.get_output_dir().to_string());
                 if let Err(e) = open_folder_in_explorer(&dir) {
                     append_log(&ui, &e);
-                    ui.set_show_logs(true);
+                    ui.set_active_tab(2);
                 }
             }
         });
@@ -252,21 +399,9 @@ fn main() {
         let ui_weak = ui.as_weak();
         let lessons_state = lessons_state.clone();
         ui.on_scan_clicked(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let cfg = read_cfg_from_ui(&ui);
-            let items = scan_course(
-                PathBuf::from(&cfg.input_dir).as_path(),
-                PathBuf::from(&cfg.output_dir).as_path(),
-            );
-            let count = items.len();
-            let done_count = items.iter().filter(|i| i.has_srt_vi && i.has_audio_vi).count();
-            refresh_visible_lessons(&ui, &items, None);
-            ui.set_status_text(SharedString::from(format!(
-                "Tìm thấy {} bài học ({} đã hoàn tất).",
-                count, done_count
-            )));
-            ui.set_progress(if count > 0 { done_count as f32 / count as f32 } else { 0.0 });
-            *lessons_state.lock().unwrap() = items;
+            if let Some(ui) = ui_weak.upgrade() {
+                perform_scan(&ui, &lessons_state);
+            }
         });
     }
 
@@ -274,10 +409,12 @@ fn main() {
     {
         let ui_weak = ui.as_weak();
         let lessons_state = lessons_state.clone();
+        let running_set = running_set.clone();
         ui.on_filter_changed(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let guard = lessons_state.lock().unwrap();
-                refresh_visible_lessons(&ui, &guard, None);
+                let rset = running_set.lock().unwrap();
+                refresh_visible_lessons(&ui, &guard, &rset);
             }
         });
     }
@@ -298,6 +435,7 @@ fn main() {
     let spawn_worker = {
         let ui_weak = ui.as_weak();
         let lessons_state = lessons_state.clone();
+        let running_set = running_set.clone();
         let cancel_flag = cancel_flag.clone();
         move |indices: Vec<usize>| {
             if indices.is_empty() {
@@ -310,103 +448,159 @@ fn main() {
 
             let ui_weak_bg = ui_weak.clone();
             let lessons_state_bg = lessons_state.clone();
+            let running_set_bg = running_set.clone();
             let cancel_bg = cancel_flag.clone();
 
             std::thread::spawn(move || {
-                let translator = HttpTranslator::new().expect("HTTP translator init");
-                let tts = HttpTtsEngine::new().expect("HTTP TTS init");
-                let audio = FfmpegAudioProcessor;
-                let engine = DubEngine::new(&translator, &tts, &audio);
-
-                let total = indices.len();
-                for (step, &idx) in indices.iter().enumerate() {
-                    if cancel_bg.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let lesson = {
-                        let guard = lessons_state_bg.lock().unwrap();
-                        guard.get(idx).cloned()
-                    };
-                    let Some(mut lesson) = lesson else { continue };
-
-                    let title = lesson.rel_title.clone();
-                    let ui_w = ui_weak_bg.clone();
-                    let ls_w = lessons_state_bg.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = ui_w.upgrade() {
-                            ui.set_status_text(SharedString::from(format!(
-                                "Đang xử lý ({}/{}): {}",
-                                step + 1,
-                                total,
-                                title
-                            )));
-                            append_log(&ui, &format!("=== {} ===", title));
-                            let guard = ls_w.lock().unwrap();
-                            refresh_visible_lessons(&ui, &guard, Some(idx));
+                struct RunningGuard {
+                    ui_weak: slint::Weak<AppWindow>,
+                    lessons_state: Arc<Mutex<Vec<LessonItem>>>,
+                    running_set: Arc<Mutex<HashSet<usize>>>,
+                    panicked: bool,
+                }
+                impl Drop for RunningGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut rset) = self.running_set.lock() {
+                            rset.clear();
                         }
-                    });
-
-                    let ui_w_log = ui_weak_bg.clone();
-                    let res = engine.process_lesson(&cfg, &lesson, false, &cancel_bg, &mut |msg| {
-                        let m = msg.to_string();
-                        let ui_w2 = ui_w_log.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_w2.upgrade() {
-                                ui.set_detail_text(SharedString::from(m.trim()));
-                                append_log(&ui, &m);
-                            }
-                        });
-                    });
-
-                    if let Some(err) = res.error {
-                        lesson.last_error = Some(err.clone());
-                        if let Some(slot) = lessons_state_bg.lock().unwrap().get_mut(idx) {
-                            *slot = lesson;
-                        }
-                        let ui_w = ui_weak_bg.clone();
-                        let ls_w = lessons_state_bg.clone();
+                        let ui_w = self.ui_weak.clone();
+                        let ls_w = self.lessons_state.clone();
+                        let panicked = self.panicked;
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_w.upgrade() {
-                                append_log(&ui, &format!("  LỖI: {}", err));
-                                ui.set_show_logs(true);
+                                ui.set_is_running(false);
+                                ui.set_status_text(SharedString::from(if panicked {
+                                    "Lỗi nội bộ trong luồng xử lý."
+                                } else {
+                                    "Hoàn thành phiên xử lý."
+                                }));
+                                ui.set_detail_text(SharedString::from(""));
                                 let guard = ls_w.lock().unwrap();
-                                refresh_visible_lessons(&ui, &guard, None);
-                            }
-                        });
-                        if cancel_bg.load(Ordering::Relaxed) {
-                            break;
-                        }
-                    } else {
-                        lesson.has_srt_vi = true;
-                        lesson.has_audio_vi = true;
-                        lesson.last_error = None;
-                        if let Some(slot) = lessons_state_bg.lock().unwrap().get_mut(idx) {
-                            *slot = lesson;
-                        }
-                        let ui_w = ui_weak_bg.clone();
-                        let ls_w = lessons_state_bg.clone();
-                        let prog = (step + 1) as f32 / total.max(1) as f32;
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_w.upgrade() {
-                                ui.set_progress(prog);
-                                let guard = ls_w.lock().unwrap();
-                                refresh_visible_lessons(&ui, &guard, None);
+                                refresh_visible_lessons(&ui, &guard, &HashSet::new());
                             }
                         });
                     }
                 }
 
-                let ui_w = ui_weak_bg.clone();
-                let ls_w = lessons_state_bg.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_w.upgrade() {
-                        ui.set_is_running(false);
-                        ui.set_status_text(SharedString::from("Hoàn thành phiên xử lý."));
-                        ui.set_detail_text(SharedString::from(""));
-                        let guard = ls_w.lock().unwrap();
-                        refresh_visible_lessons(&ui, &guard, None);
+                let mut guard = RunningGuard {
+                    ui_weak: ui_weak_bg.clone(),
+                    lessons_state: lessons_state_bg.clone(),
+                    running_set: running_set_bg.clone(),
+                    panicked: true,
+                };
+
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let translator = HttpTranslator::new().expect("HTTP translator init");
+                    let tts = HttpTtsEngine::new().expect("HTTP TTS init");
+                    let audio = FfmpegAudioProcessor;
+                    let engine = DubEngine::new(&translator, &tts, &audio);
+
+                    let total = indices.len();
+                    let workers = cfg.concurrency.clamp(1, 8).min(total);
+                    let queue = Mutex::new(VecDeque::from(indices));
+                    let running_set = running_set_bg.clone();
+                    let completed_count = Arc::new(AtomicUsize::new(0));
+
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| loop {
+                            if cancel_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx_opt = { queue.lock().unwrap().pop_front() };
+                            let Some(idx) = idx_opt else { break };
+
+                            let lesson = {
+                                let guard = lessons_state_bg.lock().unwrap();
+                                guard.get(idx).cloned()
+                            };
+                            let Some(mut lesson) = lesson else { continue };
+
+                            {
+                                running_set.lock().unwrap().insert(idx);
+                            }
+
+                            let title = lesson.rel_title.clone();
+                            let title_start = title.clone();
+                            let ui_w = ui_weak_bg.clone();
+                            let ls_w = lessons_state_bg.clone();
+                            let rs_w = running_set.clone();
+                            let done_now = completed_count.load(Ordering::Relaxed);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    let active_n = rs_w.lock().unwrap().len();
+                                    ui.set_status_text(SharedString::from(format!(
+                                        "Đang xử lý ({}/{} xong, {} luồng chạy): {}",
+                                        done_now, total, active_n, title_start
+                                    )));
+                                    append_log(&ui, &format!("=== [Start] {} ===", title_start));
+                                    let guard = ls_w.lock().unwrap();
+                                    let rset = rs_w.lock().unwrap();
+                                    refresh_visible_lessons(&ui, &guard, &rset);
+                                }
+                            });
+
+                            let ui_w_log = ui_weak_bg.clone();
+                            let title_for_log = lesson.rel_title.clone();
+                            let res = engine.process_lesson(&cfg, &lesson, false, &cancel_bg, &mut |msg| {
+                                let m = format!("[{}] {}", title_for_log, msg.trim());
+                                let ui_w2 = ui_w_log.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ui) = ui_w2.upgrade() {
+                                        ui.set_detail_text(SharedString::from(m.as_str()));
+                                        append_log(&ui, &m);
+                                    }
+                                });
+                            });
+
+                            {
+                                running_set.lock().unwrap().remove(&idx);
+                            }
+                            let done_after = completed_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            let prog = done_after as f32 / total.max(1) as f32;
+
+                            if let Some(err) = res.error {
+                                lesson.last_error = Some(err.clone());
+                                if let Some(slot) = lessons_state_bg.lock().unwrap().get_mut(idx) {
+                                    *slot = lesson;
+                                }
+                                let ui_w = ui_weak_bg.clone();
+                                let ls_w = lessons_state_bg.clone();
+                                let rs_w = running_set.clone();
+                                let t_err = title.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ui) = ui_w.upgrade() {
+                                        ui.set_progress(prog);
+                                        append_log(&ui, &format!("  LỖI [{}]: {}", t_err, err));
+                                        let guard = ls_w.lock().unwrap();
+                                        let rset = rs_w.lock().unwrap();
+                                        refresh_visible_lessons(&ui, &guard, &rset);
+                                    }
+                                });
+                            } else {
+                                lesson.has_srt_vi = true;
+                                lesson.has_audio_vi = true;
+                                lesson.last_error = None;
+                                if let Some(slot) = lessons_state_bg.lock().unwrap().get_mut(idx) {
+                                    *slot = lesson;
+                                }
+                                let ui_w = ui_weak_bg.clone();
+                                let ls_w = lessons_state_bg.clone();
+                                let rs_w = running_set.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ui) = ui_w.upgrade() {
+                                        ui.set_progress(prog);
+                                        let guard = ls_w.lock().unwrap();
+                                        let rset = rs_w.lock().unwrap();
+                                        refresh_visible_lessons(&ui, &guard, &rset);
+                                    }
+                                });
+                            }
+                        });
                     }
                 });
+                }));
+                guard.panicked = res.is_err();
             });
         }
     };
@@ -454,7 +648,7 @@ fn main() {
                 if let Err(e) = launch_vlc(lesson) {
                     if let Some(ui) = ui_weak.upgrade() {
                         append_log(&ui, &format!("Lỗi mở VLC: {}", e));
-                        ui.set_show_logs(true);
+                        ui.set_active_tab(2);
                     }
                 }
             }

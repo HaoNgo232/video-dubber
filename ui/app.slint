@@ -1,0 +1,365 @@
+import { Button, ComboBox, LineEdit, ListView, ProgressIndicator, TextEdit } from "std-widgets.slint";
+
+export struct LessonRow {
+    source-index: int,
+    title: string,
+    status: string,
+    status-kind: int, // 0=pending, 1=running, 2=done, 3=error
+    has-video: bool,
+}
+
+export component AppWindow inherits Window {
+    title: "Course Dubber — Dịch & Lồng tiếng Khóa học";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 1020px;
+    preferred-height: 740px;
+    background: #0f172a;
+
+    // Config properties
+    in-out property <string> ninerouter-url: "http://localhost:20128";
+    in-out property <string> ninerouter-key: "";
+    in-out property <int> voice-preset-idx: 0;
+    in-out property <string> tts-model: "edge-tts/vi-VN-NamMinhNeural";
+    in-out property <int> chat-preset-idx: 0;
+    in-out property <string> chat-model: "ocg/deepseek-v4.1-flash";
+    in-out property <string> input-dir: "d:\\udemy\\facebookmarketingsystem";
+    in-out property <string> output-dir: "d:\\udemy\\output_vi";
+
+    // UI state
+    in-out property <bool> show-settings: false;
+    in-out property <bool> show-logs: false;
+    in-out property <bool> expand-logs: false;
+    in-out property <int> filter-mode: 0; // 0=All, 1=Pending, 2=Error, 3=Done
+    in-out property <string> search-query: "";
+    in-out property <[LessonRow]> visible-lessons: [];
+    in-out property <int> error-count: 0;
+    in-out property <bool> is-running: false;
+    in-out property <float> progress: 0.0;
+    in-out property <string> status-text: "Sẵn sàng. Bấm 'Quét' để nạp danh sách bài học.";
+    in-out property <string> detail-text: "";
+    in-out property <string> log-text: "";
+
+    callback browse-input();
+    callback browse-output();
+    callback open-output-folder();
+    callback clear-logs();
+    callback open-log-file();
+    callback scan-clicked();
+    callback filter-changed();
+    callback run-all-clicked();
+    callback retry-errors-clicked();
+    callback stop-clicked();
+    callback run-one-clicked(int); // source-index
+    callback open-vlc-clicked(int); // source-index
+    callback voice-preset-changed(int);
+    callback chat-preset-changed(int);
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        // Top Bar: Course Directory + Scan + Settings Toggle
+        Rectangle {
+            background: #1e293b;
+            border-radius: 8px;
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 8px;
+                alignment: stretch;
+
+                Text {
+                    text: "Khóa học:";
+                    color: #94a3b8;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+                LineEdit {
+                    text <=> root.input-dir;
+                    enabled: !root.is-running;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Chọn...";
+                    enabled: !root.is-running;
+                    clicked => { root.browse-input(); }
+                }
+                Button {
+                    text: "Quét";
+                    primary: true;
+                    enabled: !root.is-running;
+                    clicked => { root.scan-clicked(); }
+                }
+                Button {
+                    text: root.show-settings ? "Đóng Cài đặt" : "Cài đặt";
+                    clicked => { root.show-settings = !root.show-settings; }
+                }
+            }
+        }
+
+        // Collapsible Settings Card
+        if root.show-settings : Rectangle {
+            background: #1e293b;
+            border-radius: 8px;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Text { text: "9Router URL"; color: #94a3b8; font-size: 12px; }
+                        LineEdit { text <=> root.ninerouter-url; enabled: !root.is-running; }
+                    }
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Text { text: "9Router API Key (tự nhận NINEROUTER_KEY nếu để trống)"; color: #94a3b8; font-size: 12px; }
+                        LineEdit {
+                            text <=> root.ninerouter-key;
+                            input-type: password;
+                            placeholder-text: "Nhập API key...";
+                            enabled: !root.is-running;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Text { text: "Giọng đọc (TTS)"; color: #94a3b8; font-size: 12px; }
+                        ComboBox {
+                            enabled: !root.is-running;
+                            current-index <=> root.voice-preset-idx;
+                            model: [
+                                "Giọng Nam (Edge TTS - Khuyên dùng)",
+                                "Giọng Nữ (Edge TTS)",
+                                "Google TTS (Nhanh, có giới hạn 429)",
+                                "VieNeu-TTS (Offline trên máy)",
+                                "Tùy chỉnh..."
+                            ];
+                            selected(val) => { root.voice-preset-changed(self.current-index); }
+                        }
+                        if root.voice-preset-idx == 4 : LineEdit {
+                            text <=> root.tts-model;
+                            enabled: !root.is-running;
+                            placeholder-text: "vd: edge-tts/vi-VN-NamMinhNeural";
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Text { text: "Model dịch (OpenCode Go / 9Router)"; color: #94a3b8; font-size: 12px; }
+                        ComboBox {
+                            enabled: !root.is-running;
+                            current-index <=> root.chat-preset-idx;
+                            model: [
+                                "DeepSeek v4.1 Flash (ocg)",
+                                "MiMo v2.6 Flash (ocg)",
+                                "HY4 Flash Free (oc)",
+                                "Tùy chỉnh..."
+                            ];
+                            selected(val) => { root.chat-preset-changed(self.current-index); }
+                        }
+                        if root.chat-preset-idx == 3 : LineEdit {
+                            text <=> root.chat-model;
+                            enabled: !root.is-running;
+                            placeholder-text: "vd: ocg/deepseek-v4.1-flash";
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Thư mục xuất:"; color: #94a3b8; font-size: 12px; vertical-alignment: center; }
+                    LineEdit { text <=> root.output-dir; enabled: !root.is-running; horizontal-stretch: 1; }
+                    Button { text: "Chọn..."; enabled: !root.is-running; clicked => { root.browse-output(); } }
+                    Button { text: "Mở thư mục"; clicked => { root.open-output-folder(); } }
+                }
+            }
+        }
+
+        // Action + Filter Bar
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: "Chạy tất cả";
+                primary: true;
+                enabled: !root.is-running && root.visible-lessons.length > 0;
+                clicked => { root.run-all-clicked(); }
+            }
+            if root.error-count > 0 : Button {
+                text: "Chạy lại lỗi (" + root.error-count + ")";
+                enabled: !root.is-running;
+                clicked => { root.retry-errors-clicked(); }
+            }
+            Button {
+                text: "Dừng";
+                enabled: root.is-running;
+                clicked => { root.stop-clicked(); }
+            }
+
+            Rectangle { width: 8px; }
+
+            // Filter pills
+            Button {
+                text: "Tất cả";
+                primary: root.filter-mode == 0;
+                clicked => { root.filter-mode = 0; root.filter-changed(); }
+            }
+            Button {
+                text: "Chưa làm";
+                primary: root.filter-mode == 1;
+                clicked => { root.filter-mode = 1; root.filter-changed(); }
+            }
+            Button {
+                text: "Lỗi";
+                primary: root.filter-mode == 2;
+                clicked => { root.filter-mode = 2; root.filter-changed(); }
+            }
+            Button {
+                text: "Hoàn tất";
+                primary: root.filter-mode == 3;
+                clicked => { root.filter-mode = 3; root.filter-changed(); }
+            }
+
+            LineEdit {
+                text <=> root.search-query;
+                placeholder-text: "Tìm tên bài...";
+                horizontal-stretch: 1;
+                edited => { root.filter-changed(); }
+            }
+        }
+
+        // Progress & Status Bar
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: root.status-text;
+                        color: #e2e8f0;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                    if root.detail-text != "" : Text {
+                        text: "— " + root.detail-text;
+                        color: #38bdf8;
+                        font-size: 12px;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+                ProgressIndicator {
+                    progress: root.progress;
+                    height: 8px;
+                }
+            }
+            Button {
+                text: root.show-logs ? "Ẩn Log" : "Xem Log";
+                clicked => { root.show-logs = !root.show-logs; }
+            }
+        }
+
+        // Lessons List
+        Rectangle {
+            background: #1e293b;
+            border-radius: 8px;
+            vertical-stretch: 2;
+
+            ListView {
+                for row[idx] in root.visible-lessons: Rectangle {
+                    height: 42px;
+                    background: mod(idx, 2) == 0 ? #1e293b : #243044;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 10px;
+                        alignment: stretch;
+
+                        Text {
+                            text: row.title;
+                            color: #f1f5f9;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: row.status;
+                            color: row.status-kind == 2 ? #4ade80 :
+                                   row.status-kind == 3 ? #f87171 :
+                                   row.status-kind == 1 ? #38bdf8 : #fbbf24;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            width: 100px;
+                        }
+                        Button {
+                            text: row.status-kind == 2 ? "Làm lại" : "Chạy";
+                            enabled: !root.is-running;
+                            width: 72px;
+                            clicked => { root.run-one-clicked(row.source-index); }
+                        }
+                        Button {
+                            text: "▶ Mở VLC";
+                            primary: row.has-video && row.status-kind == 2;
+                            enabled: row.has-video && row.status-kind == 2;
+                            width: 92px;
+                            clicked => { root.open-vlc-clicked(row.source-index); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collapsible Log Panel (clear, readable, copyable)
+        if root.show-logs : Rectangle {
+            background: #0b1120;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #334155;
+            height: root.expand-logs ? 320px : 200px;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Nhật ký xử lý (có thể bôi đen Ctrl+C hoặc mở file log)";
+                        color: #94a3b8;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: root.expand-logs ? "Thu nhỏ" : "Phóng to";
+                        clicked => { root.expand-logs = !root.expand-logs; }
+                    }
+                    Button {
+                        text: "Mở file Log";
+                        clicked => { root.open-log-file(); }
+                    }
+                    Button {
+                        text: "Xóa Log";
+                        clicked => { root.clear-logs(); }
+                    }
+                }
+                TextEdit {
+                    text: root.log-text;
+                    read-only: true;
+                    wrap: word-wrap;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+}

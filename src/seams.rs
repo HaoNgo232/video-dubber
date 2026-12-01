@@ -1,0 +1,127 @@
+use crate::srt::SrtEntry;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub ninerouter_url: String,
+    pub ninerouter_key: String,
+    pub chat_model: String,
+    pub tts_model: String,
+    pub input_dir: String,
+    pub output_dir: String,
+    pub max_speed: f32,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            ninerouter_url: std::env::var("NINEROUTER_URL")
+                .unwrap_or_else(|_| "http://localhost:20128".to_string()),
+            ninerouter_key: std::env::var("NINEROUTER_KEY").unwrap_or_default(),
+            chat_model: "ocg/deepseek-v4.1-flash".to_string(),
+            tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
+            input_dir: r"d:\udemy\facebookmarketingsystem".to_string(),
+            output_dir: r"d:\udemy\output_vi".to_string(),
+            max_speed: 1.5,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return dir.join("course-dubber.config.json");
+            }
+        }
+        PathBuf::from("course-dubber.config.json")
+    }
+
+    pub fn load() -> Self {
+        let mut cfg = Self::default();
+        let path = Self::config_path();
+        if let Ok(data) = fs::read_to_string(&path) {
+            if let Ok(loaded) = serde_json::from_str::<Self>(&data) {
+                cfg = loaded;
+            }
+        }
+        if cfg.ninerouter_key.trim().is_empty() {
+            if let Ok(env_key) = std::env::var("NINEROUTER_KEY") {
+                if !env_key.trim().is_empty() {
+                    cfg.ninerouter_key = env_key;
+                }
+            }
+        }
+        cfg.max_speed = cfg.max_speed.clamp(1.0, 1.5);
+        cfg
+    }
+
+    pub fn save(&self) {
+        let path = Self::config_path();
+        if let Ok(data) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, data);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LessonItem {
+    pub rel_title: String,
+    pub srt_path: PathBuf,
+    pub video_path: Option<PathBuf>,
+    pub out_srt_path: PathBuf,
+    pub out_audio_path: PathBuf,
+    pub has_srt_vi: bool,
+    pub has_audio_vi: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LessonResult {
+    pub title: String,
+    pub status: String,
+    pub translated_cues: usize,
+    pub synthesized_utterances: usize,
+    pub active_tts_model: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpError {
+    pub status_code: u16,
+    pub message: String,
+}
+
+impl HttpError {
+    pub fn is_retryable(&self) -> bool {
+        self.status_code == 429 || self.status_code >= 500 || self.status_code == 0
+    }
+}
+
+/// Seam 1: Subtitle batch translator.
+pub trait Translator {
+    fn translate_batch(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+    ) -> Result<Vec<SrtEntry>, String>;
+}
+
+/// Seam 2: Speech synthesis provider.
+pub trait TtsEngine {
+    fn synthesize(
+        &self,
+        cfg: &AppConfig,
+        model: &str,
+        text: &str,
+    ) -> Result<Vec<u8>, HttpError>;
+}
+
+/// Seam 3: Audio decoding, time-stretching, probing, and encoding.
+pub trait AudioProcessor {
+    fn decode_pcm_s16le(&self, raw_bytes: &[u8], atempo: Option<f32>) -> Result<Vec<i16>, String>;
+    fn encode_m4a(&self, pcm_samples: &[i16], out_path: &Path) -> Result<(), String>;
+    fn probe_duration_ms(&self, video_path: Option<&Path>, fallback_ms: u64) -> u64;
+}

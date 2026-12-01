@@ -1,0 +1,308 @@
+use course_dubber::adapters::scan_course;
+use course_dubber::engine::{
+    apply_edge_fade, compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence,
+};
+use course_dubber::srt::{
+    format_timestamp_ms, parse_srt_file, parse_timestamp_ms, write_srt_file, SrtEntry,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("course_dubber_test_{}_{}_{}", prefix, pid, id));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("failed to create temp test dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn cue(index: usize, start_ms: u64, end_ms: u64, text: &str) -> SrtEntry {
+    SrtEntry {
+        index,
+        start_ms,
+        end_ms,
+        text: text.to_string(),
+    }
+}
+
+#[test]
+fn test_parse_and_format_timestamp_ms() {
+    assert_eq!(parse_timestamp_ms("00:00:00,000"), Some(0));
+    assert_eq!(parse_timestamp_ms("00:01:02,345"), Some(62_345));
+    assert_eq!(parse_timestamp_ms("01:02:03,004"), Some(3_723_004));
+
+    // Dot separator
+    assert_eq!(parse_timestamp_ms("00:01:02.345"), Some(62_345));
+    assert_eq!(parse_timestamp_ms("02:00:00.050"), Some(7_200_050));
+
+    // Surrounding and internal whitespace
+    assert_eq!(parse_timestamp_ms("  00:01:02,345  "), Some(62_345));
+    assert_eq!(parse_timestamp_ms(" 00 : 01 : 02 , 345 "), Some(62_345));
+
+    // Invalid strings
+    assert_eq!(parse_timestamp_ms(""), None);
+    assert_eq!(parse_timestamp_ms("00:01"), None);
+    assert_eq!(parse_timestamp_ms("00:01:02"), None);
+    assert_eq!(parse_timestamp_ms("00:01:02:03"), None);
+    assert_eq!(parse_timestamp_ms("aa:01:02,345"), None);
+    assert_eq!(parse_timestamp_ms("00:01:02,xyz"), None);
+
+    // Format
+    assert_eq!(format_timestamp_ms(0), "00:00:00,000");
+    assert_eq!(format_timestamp_ms(62_345), "00:01:02,345");
+    assert_eq!(format_timestamp_ms(3_723_004), "01:02:03,004");
+}
+
+#[test]
+fn test_parse_and_write_srt_roundtrip() {
+    let tmp = TempDirGuard::new("srt_roundtrip");
+    let raw_path = tmp.path.join("raw.srt");
+    let out_path = tmp.path.join("nested").join("out.srt");
+
+    let raw_content = concat!(
+        "\u{feff}",
+        "1\r\n",
+        "00:00:01,000 --> 00:00:03,500\r\n",
+        "Hello world\r\n",
+        "Second line\r\n",
+        "\r\n",
+        "\r\n",
+        "bad_block_only_two_lines\r\n",
+        "00:00:04,000 --> 00:00:05,000\r\n",
+        "\r\n",
+        "99\r\n",
+        "not_a_timestamp_arrow\r\n",
+        "Skipped text\r\n",
+        "\r\n",
+        "100\r\n",
+        "bad:00:00,000 --> 00:00:06,000\r\n",
+        "Skipped invalid timestamp\r\n",
+        "\r\n",
+        "2\r\n",
+        "00:00:07.250 --> 00:00:09.750\r\n",
+        "Third cue\r\n",
+    );
+    fs::write(&raw_path, raw_content).expect("write raw srt");
+
+    let parsed = parse_srt_file(&raw_path).expect("parse raw srt");
+    assert_eq!(parsed.len(), 2);
+
+    assert_eq!(parsed[0].index, 1);
+    assert_eq!(parsed[0].start_ms, 1000);
+    assert_eq!(parsed[0].end_ms, 3500);
+    assert_eq!(parsed[0].text, "Hello world Second line");
+
+    assert_eq!(parsed[1].index, 2);
+    assert_eq!(parsed[1].start_ms, 7250);
+    assert_eq!(parsed[1].end_ms, 9750);
+    assert_eq!(parsed[1].text, "Third cue");
+
+    write_srt_file(&out_path, &parsed).expect("write roundtrip srt");
+    let reparsed = parse_srt_file(&out_path).expect("reparse srt");
+    assert_eq!(reparsed.len(), 2);
+    assert_eq!(reparsed[0].index, 1);
+    assert_eq!(reparsed[0].start_ms, 1000);
+    assert_eq!(reparsed[0].end_ms, 3500);
+    assert_eq!(reparsed[0].text, "Hello world Second line");
+    assert_eq!(reparsed[1].index, 2);
+    assert_eq!(reparsed[1].start_ms, 7250);
+    assert_eq!(reparsed[1].end_ms, 9750);
+    assert_eq!(reparsed[1].text, "Third cue");
+}
+
+#[test]
+fn test_merge_short_entries_for_tts() {
+    // Empty input
+    assert!(merge_short_entries_for_tts(&[]).is_empty());
+
+    // Merges consecutive short cues (< 2000ms) with gap <= 1000ms, adding comma if no punctuation
+    let entries = vec![
+        cue(1, 0, 1500, "Hello"),
+        cue(2, 2500, 3500, "world"), // gap = 1000ms, combined = 3500ms
+        cue(3, 3600, 4600, "again!"), // prev merged dur is 3500ms >= 2000ms -> does NOT merge
+    ];
+    let merged = merge_short_entries_for_tts(&entries);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].start_ms, 0);
+    assert_eq!(merged[0].end_ms, 3500);
+    assert_eq!(merged[0].text, "Hello, world");
+    assert_eq!(merged[1].start_ms, 3600);
+    assert_eq!(merged[1].end_ms, 4600);
+    assert_eq!(merged[1].text, "again!");
+
+    // Does NOT add extra comma if first cue already ends with punctuation
+    let punct_entries = vec![
+        cue(1, 0, 1000, "Wait."),
+        cue(2, 1200, 2000, "Okay"),
+    ];
+    let punct_merged = merge_short_entries_for_tts(&punct_entries);
+    assert_eq!(punct_merged.len(), 1);
+    assert_eq!(punct_merged[0].text, "Wait. Okay");
+
+    // Does NOT merge when gap > 1000ms
+    let gap_entries = vec![
+        cue(1, 0, 1000, "First"),
+        cue(2, 2001, 3000, "Second"),
+    ];
+    let gap_merged = merge_short_entries_for_tts(&gap_entries);
+    assert_eq!(gap_merged.len(), 2);
+
+    // Does NOT merge when first cue duration >= 2000ms
+    let long_first = vec![
+        cue(1, 0, 2000, "Two seconds"),
+        cue(2, 2100, 2500, "Short"),
+    ];
+    let long_first_merged = merge_short_entries_for_tts(&long_first);
+    assert_eq!(long_first_merged.len(), 2);
+
+    // Splits when combined duration would exceed 12000ms
+    let exceed_entries = vec![
+        cue(1, 0, 1500, "Short start"),
+        cue(2, 1600, 12001, "Very long second cue"),
+    ];
+    let exceed_merged = merge_short_entries_for_tts(&exceed_entries);
+    assert_eq!(exceed_merged.len(), 2);
+    assert_eq!(exceed_merged[0].text, "Short start");
+    assert_eq!(exceed_merged[1].text, "Very long second cue");
+}
+
+#[test]
+fn test_trim_pcm_silence() {
+    let samples = vec![0, 50, -180, 180, 181, 0, -200, 100, -180, 0];
+    let trimmed = trim_pcm_silence(&samples);
+    assert_eq!(trimmed, &[181, 0, -200]);
+
+    // All silence (including threshold boundary +-180)
+    let all_silence = vec![0, 100, -180, 180, -1];
+    let trimmed_silence = trim_pcm_silence(&all_silence);
+    assert_eq!(trimmed_silence, all_silence.as_slice());
+
+    // Empty buffer
+    let empty: Vec<i16> = vec![];
+    assert!(trim_pcm_silence(&empty).is_empty());
+}
+
+#[test]
+fn test_apply_edge_fade() {
+    // Empty buffer does not panic
+    let mut empty: Vec<i16> = vec![];
+    apply_edge_fade(&mut empty, 144);
+    assert!(empty.is_empty());
+
+    // Short buffer where len < 2 * fade_len does not panic and fades edges to 0
+    let mut short = vec![1000i16; 5];
+    apply_edge_fade(&mut short, 144);
+    assert_eq!(short[0], 0);
+    assert_eq!(short[4], 0);
+    assert_eq!(short[2], 1000);
+    assert_eq!(short[1], 500);
+    assert_eq!(short[3], 500);
+
+    // Normal buffer fades smoothly to 0 at both ends and keeps middle intact
+    let mut normal = vec![10_000i16; 500];
+    apply_edge_fade(&mut normal, 144);
+    assert_eq!(normal[0], 0);
+    assert_eq!(normal[499], 0);
+    assert_eq!(normal[250], 10_000);
+    for i in 1..144 {
+        assert!(normal[i] >= normal[i - 1]);
+        assert!(normal[500 - 1 - i] >= normal[500 - i]);
+    }
+}
+
+#[test]
+fn test_scan_course() {
+    let tmp = TempDirGuard::new("scan_course");
+    let input_dir = tmp.path.join("input");
+    let output_dir = tmp.path.join("output");
+    let section_dir = input_dir.join("01 Intro");
+    fs::create_dir_all(&section_dir).expect("create section dir");
+
+    // 1. Numeric prefix fallback match: "001 Foo & Bar.srt" -> "001 Foo  Bar.mp4"
+    let srt1 = section_dir.join("001 Foo & Bar.srt");
+    let mp4_1 = section_dir.join("001 Foo  Bar.mp4");
+    fs::write(&srt1, "1\n00:00:00,000 --> 00:00:01,000\nHi\n\n").unwrap();
+    fs::write(&mp4_1, b"fake mp4").unwrap();
+
+    // 2. Exact .mp4 match + existing .vi.srt in input_dir (must be ignored)
+    let srt2 = section_dir.join("002 Setup.srt");
+    let mp4_2 = section_dir.join("002 Setup.mp4");
+    let ignored_vi_srt = section_dir.join("002 Setup.vi.srt");
+    fs::write(&srt2, "1\n00:00:00,000 --> 00:00:01,000\nSetup\n\n").unwrap();
+    fs::write(&mp4_2, b"fake mp4 2").unwrap();
+    fs::write(&ignored_vi_srt, "1\n00:00:00,000 --> 00:00:01,000\nCai dat\n\n").unwrap();
+
+    // 3. .srt without matching video
+    let srt3 = section_dir.join("003 NoVideo.srt");
+    fs::write(&srt3, "1\n00:00:00,000 --> 00:00:01,000\nNo video\n\n").unwrap();
+
+    // Pre-create output .vi.srt for lesson 1 to verify has_srt_vi detection
+    let out_section = output_dir.join("01 Intro");
+    fs::create_dir_all(&out_section).unwrap();
+    fs::write(out_section.join("001 Foo & Bar.vi.srt"), "existing").unwrap();
+
+    let lessons = scan_course(&input_dir, &output_dir);
+    assert_eq!(lessons.len(), 3);
+
+    assert_eq!(lessons[0].rel_title, "01 Intro/001 Foo & Bar");
+    assert_eq!(lessons[0].srt_path, srt1);
+    assert_eq!(lessons[0].video_path.as_ref(), Some(&mp4_1));
+    assert!(lessons[0].has_srt_vi);
+    assert!(!lessons[0].has_audio_vi);
+
+    assert_eq!(lessons[1].rel_title, "01 Intro/002 Setup");
+    assert_eq!(lessons[1].srt_path, srt2);
+    assert_eq!(lessons[1].video_path.as_ref(), Some(&mp4_2));
+    assert!(!lessons[1].has_srt_vi);
+    assert!(!lessons[1].has_audio_vi);
+
+    assert_eq!(lessons[2].rel_title, "01 Intro/003 NoVideo");
+    assert_eq!(lessons[2].srt_path, srt3);
+    assert!(lessons[2].video_path.is_none());
+
+    // Non-existent input_dir returns empty list
+    assert!(scan_course(&tmp.path.join("missing"), &output_dir).is_empty());
+}
+
+#[test]
+fn test_compress_internal_silence() {
+    let sr = 48_000usize;
+    // Speech (500ms) + Silence (400ms >= 120ms) + Speech (500ms) = 1400ms (67,200 samples)
+    let mut pcm = Vec::new();
+    pcm.extend(vec![3000i16; sr / 2]);
+    pcm.extend(vec![0i16; (sr * 400) / 1000]);
+    pcm.extend(vec![3000i16; sr / 2]);
+
+    // Target 1100ms (52,800 samples): 300ms excess can be absorbed by compressing 400ms pause -> 100ms (>= 60ms floor)
+    let compressed = compress_internal_silence(&pcm, (sr * 1100) / 1000, sr);
+    assert_eq!(compressed.len(), (sr * 1100) / 1000);
+
+    // Short internal pause (< 120ms) is NOT compressed
+    let mut short_pause_pcm = Vec::new();
+    short_pause_pcm.extend(vec![3000i16; sr / 2]);
+    short_pause_pcm.extend(vec![0i16; (sr * 80) / 1000]);
+    short_pause_pcm.extend(vec![3000i16; sr / 2]);
+    let untouched = compress_internal_silence(&short_pause_pcm, sr / 2, sr);
+    assert_eq!(untouched.len(), short_pause_pcm.len());
+
+    // Minimum 60ms floor is respected even when target is much smaller
+    let floor_capped = compress_internal_silence(&pcm, sr / 2, sr);
+    let expected_min = sr + (sr * 60) / 1000;
+    assert_eq!(floor_capped.len(), expected_min);
+}

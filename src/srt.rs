@@ -1,0 +1,90 @@
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct SrtEntry {
+    pub index: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+pub fn parse_timestamp_ms(ts: &str) -> Option<u64> {
+    let ts = ts.trim().replace('.', ",");
+    let parts: Vec<&str> = ts.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: u64 = parts[0].trim().parse().ok()?;
+    let m: u64 = parts[1].trim().parse().ok()?;
+    let sec_parts: Vec<&str> = parts[2].split(',').collect();
+    if sec_parts.len() != 2 {
+        return None;
+    }
+    let s: u64 = sec_parts[0].trim().parse().ok()?;
+    let ms: u64 = sec_parts[1].trim().parse().ok()?;
+    Some((h * 3600 + m * 60 + s) * 1000 + ms)
+}
+
+pub fn format_timestamp_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let rem_ms = ms % 1000;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    format!("{:02}:{:02}:{:02},{:03}", h, m, s, rem_ms)
+}
+
+pub fn parse_srt_file(path: &Path) -> Result<Vec<SrtEntry>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let content = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let mut entries = Vec::new();
+
+    for block in content.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() < 3 {
+            continue;
+        }
+        let Some((start_str, end_str)) = lines[1].split_once("-->") else {
+            continue;
+        };
+        let (Some(start_ms), Some(end_ms)) =
+            (parse_timestamp_ms(start_str), parse_timestamp_ms(end_str))
+        else {
+            continue;
+        };
+        let text = lines[2..].join(" ").trim().to_string();
+        if !text.is_empty() {
+            entries.push(SrtEntry {
+                index: entries.len() + 1,
+                start_ms,
+                end_ms,
+                text,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+pub fn write_srt_file(path: &Path, entries: &[SrtEntry]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create dir {}: {}", parent.display(), e))?;
+    }
+    let mut out = String::new();
+    for (i, e) in entries.iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            i + 1,
+            format_timestamp_ms(e.start_ms),
+            format_timestamp_ms(e.end_ms),
+            e.text.trim()
+        ));
+    }
+    fs::write(path, out).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+}

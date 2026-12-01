@@ -1,4 +1,5 @@
-use course_dubber::adapters::scan_course;
+use course_dubber::adapters::{check_environment, scan_course};
+use course_dubber::seams::AppConfig;
 use course_dubber::engine::{
     apply_edge_fade, compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence,
 };
@@ -305,4 +306,21 @@ fn test_compress_internal_silence() {
     let floor_capped = compress_internal_silence(&pcm, sr / 2, sr);
     let expected_min = sr + (sr * 60) / 1000;
     assert_eq!(floor_capped.len(), expected_min);
+}
+
+#[test]
+fn test_check_environment_warns_when_vieneu_unavailable() {
+    let mut cfg = AppConfig::default();
+    cfg.tts_model = "vieneu-tts".to_string();
+    cfg.vieneu_url = "http://127.0.0.1:59999".to_string();
+    cfg.ninerouter_url = "http://127.0.0.1:59998".to_string();
+
+    let report = check_environment(&cfg);
+    assert!(!report.vieneu_ok);
+    assert!(!report.ninerouter_ok);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("VieNeu-TTS") && w.contains("Edge TTS")),
+        "Expected VieNeu-TTS warning suggesting Edge TTS, got: {:?}",
+        report.warnings
+    );
 }

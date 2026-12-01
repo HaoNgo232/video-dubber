@@ -378,7 +378,7 @@ pub fn compress_internal_silence(samples: &[i16], target_samples: usize, sample_
         return samples.to_vec();
     }
 
-    let threshold = 180i16;
+    let threshold = 180u16;
     let min_run = (sample_rate * 120) / 1000;
     let min_floor = (sample_rate * 60) / 1000;
     let fade = ((sample_rate * 3) / 1000).max(1);
@@ -386,9 +386,9 @@ pub fn compress_internal_silence(samples: &[i16], target_samples: usize, sample_
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < samples.len() {
-        if samples[i].abs() <= threshold {
+        if samples[i].unsigned_abs() <= threshold {
             let start = i;
-            while i < samples.len() && samples[i].abs() <= threshold {
+            while i < samples.len() && samples[i].unsigned_abs() <= threshold {
                 i += 1;
             }
             if i - start >= min_run && i - start > min_floor {
@@ -445,14 +445,14 @@ pub fn compress_internal_silence(samples: &[i16], target_samples: usize, sample_
 }
 
 pub fn trim_pcm_silence(samples: &[i16]) -> &[i16] {
-    let threshold = 180i16;
+    let threshold = 180u16;
     let start = samples
         .iter()
-        .position(|&s| s.abs() > threshold)
+        .position(|&s| s.unsigned_abs() > threshold)
         .unwrap_or(0);
     let end = samples
         .iter()
-        .rposition(|&s| s.abs() > threshold)
+        .rposition(|&s| s.unsigned_abs() > threshold)
         .map(|p| p + 1)
         .unwrap_or(samples.len());
     if start >= end {
@@ -483,7 +483,7 @@ pub fn merge_short_entries_for_tts(entries: &[SrtEntry]) -> Vec<SrtEntry> {
             let gap = e.start_ms.saturating_sub(last.end_ms);
             let combined_dur = e.end_ms.saturating_sub(last.start_ms);
             if last_dur < 2000 && gap <= 1000 && combined_dur <= 12000 {
-                last.end_ms = e.end_ms;
+                last.end_ms = last.end_ms.max(e.end_ms);
                 if !last.text.ends_with(['.', '!', '?', ',', ';']) {
                     last.text.push(',');
                 }

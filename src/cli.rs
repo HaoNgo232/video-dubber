@@ -3,9 +3,10 @@ use crate::engine::DubEngine;
 use crate::seams::{AppConfig, LessonResult};
 use clap::Parser;
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Parser, Debug)]
 #[command(name = "course-dubber", about = "Translate & dub course videos via 9Router + TTS")]
@@ -57,6 +58,10 @@ pub struct CliArgs {
     /// Emit machine-readable JSON lines and final summary JSON
     #[arg(long)]
     pub json: bool,
+
+    /// Number of parallel lesson jobs (1..8, default from config = 3)
+    #[arg(long, short = 'j')]
+    pub jobs: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -90,6 +95,9 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
     if let Some(v) = args.max_speed {
         cfg.max_speed = v.clamp(1.0, 1.5);
     }
+    if let Some(j) = args.jobs {
+        cfg.concurrency = j.clamp(1, 8);
+    }
 
     let mut lessons = scan_course(
         PathBuf::from(&cfg.input_dir).as_path(),
@@ -121,34 +129,63 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
         return 1;
     }
 
+    let workers = cfg.concurrency.clamp(1, 8).min(total);
     if !args.json {
-        println!("Found {} matching lessons (processing {}).", lessons.len(), total);
+        println!(
+            "Found {} matching lessons (processing {} with {} parallel jobs).",
+            lessons.len(),
+            total,
+            workers
+        );
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut results = Vec::with_capacity(total);
-    let mut failed = 0usize;
+    let queue: Mutex<VecDeque<(usize, _ )>> = Mutex::new(
+        lessons.iter().take(total).enumerate().collect(),
+    );
+    let results_slots: Mutex<Vec<Option<LessonResult>>> = Mutex::new(vec![None; total]);
+    let print_lock = Mutex::new(());
 
-    for (idx, lesson) in lessons.iter().take(total).enumerate() {
-        if !args.json {
-            println!("[{}/{}] {}", idx + 1, total, lesson.rel_title);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let next = { queue.lock().unwrap().pop_front() };
+                let Some((idx, lesson)) = next else { break };
+
+                if !args.json {
+                    let _g = print_lock.lock().unwrap();
+                    println!("[{}/{}] {}", idx + 1, total, lesson.rel_title);
+                }
+                let res = engine.process_lesson(&cfg, lesson, args.only_translate, &cancel, &mut |msg| {
+                    if !args.json && workers == 1 {
+                        println!("{}", msg);
+                    }
+                });
+                {
+                    let _g = print_lock.lock().unwrap();
+                    if let Some(err) = &res.error {
+                        if !args.json {
+                            eprintln!("  ERROR [{}]: {}", lesson.rel_title, err);
+                        }
+                    } else if !args.json && workers > 1 {
+                        println!("  DONE [{}]", lesson.rel_title);
+                    }
+                    if args.json {
+                        println!("{}", serde_json::to_string(&res).unwrap());
+                    }
+                }
+                results_slots.lock().unwrap()[idx] = Some(res);
+            });
         }
-        let res = engine.process_lesson(&cfg, lesson, args.only_translate, &cancel, &mut |msg| {
-            if !args.json {
-                println!("{}", msg);
-            }
-        });
-        if res.error.is_some() {
-            failed += 1;
-            if !args.json {
-                eprintln!("  ERROR: {}", res.error.as_deref().unwrap_or("unknown"));
-            }
-        }
-        if args.json {
-            println!("{}", serde_json::to_string(&res).unwrap());
-        }
-        results.push(res);
-    }
+    });
+
+    let results: Vec<LessonResult> = results_slots
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    let failed = results.iter().filter(|r| r.error.is_some()).count();
 
     if args.json {
         let summary = CliSummary {

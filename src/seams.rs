@@ -12,19 +12,53 @@ pub struct AppConfig {
     pub input_dir: String,
     pub output_dir: String,
     pub max_speed: f32,
+    #[serde(default = "default_concurrency")]
+    pub concurrency: usize,
+    #[serde(default = "default_vieneu_url")]
+    pub vieneu_url: String,
+}
+
+fn default_concurrency() -> usize {
+    3
+}
+
+fn default_vieneu_url() -> String {
+    std::env::var("VIENEU_URL").unwrap_or_else(|_| "http://localhost:8000".to_string())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EnvCheckReport {
+    pub has_ffmpeg: bool,
+    pub has_ffprobe: bool,
+    pub has_vlc: bool,
+    pub ninerouter_ok: bool,
+    pub vieneu_ok: bool,
+    pub warnings: Vec<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let default_in = if Path::new(r"d:\udemy\facebookmarketingsystem").exists() {
+            r"d:\udemy\facebookmarketingsystem".to_string()
+        } else {
+            String::new()
+        };
+        let default_out = if Path::new(r"d:\udemy\facebookmarketingsystem").exists() {
+            r"d:\udemy\output_vi".to_string()
+        } else {
+            "output_vi".to_string()
+        };
         Self {
             ninerouter_url: std::env::var("NINEROUTER_URL")
                 .unwrap_or_else(|_| "http://localhost:20128".to_string()),
             ninerouter_key: std::env::var("NINEROUTER_KEY").unwrap_or_default(),
             chat_model: "ocg/deepseek-v4.1-flash".to_string(),
             tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
-            input_dir: r"d:\udemy\facebookmarketingsystem".to_string(),
-            output_dir: r"d:\udemy\output_vi".to_string(),
+            input_dir: default_in,
+            output_dir: default_out,
             max_speed: 1.5,
+            concurrency: 3,
+            vieneu_url: default_vieneu_url(),
         }
     }
 }
@@ -55,6 +89,7 @@ impl AppConfig {
             }
         }
         cfg.max_speed = cfg.max_speed.clamp(1.0, 1.5);
+        cfg.concurrency = cfg.concurrency.clamp(1, 8);
         cfg
     }
 
@@ -101,7 +136,7 @@ impl HttpError {
 }
 
 /// Seam 1: Subtitle batch translator.
-pub trait Translator {
+pub trait Translator: Sync {
     fn translate_batch(
         &self,
         cfg: &AppConfig,
@@ -110,7 +145,7 @@ pub trait Translator {
 }
 
 /// Seam 2: Speech synthesis provider.
-pub trait TtsEngine {
+pub trait TtsEngine: Sync {
     fn synthesize(
         &self,
         cfg: &AppConfig,
@@ -120,7 +155,7 @@ pub trait TtsEngine {
 }
 
 /// Seam 3: Audio decoding, time-stretching, probing, and encoding.
-pub trait AudioProcessor {
+pub trait AudioProcessor: Sync {
     fn decode_pcm_s16le(&self, raw_bytes: &[u8], atempo: Option<f32>) -> Result<Vec<i16>, String>;
     fn encode_m4a(&self, pcm_samples: &[i16], out_path: &Path) -> Result<(), String>;
     fn probe_duration_ms(&self, video_path: Option<&Path>, fallback_ms: u64) -> u64;

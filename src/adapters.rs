@@ -1,4 +1,6 @@
-use crate::seams::{AppConfig, AudioProcessor, HttpError, LessonItem, Translator, TtsEngine};
+use crate::seams::{
+    AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, Translator, TtsEngine,
+};
 use crate::srt::SrtEntry;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -104,18 +106,41 @@ impl Translator for HttpTranslator {
 
         let cleaned = strip_code_fences(content);
         let parsed: Vec<BatchLine> = serde_json::from_str(cleaned).map_err(|e| {
+            let mut end = cleaned.len().min(200);
+            while !cleaned.is_char_boundary(end) {
+                end -= 1;
+            }
             format!(
                 "Failed to parse translated JSON: {} | raw: {}",
                 e,
-                &cleaned[..cleaned.len().min(200)]
+                &cleaned[..end]
             )
         })?;
 
+        let mut seen = vec![false; cues.len()];
         let mut out = cues.to_vec();
         for item in parsed {
-            if item.id >= 1 && item.id <= cues.len() {
-                out[item.id - 1].text = item.text;
+            if item.id < 1 || item.id > cues.len() {
+                return Err(format!(
+                    "Out-of-range cue id {} in translation response (expected 1..={})",
+                    item.id,
+                    cues.len()
+                ));
             }
+            if seen[item.id - 1] {
+                return Err(format!(
+                    "Duplicate cue id {} in translation response",
+                    item.id
+                ));
+            }
+            seen[item.id - 1] = true;
+            out[item.id - 1].text = item.text;
+        }
+        if let Some(missing_idx) = seen.iter().position(|&s| !s) {
+            return Err(format!(
+                "Missing cue id {} in translation response",
+                missing_idx + 1
+            ));
         }
         Ok(out)
     }
@@ -145,14 +170,21 @@ impl TtsEngine for HttpTtsEngine {
                 "voice": voice,
                 "response_format": "wav"
             });
+            let vieneu_endpoint = format!(
+                "{}/v1/audio/speech",
+                cfg.vieneu_url.trim_end_matches('/')
+            );
             let resp = self
                 .client
-                .post("http://localhost:8000/v1/audio/speech")
+                .post(&vieneu_endpoint)
                 .json(&body)
                 .send()
                 .map_err(|e| HttpError {
                     status_code: 0,
-                    message: format!("VieNeu-TTS request failed: {}", e),
+                    message: format!(
+                        "VieNeu-TTS không phản hồi tại {} ({}). Hãy bật Docker VieNeu-TTS hoặc đổi sang Edge TTS / Google TTS trong Cài đặt.",
+                        cfg.vieneu_url, e
+                    ),
                 })?;
             let status = resp.status();
             if !status.is_success() {
@@ -198,6 +230,40 @@ impl TtsEngine for HttpTtsEngine {
     }
 }
 
+fn run_ffmpeg_with_stdin(
+    mut child: std::process::Child,
+    input: &[u8],
+    op_name: &str,
+) -> Result<std::process::Output, String> {
+    let stdin = child.stdin.take();
+    let (write_res, output) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            if let Some(mut stdin) = stdin {
+                stdin.write_all(input)?;
+            }
+            Ok(())
+        });
+        let output = child.wait_with_output();
+        let write_res = match writer.join() {
+            Ok(r) => r,
+            Err(_) => Err(std::io::Error::other("stdin writer thread panicked")),
+        };
+        (write_res, output)
+    });
+    let output = output.map_err(|e| format!("Failed waiting for {}: {}", op_name, e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} failed: {}",
+            op_name,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    if let Err(e) = write_res {
+        return Err(format!("Failed to write stdin for {}: {}", op_name, e));
+    }
+    Ok(output)
+}
+
 pub struct FfmpegAudioProcessor;
 
 impl AudioProcessor for FfmpegAudioProcessor {
@@ -222,21 +288,10 @@ impl AudioProcessor for FfmpegAudioProcessor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn ffmpeg: {}", e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(raw_bytes)
-                .map_err(|e| format!("Failed to write audio to ffmpeg stdin: {}", e))?;
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Failed waiting for ffmpeg: {}", e))?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("ffmpeg decode failed: {}", err));
-        }
+        let output = run_ffmpeg_with_stdin(child, raw_bytes, "ffmpeg decode")?;
 
         let mut samples = Vec::with_capacity(output.stdout.len() / 2);
         for chunk in output.stdout.chunks_exact(2) {
@@ -248,7 +303,7 @@ impl AudioProcessor for FfmpegAudioProcessor {
     fn encode_m4a(&self, pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
         let mut cmd = Command::new("ffmpeg");
         apply_no_window(&mut cmd);
-        let mut child = cmd
+        let child = cmd
             .args([
                 "-y",
                 "-loglevel",
@@ -274,20 +329,11 @@ impl AudioProcessor for FfmpegAudioProcessor {
             .spawn()
             .map_err(|e| format!("Failed to spawn ffmpeg encoder: {}", e))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut bytes = Vec::with_capacity(pcm_samples.len() * 2);
-            for s in pcm_samples {
-                bytes.extend_from_slice(&s.to_le_bytes());
-            }
-            stdin.write_all(&bytes).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::with_capacity(pcm_samples.len() * 2);
+        for s in pcm_samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
         }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!(
-                "ffmpeg m4a encode failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
+        let _ = run_ffmpeg_with_stdin(child, &bytes, "ffmpeg m4a encode")?;
         Ok(())
     }
 
@@ -416,14 +462,94 @@ pub fn find_vlc_exe() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    Some(PathBuf::from("vlc"))
+    let mut cmd = Command::new("where");
+    apply_no_window(&mut cmd);
+    if let Ok(out) = cmd.arg("vlc").output() {
+        if out.status.success() {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                if let Some(first) = s.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    return Some(PathBuf::from(first));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_cmd_ok(bin: &str, arg: &str) -> bool {
+    let mut cmd = Command::new(bin);
+    apply_no_window(&mut cmd);
+    cmd.arg(arg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn check_http_endpoint_ok(url: &str, key: Option<&str>) -> bool {
+    let Ok(client) = Client::builder().timeout(Duration::from_millis(1500)).build() else {
+        return false;
+    };
+    let mut req = client.get(url);
+    if let Some(k) = key {
+        if !k.trim().is_empty() {
+            req = req.bearer_auth(k.trim());
+        }
+    }
+    req.send().map(|r| r.status().is_success()).unwrap_or(false)
+}
+
+pub fn check_environment(cfg: &AppConfig) -> EnvCheckReport {
+    let has_ffmpeg = check_cmd_ok("ffmpeg", "-version");
+    let has_ffprobe = check_cmd_ok("ffprobe", "-version");
+    let has_vlc = find_vlc_exe().is_some();
+
+    let ninerouter_models_url = format!("{}/v1/models", cfg.ninerouter_url.trim_end_matches('/'));
+    let ninerouter_ok = check_http_endpoint_ok(&ninerouter_models_url, Some(&cfg.ninerouter_key));
+
+    let vieneu_models_url = format!("{}/v1/models", cfg.vieneu_url.trim_end_matches('/'));
+    let vieneu_ok = check_http_endpoint_ok(&vieneu_models_url, None);
+
+    let mut warnings = Vec::new();
+    if !has_ffmpeg || !has_ffprobe {
+        warnings.push("Thiếu FFmpeg/FFprobe trong PATH — không thể xử lý âm thanh lồng tiếng. Hãy cài đặt FFmpeg trước khi chạy.".to_string());
+    }
+    if !has_vlc {
+        warnings.push("Không tìm thấy VLC Media Player trên máy — vẫn dịch & tạo audio được, nhưng nút Mở VLC sẽ không hoạt động.".to_string());
+    }
+    if !ninerouter_ok {
+        warnings.push(format!(
+            "Không kết nối được 9Router tại {} — hãy bật 9Router hoặc kiểm tra lại URL/API Key.",
+            cfg.ninerouter_url
+        ));
+    }
+    if (cfg.tts_model.eq_ignore_ascii_case("vieneu-tts") || cfg.tts_model.starts_with("vieneu:"))
+        && !vieneu_ok
+    {
+        warnings.push(format!(
+            "VieNeu-TTS chưa chạy trên máy này ({}). Hãy bật Docker VieNeu-TTS hoặc đổi sang Giọng Nam/Nữ (Edge TTS) trong Cài đặt.",
+            cfg.vieneu_url
+        ));
+    }
+
+    EnvCheckReport {
+        has_ffmpeg,
+        has_ffprobe,
+        has_vlc,
+        ninerouter_ok,
+        vieneu_ok,
+        warnings,
+    }
 }
 
 pub fn launch_vlc(lesson: &LessonItem) -> Result<(), String> {
     let Some(video) = &lesson.video_path else {
         return Err("Không tìm thấy file video gốc tương ứng".to_string());
     };
-    let vlc = find_vlc_exe().ok_or_else(|| "Không tìm thấy VLC".to_string())?;
+    let vlc = find_vlc_exe().ok_or_else(|| {
+        "Không tìm thấy VLC Media Player trên máy. Hãy cài đặt VLC tại videolan.org để phát video kèm lồng tiếng & phụ đề.".to_string()
+    })?;
     let mut cmd = Command::new(vlc);
     cmd.arg(video);
     if lesson.out_audio_path.exists() {
@@ -446,4 +572,38 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Không thể mở Explorer: {}", e))
+}
+
+pub fn fetch_ninerouter_models(url: &str, key: &str) -> Result<Vec<String>, String> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let endpoint = format!("{}/v1/models", url.trim_end_matches('/'));
+    let mut req = client.get(&endpoint);
+    if !key.trim().is_empty() {
+        req = req.bearer_auth(key.trim());
+    }
+    let resp = req
+        .send()
+        .map_err(|e| format!("Không thể kết nối 9Router /v1/models: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("9Router /v1/models HTTP {}", resp.status()));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("Lỗi đọc JSON /v1/models: {}", e))?;
+    let mut ids: Vec<String> = json["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item["id"].as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Err("Danh sách model từ 9Router đang trống".to_string());
+    }
+    ids.dedup();
+    Ok(ids)
 }

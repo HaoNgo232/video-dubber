@@ -41,12 +41,23 @@ pub fn parse_srt_file(path: &Path) -> Result<Vec<SrtEntry>, String> {
     let content = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let mut entries = Vec::new();
 
-    for block in content.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .collect();
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(trimmed);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    for lines in blocks {
         if lines.len() < 3 {
             continue;
         }

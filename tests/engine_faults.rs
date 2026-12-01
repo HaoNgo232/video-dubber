@@ -84,6 +84,8 @@ fn test_config(root: &Path) -> AppConfig {
         input_dir: root.join("input").to_string_lossy().to_string(),
         output_dir: root.join("output").to_string_lossy().to_string(),
         max_speed: 1.4,
+        concurrency: 1,
+        vieneu_url: "http://127.0.0.1:0".to_string(),
     }
 }
 
@@ -625,6 +627,7 @@ fn test_cli_run_with_engine_filter_limit_only_translate_and_exit_codes() {
         only_translate: false,
         limit: None,
         json: true,
+        jobs: Some(1),
     };
 
     // 1. Empty filter match -> exit code 1
@@ -656,6 +659,13 @@ fn test_cli_run_with_engine_filter_limit_only_translate_and_exit_codes() {
     assert_eq!(run_cli_with_engine(&args_full, &engine), 0);
     assert!(output_dir.join("01_intro.vi.srt").exists());
     assert!(output_dir.join("01_intro.vi.m4a").exists());
+
+    // 4. Parallel run with --jobs 3 across remaining setup lessons
+    let mut args_parallel = base_args();
+    args_parallel.jobs = Some(3);
+    assert_eq!(run_cli_with_engine(&args_parallel, &engine), 0);
+    assert!(output_dir.join("03_setup_advanced.vi.srt").exists());
+    assert!(output_dir.join("03_setup_advanced.vi.m4a").exists());
 }
 
 #[test]

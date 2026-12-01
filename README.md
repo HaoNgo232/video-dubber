@@ -1,44 +1,49 @@
 # Video Dubber
 
-Desktop GUI and CLI tool for batch-translating course/video subtitles into Vietnamese and synthesizing timestamp-synced Vietnamese voiceover (`.vi.srt` + `.vi.m4a`) with one-click VLC playback.
+Video Dubber is a Windows desktop app (Rust and Slint) and headless CLI that turns foreign-language videos into Vietnamese-dubbed videos with synced subtitles.
 
-## Features
+Point it at a folder of `.mp4`, `.mkv`, or `.webm` files. For each video, it creates missing source subtitles, translates them into Vietnamese, synthesizes a time-aligned Vietnamese audio track (`.vi.m4a`) alongside `.vi.srt`, and plays the dubbed video in VLC with one click.
 
-- **Video-First Discovery & Auto-Subtitle (STT)**: Scans `.mp4`, `.mkv`, and `.webm` videos recursively, flags videos missing `.srt` as `Chưa có phụ đề`, and automatically generates source subtitles using Local Whisper (`whisper-cli` / `faster-whisper`) with automatic fallback to OpenAI-compatible `/v1/audio/transcriptions` (9Router / Groq).
-- **3-Stage Concurrent Pipeline**: Overlaps `Transcribing -> Translating -> QueuedForTts -> Synthesizing` across configurable worker pools (`1..=8` threads) with cancellation support.
-- **Reliable Resume & Atomic Writes**: Writes `.srt` and `.vi.m4a` via `.tmp` + atomic rename, and validates existing artifacts (`> 0` cues for `.srt`, `> 512` bytes for `.vi.m4a`) before skipping on resume.
-- **Multiple TTS Backends**: Edge TTS (`edge-tts/vi-VN-NamMinhNeural`, `HoaiMyNeural`), Google TTS, and offline VieNeu-TTS with automatic retry & fallback.
-- **Timing & Audio Polish**: Trims leading/trailing TTS silence, compresses internal pauses, applies gentle `atempo` when needed, and adds 3ms edge fades.
-- **Headless CLI & JSON Streaming**: Full CLI mode (`--cli`, `--json`, `--filter`, `--only-translate`, `--jobs`) for automation.
+## How it works
+
+Video Dubber runs a three-stage concurrent pipeline across `1` to `8` configurable worker threads:
+
+1. Scan and transcribe. Recursively scans the input folder for `.mp4`, `.mkv`, and `.webm` files. Videos without a matching `.srt` file are flagged as missing subtitles and transcribed using local Whisper (`whisper-cli` or `faster-whisper`), with automatic fallback to any OpenAI-compatible `/v1/audio/transcriptions` endpoint.
+2. Translate. Sends subtitle cues in batches to any OpenAI-compatible chat completions endpoint to produce Vietnamese `.vi.srt` files.
+3. Dub and sync. Synthesizes Vietnamese voiceover via Edge TTS (`edge-tts/vi-VN-NamMinhNeural`, `HoaiMyNeural`), Google TTS, or offline VieNeu-TTS. FFmpeg trims leading and trailing silence, compresses internal pauses, applies `atempo` when speech runs long, and adds 3ms edge fades before writing `.vi.m4a`.
+
+All `.srt` and `.vi.m4a` outputs are written through `.tmp` files and atomic renames. When you resume a batch, Video Dubber validates existing files (`> 0` cues for `.srt`, `> 512` bytes for `.vi.m4a`) and skips completed work.
 
 ## Requirements
 
-- **FFmpeg & FFprobe** in `PATH` (required for audio extraction, decoding, time-stretching, and AAC `.m4a` encoding).
-- **9Router** (or OpenAI-compatible chat/TTS/STT endpoint) for subtitle translation and cloud TTS/STT.
-- **VLC Media Player** (optional, for one-click playback with dubbed audio + Vietnamese subtitles).
-- **Local Whisper** (`whisper-cli` or `faster-whisper`, optional — falls back to API STT when not installed).
+- FFmpeg and FFprobe in `PATH` for audio extraction, time-stretching, and AAC `.m4a` encoding.
+- An OpenAI-compatible API endpoint for subtitle translation, cloud TTS, and cloud STT fallback.
+- VLC Media Player if you want one-click playback with the dubbed `.vi.m4a` track and `.vi.srt` subtitles.
+- Local Whisper (`whisper-cli` or `faster-whisper`) if you prefer offline transcription before falling back to an API.
 
-## Quick Start
+## Quick start
 
-1. Download the latest `video-dubber.exe` from **Releases** (or build from source with `cargo build --release`).
-2. Launch `video-dubber.exe`, open **Cài đặt** (Settings), and configure your 9Router URL / API Key (or set `NINEROUTER_KEY` in your environment).
-3. Select your video folder and click **Chạy tất cả** (Run All) or **Chạy** on an individual video.
-4. Once `Hoàn tất`, click **▶ Mở VLC** to watch with Vietnamese dubbing and subtitles.
+1. Download `video-dubber.exe` from Releases, or build from source with `cargo build --release`.
+2. Open the app, go to **Cài đặt** (Settings), and enter your OpenAI-compatible API URL and key (or set `NINEROUTER_KEY` in your environment).
+3. Choose a video folder and click **Chạy tất cả** (Run All) or **Chạy** on a single video.
+4. When a video reaches `Hoàn tất`, click **Mở VLC** to watch it with Vietnamese audio and subtitles.
 
-## CLI Usage
+## CLI usage
+
+Run headless batches or pipe progress into scripts with `--cli` and `--json`:
 
 ```bash
 # Dub all videos in a folder using 4 parallel workers
 video-dubber --cli --input "D:\Courses\MyCourse" --output "D:\Courses\output_vi" --jobs 4
 
-# Translate subtitles only, filtering by title, streaming JSON progress
+# Translate subtitles only, filtered by title, with JSON progress output
 video-dubber --cli --only-translate --filter "01 Intro" --json
 ```
 
-## Architecture
+## Project layout
 
-- `src/seams.rs`: Core domain types (`AppConfig`, `LessonItem`, `LessonStage`, `CourseEvent`) and trait seams (`Translator`, `TtsEngine`, `AudioProcessor`, `Transcriber`).
-- `src/srt.rs`: SRT parser, atomic writer (`.tmp` + rename), and artifact validators.
-- `src/adapters.rs`: Concrete adapters (`HttpTranslator`, `HttpTtsEngine`, `FfmpegAudioProcessor`, `HybridTranscriber`, `scan_course`, `check_environment`).
-- `src/engine.rs`: `DubEngine` 3-stage concurrent pipeline, retry/fallback logic, and PCM timeline assembly.
-- `src/cli.rs` & `src/main.rs` & `ui/app.slint`: CLI runner and Slint desktop GUI.
+- `src/seams.rs`: domain types (`AppConfig`, `LessonItem`, `LessonStage`, `CourseEvent`) and trait boundaries (`Translator`, `TtsEngine`, `AudioProcessor`, `Transcriber`).
+- `src/srt.rs`: SRT parser, atomic writer, and artifact validators.
+- `src/adapters.rs`: HTTP translator, TTS engine, FFmpeg audio processor, hybrid transcriber, folder scanner, and environment checks.
+- `src/engine.rs`: `DubEngine` pipeline, retry and fallback logic, and PCM timeline assembly.
+- `src/cli.rs`, `src/main.rs`, `ui/app.slint`: CLI runner and Slint desktop interface.

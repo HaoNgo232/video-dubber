@@ -330,3 +330,12 @@ fn test_check_environment_warns_when_vieneu_unavailable() {
         report.warnings
     );
 }
+
+#[test]
+fn test_default_config_is_provider_agnostic() {
+    let cfg = AppConfig::default();
+    if std::env::var("OPENAI_BASE_URL").is_err() && std::env::var("NINEROUTER_URL").is_err() {
+        assert_eq!(cfg.ninerouter_url, "https://api.openai.com");
+    }
+    assert!(!cfg.chat_model.starts_with("ocg/"));
+}

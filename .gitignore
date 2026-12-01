@@ -2,3 +2,5 @@ target/
 *.log
 *.config.json
 Cargo.lock
+promo-video/
+node_modules/

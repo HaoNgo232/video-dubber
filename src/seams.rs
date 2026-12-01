@@ -2,6 +2,8 @@ use crate::srt::SrtEntry;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -16,6 +18,14 @@ pub struct AppConfig {
     pub concurrency: usize,
     #[serde(default = "default_vieneu_url")]
     pub vieneu_url: String,
+    #[serde(default = "default_stt_provider")]
+    pub stt_provider: String,
+    #[serde(default)]
+    pub stt_api_url: String,
+    #[serde(default)]
+    pub stt_api_key: String,
+    #[serde(default = "default_stt_model")]
+    pub stt_model: String,
 }
 
 fn default_concurrency() -> usize {
@@ -26,9 +36,18 @@ fn default_vieneu_url() -> String {
     std::env::var("VIENEU_URL").unwrap_or_else(|_| "http://localhost:8000".to_string())
 }
 
+fn default_stt_provider() -> String {
+    "auto".to_string()
+}
+
+fn default_stt_model() -> String {
+    "whisper-large-v3-turbo".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LessonStage {
     Pending,
+    Transcribing,
     Translating,
     QueuedForTts,
     Synthesizing,
@@ -49,6 +68,7 @@ pub struct EnvCheckReport {
     pub has_ffmpeg: bool,
     pub has_ffprobe: bool,
     pub has_vlc: bool,
+    pub has_local_whisper: bool,
     pub ninerouter_ok: bool,
     pub vieneu_ok: bool,
     pub warnings: Vec<String>,
@@ -77,6 +97,10 @@ impl Default for AppConfig {
             max_speed: 1.5,
             concurrency: 3,
             vieneu_url: default_vieneu_url(),
+            stt_provider: default_stt_provider(),
+            stt_api_url: String::new(),
+            stt_api_key: String::new(),
+            stt_model: default_stt_model(),
         }
     }
 }
@@ -135,6 +159,7 @@ pub struct LessonItem {
     pub video_path: Option<PathBuf>,
     pub out_srt_path: PathBuf,
     pub out_audio_path: PathBuf,
+    pub has_source_srt: bool,
     pub has_srt_vi: bool,
     pub has_audio_vi: bool,
     pub last_error: Option<String>,
@@ -186,4 +211,27 @@ pub trait AudioProcessor: Sync {
     fn decode_pcm_s16le(&self, raw_bytes: &[u8], atempo: Option<f32>) -> Result<Vec<i16>, String>;
     fn encode_m4a(&self, pcm_samples: &[i16], out_path: &Path) -> Result<(), String>;
     fn probe_duration_ms(&self, video_path: Option<&Path>, fallback_ms: u64) -> u64;
+}
+
+/// Seam 4: Speech-to-text subtitle generator.
+pub trait Transcriber: Sync {
+    fn transcribe(
+        &self,
+        cfg: &AppConfig,
+        video_path: &Path,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<Vec<SrtEntry>, String>;
+}
+
+pub struct NoopTranscriber;
+
+impl Transcriber for NoopTranscriber {
+    fn transcribe(
+        &self,
+        _cfg: &AppConfig,
+        _video_path: &Path,
+        _cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        Err("Không có bộ tạo phụ đề (Transcriber) được cấu hình".to_string())
+    }
 }

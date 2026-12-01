@@ -4,9 +4,9 @@
 
 **Blocked by:** 01 (Video-First Scan & Missing-Subtitle UI State)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `Transcriber` trait and STT config fields (`stt_provider`, `stt_api_url`, `stt_api_key`, `stt_model`) are added cleanly.
-- [ ] `HybridTranscriber` tries Local Whisper first with retries, then falls back to `/v1/audio/transcriptions` (with cancellable retries) on missing binary or repeated local failure.
-- [ ] `check_environment` reports Local Whisper availability without blocking execution when API fallback is available.
-- [ ] Automated tests verify local->API fallback behavior and error reporting without network or real Whisper binaries.
+- [x] `Transcriber` trait and STT config fields (`stt_provider`, `stt_api_url`, `stt_api_key`, `stt_model`) are added cleanly.
+- [x] `HybridTranscriber` tries Local Whisper first with retries, then falls back to `/v1/audio/transcriptions` (with cancellable retries) on missing binary or repeated local failure.
+- [x] `check_environment` reports Local Whisper availability without blocking execution when API fallback is available.
+- [x] Automated tests verify local->API fallback behavior and error reporting without network or real Whisper binaries.

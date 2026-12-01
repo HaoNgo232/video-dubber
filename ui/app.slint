@@ -25,6 +25,10 @@ export component AppWindow inherits Window {
     in-out property <[string]> chat-models: ["ocg/deepseek-v4.1-flash", "Tùy chỉnh..."];
     in-out property <string> chat-model: "ocg/deepseek-v4.1-flash";
     in-out property <int> jobs-preset-idx: 2;
+    in-out property <int> stt-provider-idx: 0;
+    in-out property <string> stt-api-url: "";
+    in-out property <string> stt-api-key: "";
+    in-out property <string> stt-model: "whisper-large-v3-turbo";
     in-out property <string> input-dir: "";
     in-out property <string> output-dir: "output_vi";
 
@@ -321,6 +325,12 @@ export component AppWindow inherits Window {
                         enabled: !root.is-running;
                         clicked => { root.filter-mode = 3; root.filter-changed(); }
                     }
+                    Button {
+                        text: "Chưa có phụ đề";
+                        primary: root.filter-mode == 4;
+                        enabled: !root.is-running;
+                        clicked => { root.filter-mode = 4; root.filter-changed(); }
+                    }
 
                     LineEdit {
                         text <=> root.search-query;
@@ -388,7 +398,7 @@ export component AppWindow inherits Window {
                                     // Minimalist 6px status dot + text
                                     HorizontalLayout {
                                         spacing: 6px;
-                                        width: 112px;
+                                        width: 134px;
                                         alignment: start;
                                         Rectangle {
                                             width: 7px;
@@ -398,15 +408,17 @@ export component AppWindow inherits Window {
                                             background: row.status-kind == 2 ? #2A9D8F :
                                                         row.status-kind == 3 ? #EF4444 :
                                                         row.status-kind == 4 ? #F59E0B :
+                                                        row.status-kind == 5 ? #A855F7 :
                                                         row.status-kind == 1 ? #38BDF8 : #64748B;
                                         }
                                         Text {
                                             text: row.status;
                                             color: row.status-kind == 3 ? #FCA5A5 :
                                                    row.status-kind == 4 ? #FCD34D :
+                                                   row.status-kind == 5 ? #D8B4FE :
                                                    row.status-kind == 1 ? #7DD3FC : #8A9BA3;
                                             font-size: 12px;
-                                            font-weight: row.status-kind == 1 || row.status-kind == 3 || row.status-kind == 4 ? 600 : 400;
+                                            font-weight: row.status-kind == 1 || row.status-kind == 3 || row.status-kind == 4 || row.status-kind == 5 ? 600 : 400;
                                             vertical-alignment: center;
                                         }
                                     }
@@ -612,6 +624,70 @@ export component AppWindow inherits Window {
                                             LineEdit { height: 36px; text <=> root.output-dir; enabled: !root.is-running; horizontal-stretch: 1; }
                                             Button { height: 36px; width: 72px; text: "Chọn..."; enabled: !root.is-running; clicked => { root.browse-output(); } }
                                             Button { height: 36px; width: 96px; text: "Mở thư mục"; clicked => { root.open-output-folder(); } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Section 4: Tự động tạo phụ đề (STT)
+                        Rectangle {
+                            background: #0D1518;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: #1E2D35;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                Text { text: "4. Tự động tạo phụ đề (STT / Whisper)"; color: #2A9D8F; font-size: 13.5px; font-weight: 600; }
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        width: 220px;
+                                        Text { text: "Chế độ STT"; color: #8A9BA3; font-size: 12px; }
+                                        ComboBox {
+                                            height: 36px;
+                                            enabled: !root.is-running;
+                                            current-index <=> root.stt-provider-idx;
+                                            model: ["Tự động (Local -> API)", "Chỉ Local Whisper", "Chỉ API"];
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        horizontal-stretch: 1;
+                                        Text { text: "STT Model"; color: #8A9BA3; font-size: 12px; }
+                                        LineEdit {
+                                            height: 36px;
+                                            text <=> root.stt-model;
+                                            enabled: !root.is-running;
+                                            placeholder-text: "whisper-large-v3-turbo";
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        horizontal-stretch: 1;
+                                        Text { text: "STT API URL (để trống = dùng 9Router URL)"; color: #8A9BA3; font-size: 12px; }
+                                        LineEdit {
+                                            height: 36px;
+                                            text <=> root.stt-api-url;
+                                            enabled: !root.is-running;
+                                            placeholder-text: "https://api.groq.com/openai hoặc để trống";
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        horizontal-stretch: 1;
+                                        Text { text: "STT API Key (để trống = dùng 9Router Key)"; color: #8A9BA3; font-size: 12px; }
+                                        LineEdit {
+                                            height: 36px;
+                                            text <=> root.stt-api-key;
+                                            input-type: password;
+                                            enabled: !root.is-running;
+                                            placeholder-text: "gsk_... hoặc để trống";
                                         }
                                     }
                                 }

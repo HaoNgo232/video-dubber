@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # Auto-Subtitle Generation (STT) & Missing-Subtitle State
 

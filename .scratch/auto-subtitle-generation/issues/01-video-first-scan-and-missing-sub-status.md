@@ -4,9 +4,9 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `scan_course` discovers all `.mp4`/`.mkv`/`.webm` videos even when no `.srt` file exists.
-- [ ] `LessonItem` tracks `has_source_srt`; missing/empty `.srt` sets `has_source_srt = false`.
-- [ ] GUI displays `Chưa có phụ đề` status badge and a working `Chưa có phụ đề` filter pill.
-- [ ] Unit tests verify `scan_course` detects videos without `.srt` as `has_source_srt = false` and finds `.srt` in either input or output directories.
+- [x] `scan_course` discovers all `.mp4`/`.mkv`/`.webm` videos even when no `.srt` file exists.
+- [x] `LessonItem` tracks `has_source_srt`; missing/empty `.srt` sets `has_source_srt = false`.
+- [x] GUI displays `Chưa có phụ đề` status badge and a working `Chưa có phụ đề` filter pill.
+- [x] Unit tests verify `scan_course` detects videos without `.srt` as `has_source_srt = false` and finds `.srt` in either input or output directories.

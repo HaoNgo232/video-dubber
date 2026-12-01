@@ -4,9 +4,9 @@
 
 **Blocked by:** 02 (Transcriber Seam with Local-First Whisper & API Fallback)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `DubEngine` invokes `Transcriber` when `has_source_srt` is false, writes `.srt` atomically, and transitions to `Translating` -> `QueuedForTts` -> `Synthesizing` -> `Done`.
-- [ ] GUI displays `Đang tạo phụ đề...` in real time during transcription.
-- [ ] Integration tests with `FakeTranscriber` verify full 3-stage execution, atomic `.srt` persistence, and error/cancel isolation when transcription fails.
-- [ ] Full `cargo test` and `cargo clippy --all-targets -- -D warnings` pass cleanly.
+- [x] `DubEngine` invokes `Transcriber` when `has_source_srt` is false, writes `.srt` atomically, and transitions to `Translating` -> `QueuedForTts` -> `Synthesizing` -> `Done`.
+- [x] GUI displays `Đang tạo phụ đề...` in real time during transcription.
+- [x] Integration tests with `FakeTranscriber` verify full 3-stage execution, atomic `.srt` persistence, and error/cancel isolation when transcription fails.
+- [x] Full `cargo test` and `cargo clippy --all-targets -- -D warnings` pass cleanly.

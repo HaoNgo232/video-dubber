@@ -317,8 +317,8 @@ impl AudioProcessor for FfmpegAudioProcessor {
         let output = run_ffmpeg_with_stdin(child, raw_bytes, "ffmpeg decode")?;
 
         let mut samples = Vec::with_capacity(output.stdout.len() / 2);
-        for chunk in output.stdout.chunks_exact(2) {
-            samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+        for &[b0, b1] in output.stdout.as_chunks::<2>().0 {
+            samples.push(i16::from_le_bytes([b0, b1]));
         }
         Ok(samples)
     }

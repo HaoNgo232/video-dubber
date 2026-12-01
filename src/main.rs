@@ -3,7 +3,7 @@
 use clap::Parser;
 use video_dubber::adapters::{
     check_environment, fetch_ninerouter_models, launch_vlc, open_folder_in_explorer, scan_course,
-    FfmpegAudioProcessor, HttpTranslator, HttpTtsEngine,
+    FfmpegAudioProcessor, HttpTranslator, HttpTtsEngine, HybridTranscriber,
 };
 use video_dubber::cli::{run_cli_with_engine, CliArgs};
 use video_dubber::engine::DubEngine;
@@ -62,6 +62,22 @@ fn preset_from_jobs(jobs: usize) -> i32 {
     (jobs.clamp(1, 8) - 1) as i32
 }
 
+fn stt_provider_from_idx(idx: i32) -> &'static str {
+    match idx {
+        1 => "local",
+        2 => "api",
+        _ => "auto",
+    }
+}
+
+fn idx_from_stt_provider(provider: &str) -> i32 {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "local" => 1,
+        "api" => 2,
+        _ => 0,
+    }
+}
+
 fn lesson_status_info(
     item: &LessonItem,
     stage_map: &HashMap<usize, LessonStage>,
@@ -69,12 +85,19 @@ fn lesson_status_info(
 ) -> (&'static str, i32) {
     if let Some(stage) = stage_map.get(&idx) {
         return match stage {
+            LessonStage::Transcribing => ("Đang tạo phụ đề...", 1),
             LessonStage::Translating => ("Đang dịch...", 1),
             LessonStage::QueuedForTts => ("Chờ lồng tiếng", 4),
             LessonStage::Synthesizing => ("Đang lồng tiếng...", 1),
             LessonStage::Done => ("Hoàn tất", 2),
             LessonStage::Error(_) => ("Lỗi", 3),
-            LessonStage::Cancelled | LessonStage::Pending => ("Chưa làm", 0),
+            LessonStage::Cancelled | LessonStage::Pending => {
+                if item.has_source_srt {
+                    ("Chưa làm", 0)
+                } else {
+                    ("Chưa có phụ đề", 5)
+                }
+            }
         };
     }
     if item.last_error.is_some() {
@@ -83,6 +106,8 @@ fn lesson_status_info(
         ("Hoàn tất", 2)
     } else if item.has_srt_vi {
         ("Đã dịch", 0)
+    } else if !item.has_source_srt {
+        ("Chưa có phụ đề", 5)
     } else {
         ("Chưa làm", 0)
     }
@@ -107,6 +132,7 @@ fn refresh_visible_lessons(
             1 => kind == 0,
             2 => kind == 3,
             3 => kind == 2,
+            4 => kind == 5,
             _ => true,
         };
         let matches_query = query.is_empty() || it.rel_title.to_lowercase().contains(&query);
@@ -133,6 +159,10 @@ fn read_cfg_from_ui_no_save(ui: &AppWindow) -> AppConfig {
     cfg.tts_model = ui.get_tts_model().to_string();
     cfg.chat_model = ui.get_chat_model().to_string();
     cfg.concurrency = jobs_from_preset(ui.get_jobs_preset_idx());
+    cfg.stt_provider = stt_provider_from_idx(ui.get_stt_provider_idx()).to_string();
+    cfg.stt_api_url = ui.get_stt_api_url().to_string();
+    cfg.stt_api_key = ui.get_stt_api_key().to_string();
+    cfg.stt_model = ui.get_stt_model().to_string();
     cfg.input_dir = ui.get_input_dir().to_string();
     cfg.output_dir = ui.get_output_dir().to_string();
     cfg
@@ -207,7 +237,8 @@ fn main() {
         let translator = HttpTranslator::new().expect("HTTP translator init");
         let tts = HttpTtsEngine::new().expect("HTTP TTS init");
         let audio = FfmpegAudioProcessor;
-        let engine = DubEngine::new(&translator, &tts, &audio);
+        let transcriber = HybridTranscriber::new().expect("HTTP transcriber init");
+        let engine = DubEngine::new(&translator, &tts, &audio).with_transcriber(&transcriber);
         let code = run_cli_with_engine(&args, &engine);
         std::process::exit(code);
     }
@@ -223,6 +254,10 @@ fn main() {
     ui.set_chat_model(SharedString::from(cfg.chat_model.as_str()));
     apply_models_to_ui(&ui, vec![cfg.chat_model.clone()]);
     ui.set_jobs_preset_idx(preset_from_jobs(cfg.concurrency));
+    ui.set_stt_provider_idx(idx_from_stt_provider(&cfg.stt_provider));
+    ui.set_stt_api_url(SharedString::from(cfg.stt_api_url.as_str()));
+    ui.set_stt_api_key(SharedString::from(file_cfg.stt_api_key.as_str()));
+    ui.set_stt_model(SharedString::from(cfg.stt_model.as_str()));
     ui.set_input_dir(SharedString::from(cfg.input_dir.as_str()));
     ui.set_output_dir(SharedString::from(cfg.output_dir.as_str()));
     if cfg.ninerouter_key.trim().is_empty() {
@@ -511,7 +546,8 @@ fn main() {
                     let translator = HttpTranslator::new().expect("HTTP translator init");
                     let tts = HttpTtsEngine::new().expect("HTTP TTS init");
                     let audio = FfmpegAudioProcessor;
-                    let engine = DubEngine::new(&translator, &tts, &audio);
+                    let transcriber = HybridTranscriber::new().expect("HTTP transcriber init");
+                    let engine = DubEngine::new(&translator, &tts, &audio).with_transcriber(&transcriber);
 
                     let selected: Vec<(usize, LessonItem)> = {
                         let ls = lessons_state_bg.lock().unwrap();
@@ -551,20 +587,27 @@ fn main() {
                                         }
                                         completed_count.fetch_add(1, Ordering::Relaxed);
                                     }
+                                    LessonStage::Translating => {
+                                        if let Some(slot) = lessons_state_bg.lock().unwrap().get_mut(orig_idx) {
+                                            slot.has_source_srt = true;
+                                        }
+                                    }
                                     LessonStage::QueuedForTts => {
                                         if let Some(slot) = lessons_state_bg.lock().unwrap().get_mut(orig_idx) {
+                                            slot.has_source_srt = true;
                                             slot.has_srt_vi = true;
                                         }
                                     }
                                     _ => {}
                                 }
 
-                                let (active_trans, active_tts) = {
+                                let (active_stt, active_trans, active_tts) = {
                                     let mut smap = stage_map_bg.lock().unwrap();
                                     smap.insert(orig_idx, stage.clone());
+                                    let stt = smap.values().filter(|s| matches!(s, LessonStage::Transcribing)).count();
                                     let t = smap.values().filter(|s| matches!(s, LessonStage::Translating)).count();
                                     let s = smap.values().filter(|s| matches!(s, LessonStage::Synthesizing)).count();
-                                    (t, s)
+                                    (stt, t, s)
                                 };
 
                                 let done_now = completed_count.load(Ordering::Relaxed);
@@ -578,9 +621,14 @@ fn main() {
                                     if let Some(ui) = ui_w.upgrade() {
                                         ui.set_progress(prog);
                                         if !cancel_ui.load(Ordering::Relaxed) {
+                                            let stt_part = if active_stt > 0 {
+                                                format!("Tạo phụ đề: {}, ", active_stt)
+                                            } else {
+                                                String::new()
+                                            };
                                             ui.set_status_text(SharedString::from(format!(
-                                                "Tiến độ {}/{} xong (Đang dịch: {}, Đang lồng tiếng: {})",
-                                                done_now, total, active_trans, active_tts
+                                                "Tiến độ {}/{} xong ({}Đang dịch: {}, Đang lồng tiếng: {})",
+                                                done_now, total, stt_part, active_trans, active_tts
                                             )));
                                         }
                                         if let LessonStage::Error(err) = &stage {

@@ -1,11 +1,11 @@
-use video_dubber::adapters::{scan_course, HttpTranslator};
+use video_dubber::adapters::{scan_course, HttpTranslator, HybridTranscriber};
 use video_dubber::engine::{
     compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence, DubEngine,
     FALLBACK_TTS_MODEL,
 };
 use video_dubber::seams::{
-    AppConfig, AudioProcessor, CourseEvent, HttpError, LessonItem, LessonStage, Translator,
-    TtsEngine,
+    AppConfig, AudioProcessor, CourseEvent, HttpError, LessonItem, LessonStage, NoopTranscriber,
+    Transcriber, Translator, TtsEngine,
 };
 use video_dubber::srt::{parse_srt_file, SrtEntry};
 use std::fs;
@@ -76,6 +76,7 @@ fn test_config_with_url(url: String) -> AppConfig {
         max_speed: 1.5,
         concurrency: 1,
         vieneu_url: "http://127.0.0.1:0".to_string(),
+        ..AppConfig::default()
     }
 }
 
@@ -242,6 +243,7 @@ fn make_lesson(root: &Path, name: &str) -> LessonItem {
         video_path: None,
         out_srt_path,
         out_audio_path,
+        has_source_srt: true,
         has_srt_vi: false,
         has_audio_vi: false,
         last_error: None,
@@ -871,4 +873,278 @@ fn resilience_5b_dub_engine_sanitizes_xml_chars_before_tts() {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let res = engine.process_lesson(&cfg, &lesson, false, &cancel_flag, &mut |_| {});
     assert_eq!(res.status, "done", "Expected sanitized TTS call to succeed: {:?}", res.error);
+}
+
+// --- Auto-Subtitle Generation (STT) Tests ---
+
+struct FakeTranscriberOk {
+    calls: AtomicUsize,
+}
+
+impl Transcriber for FakeTranscriberOk {
+    fn transcribe(
+        &self,
+        _cfg: &AppConfig,
+        _video_path: &Path,
+        _cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![SrtEntry {
+            index: 1,
+            start_ms: 0,
+            end_ms: 1500,
+            text: "Transcribed English".to_string(),
+        }])
+    }
+}
+
+struct FailingTranscriber;
+
+impl Transcriber for FailingTranscriber {
+    fn transcribe(
+        &self,
+        _cfg: &AppConfig,
+        _video_path: &Path,
+        _cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        Err("STT transcription failed".to_string())
+    }
+}
+
+// Auto-Sub 1: scan_course video-first discovery and has_source_srt detection
+#[test]
+fn auto_sub_1_scan_course_detects_video_missing_srt() {
+    let temp = TempDirGuard::new("auto_sub_1_scan");
+    let input_dir = temp.path().join("input");
+    let output_dir = temp.path().join("output");
+    fs::create_dir_all(&input_dir).unwrap();
+    fs::create_dir_all(&output_dir).unwrap();
+
+    // 1. Video with no .srt anywhere -> has_source_srt == false
+    fs::write(input_dir.join("01_no_sub.mp4"), b"fake-mp4").unwrap();
+
+    // 2. Video with .srt beside it in input_dir -> has_source_srt == true
+    fs::write(input_dir.join("02_in_sub.mp4"), b"fake-mp4").unwrap();
+    write_sample_srt(&input_dir.join("02_in_sub.srt"), "Input subtitle");
+
+    // 3. Video with .srt in output_dir -> has_source_srt == true
+    fs::write(input_dir.join("03_out_sub.mp4"), b"fake-mp4").unwrap();
+    write_sample_srt(&output_dir.join("03_out_sub.srt"), "Generated subtitle");
+
+    // 4. Standalone .srt with no video -> still discovered with has_source_srt == true
+    write_sample_srt(&input_dir.join("04_standalone.srt"), "Standalone subtitle");
+
+    let items = scan_course(&input_dir, &output_dir);
+    assert_eq!(items.len(), 4, "Expected 4 discovered items, got {}", items.len());
+
+    let no_sub = items.iter().find(|i| i.rel_title == "01_no_sub").unwrap();
+    assert!(!no_sub.has_source_srt, "01_no_sub must have has_source_srt == false");
+    assert!(no_sub.video_path.is_some());
+
+    let in_sub = items.iter().find(|i| i.rel_title == "02_in_sub").unwrap();
+    assert!(in_sub.has_source_srt, "02_in_sub must have has_source_srt == true");
+    assert_eq!(in_sub.srt_path, input_dir.join("02_in_sub.srt"));
+
+    let out_sub = items.iter().find(|i| i.rel_title == "03_out_sub").unwrap();
+    assert!(out_sub.has_source_srt, "03_out_sub must have has_source_srt == true");
+    assert_eq!(out_sub.srt_path, output_dir.join("03_out_sub.srt"));
+
+    let standalone = items.iter().find(|i| i.rel_title == "04_standalone").unwrap();
+    assert!(standalone.has_source_srt, "04_standalone must have has_source_srt == true");
+    assert!(standalone.video_path.is_none());
+}
+
+// Auto-Sub 2: 3-stage pipeline transcribes missing SRT, writes atomically, then translates and synthesizes
+#[test]
+fn auto_sub_2_three_stage_pipeline_transcribes_then_translates_and_tts() {
+    let temp = TempDirGuard::new("auto_sub_2_pipeline");
+    let input_dir = temp.path().join("input");
+    let output_dir = temp.path().join("output");
+    fs::create_dir_all(&input_dir).unwrap();
+    fs::create_dir_all(&output_dir).unwrap();
+
+    let video_path = input_dir.join("lesson_no_sub.mp4");
+    fs::write(&video_path, b"fake-mp4").unwrap();
+
+    let lesson = LessonItem {
+        rel_title: "lesson_no_sub".to_string(),
+        srt_path: output_dir.join("lesson_no_sub.srt"),
+        video_path: Some(video_path),
+        out_srt_path: output_dir.join("lesson_no_sub.vi.srt"),
+        out_audio_path: output_dir.join("lesson_no_sub.vi.m4a"),
+        has_source_srt: false,
+        has_srt_vi: false,
+        has_audio_vi: false,
+        last_error: None,
+    };
+
+    let cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    let transcriber = FakeTranscriberOk {
+        calls: AtomicUsize::new(0),
+    };
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let tts = OkTts {
+        calls: AtomicUsize::new(0),
+    };
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio).with_transcriber(&transcriber);
+    engine.retry_delay_ms = 0;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let stages: Mutex<Vec<LessonStage>> = Mutex::new(Vec::new());
+    let results = engine.process_course(&cfg, std::slice::from_ref(&lesson), false, &cancel_flag, &|ev| {
+        if let CourseEvent::StageChanged { stage, .. } = ev {
+            stages.lock().unwrap().push(stage);
+        }
+    });
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, "done", "Expected done: {:?}", results[0].error);
+    assert_eq!(transcriber.calls.load(Ordering::SeqCst), 1);
+    assert!(lesson.srt_path.exists(), "Generated .srt must be persisted in output_dir");
+    let parsed_src = parse_srt_file(&lesson.srt_path).unwrap();
+    assert_eq!(parsed_src.len(), 1);
+    assert_eq!(parsed_src[0].text, "Transcribed English");
+
+    let recorded = stages.into_inner().unwrap();
+    assert!(recorded.contains(&LessonStage::Transcribing));
+    assert!(recorded.contains(&LessonStage::Translating));
+    assert!(recorded.contains(&LessonStage::QueuedForTts));
+    assert!(recorded.contains(&LessonStage::Synthesizing));
+    assert!(recorded.contains(&LessonStage::Done));
+}
+
+// Auto-Sub 3: Transcriber error isolates failure, leaves no .srt, and lets other lessons succeed
+#[test]
+fn auto_sub_3_transcriber_error_isolates_failure_and_leaves_no_srt() {
+    let temp = TempDirGuard::new("auto_sub_3_err");
+    let input_dir = temp.path().join("input");
+    let output_dir = temp.path().join("output");
+    fs::create_dir_all(&input_dir).unwrap();
+    fs::create_dir_all(&output_dir).unwrap();
+
+    let fail_video = input_dir.join("01_fail.mp4");
+    fs::write(&fail_video, b"fake-mp4").unwrap();
+    let lesson_fail = LessonItem {
+        rel_title: "01_fail".to_string(),
+        srt_path: output_dir.join("01_fail.srt"),
+        video_path: Some(fail_video),
+        out_srt_path: output_dir.join("01_fail.vi.srt"),
+        out_audio_path: output_dir.join("01_fail.vi.m4a"),
+        has_source_srt: false,
+        has_srt_vi: false,
+        has_audio_vi: false,
+        last_error: None,
+    };
+    let lesson_ok = make_lesson(temp.path(), "02_ok");
+
+    let cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    let transcriber = FailingTranscriber;
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let tts = OkTts {
+        calls: AtomicUsize::new(0),
+    };
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio).with_transcriber(&transcriber);
+    engine.retry_delay_ms = 0;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let results = engine.process_course(
+        &cfg,
+        &[lesson_fail.clone(), lesson_ok],
+        false,
+        &cancel_flag,
+        &|_| {},
+    );
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].status, "error");
+    assert!(
+        !lesson_fail.srt_path.exists(),
+        "Failed transcription must leave no .srt on disk"
+    );
+    assert_eq!(results[1].status, "done");
+}
+
+fn write_minimal_silent_wav(path: &Path) {
+    let sample_rate: u32 = 16000;
+    let num_samples: u32 = 1600; // 100ms
+    let data_bytes: u32 = num_samples * 2;
+    let riff_size: u32 = 36 + data_bytes;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    wav.resize(44 + data_bytes as usize, 0);
+    fs::write(path, wav).unwrap();
+}
+
+// Auto-Sub 4: HybridTranscriber API fallback mock + NoopTranscriber/missing-video error handling
+#[test]
+fn auto_sub_4_hybrid_transcriber_api_fallback_mock() {
+    let temp = TempDirGuard::new("auto_sub_4_hybrid");
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+
+    // 1. NoopTranscriber returns clear error
+    let noop = NoopTranscriber;
+    assert!(noop.transcribe(&cfg, Path::new("missing.mp4"), &cancel_flag).is_err());
+
+    // 2. HybridTranscriber with missing video returns Err without panicking
+    let hybrid = HybridTranscriber::new().expect("HybridTranscriber::new");
+    let missing_res = hybrid.transcribe(&cfg, &temp.path().join("nonexistent.mp4"), &cancel_flag);
+    assert!(missing_res.is_err());
+
+    // 3. HybridTranscriber API mode against local mock /v1/audio/transcriptions (when ffmpeg is installed)
+    let wav_path = temp.path().join("silent.wav");
+    write_minimal_silent_wav(&wav_path);
+
+    let srt_body = "1\n00:00:00,000 --> 00:00:01,500\nMock API transcript\n\n".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                srt_body.len(),
+                srt_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    cfg.stt_provider = "api".to_string();
+    cfg.stt_api_url = format!("http://{}", addr);
+    cfg.stt_api_key = "test-stt-key".to_string();
+
+    let api_res = hybrid.transcribe(&cfg, &wav_path, &cancel_flag);
+    match api_res {
+        Ok(entries) => {
+            let _ = handle.join();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].text, "Mock API transcript");
+        }
+        Err(err) if err.contains("Failed to spawn ffmpeg") => {
+            // Drop listener thread cleanly if ffmpeg is not installed in PATH
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = handle.join();
+        }
+        Err(other) => panic!("Unexpected HybridTranscriber API error: {}", other),
+    }
 }

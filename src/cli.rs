@@ -158,6 +158,7 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
                 }
                 let title = &target_lessons[index].rel_title;
                 match stage {
+                    LessonStage::Transcribing => println!("[{}/{}] Transcribing: {}", index + 1, total, title),
                     LessonStage::Translating => println!("[{}/{}] Translating: {}", index + 1, total, title),
                     LessonStage::Synthesizing => println!("[{}/{}] Synthesizing: {}", index + 1, total, title),
                     LessonStage::Done => println!("[{}/{}] DONE: {}", index + 1, total, title),

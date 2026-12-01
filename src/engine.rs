@@ -1,8 +1,8 @@
 use crate::seams::{
-    AppConfig, AudioProcessor, CourseEvent, LessonItem, LessonResult, LessonStage, Translator,
-    TtsEngine,
+    AppConfig, AudioProcessor, CourseEvent, LessonItem, LessonResult, LessonStage,
+    NoopTranscriber, Transcriber, Translator, TtsEngine,
 };
-use crate::srt::{parse_srt_file, write_srt_file, SrtEntry};
+use crate::srt::{is_valid_srt_artifact, parse_srt_file, write_srt_file, SrtEntry};
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,10 +14,13 @@ pub const SAMPLE_RATE: usize = 48_000;
 pub const FALLBACK_TTS_MODEL: &str = "edge-tts/vi-VN-NamMinhNeural";
 pub const FADE_SAMPLES: usize = 144; // 3ms at 48kHz
 
+static NOOP_TRANSCRIBER: NoopTranscriber = NoopTranscriber;
+
 pub struct DubEngine<'a> {
     pub translator: &'a dyn Translator,
     pub tts: &'a dyn TtsEngine,
     pub audio: &'a dyn AudioProcessor,
+    pub transcriber: &'a dyn Transcriber,
     pub retry_delay_ms: u64,
 }
 
@@ -31,8 +34,14 @@ impl<'a> DubEngine<'a> {
             translator,
             tts,
             audio,
+            transcriber: &NOOP_TRANSCRIBER,
             retry_delay_ms: 1000,
         }
+    }
+
+    pub fn with_transcriber(mut self, transcriber: &'a dyn Transcriber) -> Self {
+        self.transcriber = transcriber;
+        self
     }
 
     pub fn tts_workers_for_model(tts_model: &str, concurrency: usize) -> usize {
@@ -84,11 +93,6 @@ impl<'a> DubEngine<'a> {
                         let Some(idx) = next_idx else { break };
                         let lesson = &lessons[idx];
 
-                        on_event(CourseEvent::StageChanged {
-                            index: idx,
-                            stage: LessonStage::Translating,
-                        });
-
                         let mut log_fn = |msg: &str| {
                             on_event(CourseEvent::Log {
                                 index: idx,
@@ -96,6 +100,39 @@ impl<'a> DubEngine<'a> {
                                 message: msg.to_string(),
                             });
                         };
+
+                        if !lesson.has_source_srt && !is_valid_srt_artifact(&lesson.srt_path) {
+                            on_event(CourseEvent::StageChanged {
+                                index: idx,
+                                stage: LessonStage::Transcribing,
+                            });
+                            if let Err((status, err)) =
+                                self.ensure_source_srt(cfg, lesson, cancel_flag, &mut log_fn)
+                            {
+                                let stage = if status == "cancelled" {
+                                    LessonStage::Cancelled
+                                } else {
+                                    LessonStage::Error(err.clone())
+                                };
+                                let res = LessonResult {
+                                    title: lesson.rel_title.clone(),
+                                    status,
+                                    translated_cues: 0,
+                                    synthesized_utterances: 0,
+                                    active_tts_model: cfg.tts_model.clone(),
+                                    error: Some(err),
+                                };
+                                results_slots.lock().unwrap()[idx] = Some(res.clone());
+                                on_event(CourseEvent::StageChanged { index: idx, stage });
+                                on_event(CourseEvent::LessonCompleted(res));
+                                continue;
+                            }
+                        }
+
+                        on_event(CourseEvent::StageChanged {
+                            index: idx,
+                            stage: LessonStage::Translating,
+                        });
 
                         match self.translate_lesson(cfg, lesson, cancel_flag, &mut log_fn) {
                             Ok(vi_entries) => {
@@ -248,6 +285,46 @@ impl<'a> DubEngine<'a> {
         out
     }
 
+    fn ensure_source_srt(
+        &self,
+        cfg: &AppConfig,
+        lesson: &LessonItem,
+        cancel_flag: &Arc<AtomicBool>,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<(), (String, String)> {
+        if lesson.has_source_srt || is_valid_srt_artifact(&lesson.srt_path) {
+            return Ok(());
+        }
+        let Some(video_path) = &lesson.video_path else {
+            return Err((
+                "error".to_string(),
+                "Không tìm thấy file phụ đề gốc (.srt) hoặc video nguồn".to_string(),
+            ));
+        };
+        log("  Chưa có phụ đề gốc — đang tạo phụ đề tự động (STT)...");
+        let entries = self
+            .transcriber
+            .transcribe(cfg, video_path, cancel_flag)
+            .map_err(|err| {
+                let status = if cancel_flag.load(Ordering::Relaxed) {
+                    "cancelled"
+                } else {
+                    "error"
+                };
+                (status.to_string(), err)
+            })?;
+        if entries.is_empty() {
+            return Err((
+                "error".to_string(),
+                "Bộ tạo phụ đề trả về 0 câu".to_string(),
+            ));
+        }
+        write_srt_file(&lesson.srt_path, &entries)
+            .map_err(|err| ("error".to_string(), err))?;
+        log(&format!("  Đã tạo {} câu phụ đề gốc.", entries.len()));
+        Ok(())
+    }
+
     pub fn process_lesson(
         &self,
         cfg: &AppConfig,
@@ -256,6 +333,17 @@ impl<'a> DubEngine<'a> {
         cancel_flag: &Arc<AtomicBool>,
         log: &mut dyn FnMut(&str),
     ) -> LessonResult {
+        if let Err((status, err)) = self.ensure_source_srt(cfg, lesson, cancel_flag, log) {
+            return LessonResult {
+                title: lesson.rel_title.clone(),
+                status,
+                translated_cues: 0,
+                synthesized_utterances: 0,
+                active_tts_model: cfg.tts_model.clone(),
+                error: Some(err),
+            };
+        }
+
         let vi_entries = match self.translate_lesson(cfg, lesson, cancel_flag, log) {
             Ok(e) => e,
             Err((status, translated_cues, err)) => {

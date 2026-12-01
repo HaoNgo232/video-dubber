@@ -1,14 +1,18 @@
 use crate::seams::{
-    AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, Translator, TtsEngine,
+    AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, Transcriber, Translator,
+    TtsEngine,
 };
-use crate::srt::SrtEntry;
+use crate::srt::{is_valid_audio_artifact, is_valid_srt_artifact, parse_srt_str, SrtEntry};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -406,6 +410,16 @@ impl AudioProcessor for FfmpegAudioProcessor {
     }
 }
 
+fn leading_numeric_prefix(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy();
+    let prefix = stem.split_whitespace().next()?;
+    if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+        Some(format!("{} ", prefix))
+    } else {
+        None
+    }
+}
+
 fn find_matching_video(srt_path: &Path) -> Option<PathBuf> {
     let parent = srt_path.parent()?;
     let stem = srt_path.file_stem()?.to_string_lossy().to_string();
@@ -418,18 +432,14 @@ fn find_matching_video(srt_path: &Path) -> Option<PathBuf> {
         }
     }
 
-    let prefix = stem.split_whitespace().next()?;
-    if prefix.chars().all(|c| c.is_ascii_digit()) {
-        let prefix_space = format!("{} ", prefix);
+    if let Some(prefix_space) = leading_numeric_prefix(srt_path) {
         if let Ok(entries) = fs::read_dir(parent) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    if exts.contains(&ext.to_lowercase().as_str()) {
-                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                            if name.starts_with(&prefix_space) {
-                                return Some(p);
-                            }
+                if is_video_ext(&p) {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        if name.starts_with(&prefix_space) {
+                            return Some(p);
                         }
                     }
                 }
@@ -439,11 +449,53 @@ fn find_matching_video(srt_path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn find_matching_srt(video_path: &Path) -> Option<PathBuf> {
+    let exact = video_path.with_extension("srt");
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let parent = video_path.parent()?;
+    let prefix_space = leading_numeric_prefix(video_path)?;
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("srt"))
+                    .unwrap_or(false)
+            {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if !name.ends_with(".vi.srt") && name.starts_with(&prefix_space) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_video_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.eq_ignore_ascii_case("mp4")
+                || e.eq_ignore_ascii_case("mkv")
+                || e.eq_ignore_ascii_case("webm")
+        })
+        .unwrap_or(false)
+}
+
 pub fn scan_course(input_dir: &Path, output_dir: &Path) -> Vec<LessonItem> {
     let mut items = Vec::new();
     if !input_dir.exists() {
         return items;
     }
+
+    let mut seen_titles = HashSet::new();
+    let mut seen_srt_paths = HashSet::new();
+    let mut standalone_srts = Vec::new();
 
     for entry in WalkDir::new(input_dir)
         .sort_by_file_name()
@@ -454,40 +506,97 @@ pub fn scan_course(input_dir: &Path, output_dir: &Path) -> Vec<LessonItem> {
         if !path.is_file() {
             continue;
         }
+        if is_video_ext(path) {
+            let matched_srt = find_matching_srt(path);
+            let rel_no_ext = if let Some(ref msrt) = matched_srt {
+                seen_srt_paths.insert(msrt.clone());
+                msrt.strip_prefix(input_dir).unwrap_or(msrt).with_extension("")
+            } else {
+                path.strip_prefix(input_dir).unwrap_or(path).with_extension("")
+            };
+            let rel_title = rel_no_ext.to_string_lossy().replace('\\', "/");
+            if !seen_titles.insert(rel_title.clone()) {
+                continue;
+            }
+
+            let out_base = output_dir.join(&rel_no_ext);
+            let out_source_srt = PathBuf::from(format!("{}.srt", out_base.display()));
+            let out_srt_path = PathBuf::from(format!("{}.vi.srt", out_base.display()));
+            let out_audio_path = PathBuf::from(format!("{}.vi.m4a", out_base.display()));
+
+            let (srt_path, has_source_srt) = if let Some(msrt) = matched_srt.filter(|p| is_valid_srt_artifact(p)) {
+                (msrt, true)
+            } else if is_valid_srt_artifact(&out_source_srt) {
+                (out_source_srt, true)
+            } else {
+                (out_source_srt, false)
+            };
+
+            let has_srt_vi = is_valid_srt_artifact(&out_srt_path);
+            let has_audio_vi = is_valid_audio_artifact(&out_audio_path);
+
+            items.push(LessonItem {
+                rel_title,
+                srt_path,
+                video_path: Some(path.to_path_buf()),
+                out_srt_path,
+                out_audio_path,
+                has_source_srt,
+                has_srt_vi,
+                has_audio_vi,
+                last_error: None,
+            });
+            continue;
+        }
+
         let is_srt = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("srt"))
             .unwrap_or(false);
-        if !is_srt {
+        if is_srt {
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !fname.ends_with(".vi.srt") {
+                standalone_srts.push(path.to_path_buf());
+            }
+        }
+    }
+
+    // Standalone .srt compatibility when no matching video exists
+    for path in standalone_srts {
+        if seen_srt_paths.contains(&path) {
             continue;
         }
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if fname.ends_with(".vi.srt") {
+        let rel = path.strip_prefix(input_dir).unwrap_or(&path);
+        let rel_no_ext = rel.with_extension("");
+        let rel_title = rel_no_ext.to_string_lossy().replace('\\', "/");
+        if !seen_titles.insert(rel_title.clone()) {
             continue;
         }
 
-        let rel = path.strip_prefix(input_dir).unwrap_or(path);
-        let rel_no_ext = rel.with_extension("");
         let out_base = output_dir.join(&rel_no_ext);
         let out_srt_path = PathBuf::from(format!("{}.vi.srt", out_base.display()));
         let out_audio_path = PathBuf::from(format!("{}.vi.m4a", out_base.display()));
 
-        let video_path = find_matching_video(path);
-        let has_srt_vi = crate::srt::is_valid_srt_artifact(&out_srt_path);
-        let has_audio_vi = crate::srt::is_valid_audio_artifact(&out_audio_path);
+        let video_path = find_matching_video(&path);
+        let has_source_srt = is_valid_srt_artifact(&path);
+        let has_srt_vi = is_valid_srt_artifact(&out_srt_path);
+        let has_audio_vi = is_valid_audio_artifact(&out_audio_path);
 
         items.push(LessonItem {
-            rel_title: rel_no_ext.to_string_lossy().replace('\\', "/"),
-            srt_path: path.to_path_buf(),
+            rel_title,
+            srt_path: path,
             video_path,
             out_srt_path,
             out_audio_path,
+            has_source_srt,
             has_srt_vi,
             has_audio_vi,
             last_error: None,
         });
     }
+
+    items.sort_by(|a, b| a.rel_title.cmp(&b.rel_title));
     items
 }
 
@@ -540,10 +649,17 @@ pub fn check_http_endpoint_ok(url: &str, key: Option<&str>) -> bool {
     req.send().map(|r| r.status().is_success()).unwrap_or(false)
 }
 
+pub fn find_local_whisper() -> Option<&'static str> {
+    ["whisper-cli", "faster-whisper"]
+        .into_iter()
+        .find(|bin| check_cmd_ok(bin, "--help"))
+}
+
 pub fn check_environment(cfg: &AppConfig) -> EnvCheckReport {
     let has_ffmpeg = check_cmd_ok("ffmpeg", "-version");
     let has_ffprobe = check_cmd_ok("ffprobe", "-version");
     let has_vlc = find_vlc_exe().is_some();
+    let has_local_whisper = find_local_whisper().is_some();
 
     let ninerouter_models_url = format!("{}/v1/models", cfg.ninerouter_url.trim_end_matches('/'));
     let ninerouter_ok = check_http_endpoint_ok(&ninerouter_models_url, Some(&cfg.ninerouter_key));
@@ -557,6 +673,9 @@ pub fn check_environment(cfg: &AppConfig) -> EnvCheckReport {
     }
     if !has_vlc {
         warnings.push("Không tìm thấy VLC Media Player trên máy — vẫn dịch & tạo audio được, nhưng nút Mở VLC sẽ không hoạt động.".to_string());
+    }
+    if !has_local_whisper {
+        warnings.push("Không tìm thấy Local Whisper (whisper-cli / faster-whisper) — sẽ tự động dùng API Fallback khi video chưa có phụ đề.".to_string());
     }
     if !ninerouter_ok {
         warnings.push(format!(
@@ -577,9 +696,227 @@ pub fn check_environment(cfg: &AppConfig) -> EnvCheckReport {
         has_ffmpeg,
         has_ffprobe,
         has_vlc,
+        has_local_whisper,
         ninerouter_ok,
         vieneu_ok,
         warnings,
+    }
+}
+
+pub struct HybridTranscriber {
+    pub client: Client,
+}
+
+impl HybridTranscriber {
+    pub fn new() -> Result<Self, String> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(180))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self { client })
+    }
+
+    fn extract_wav_16k_mono(video_path: &Path, wav_path: &Path) -> Result<(), String> {
+        let mut cmd = Command::new("ffmpeg");
+        apply_no_window(&mut cmd);
+        let out = cmd
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(video_path)
+            .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav"])
+            .arg(wav_path)
+            .output()
+            .map_err(|e| format!("Failed to spawn ffmpeg for STT audio extraction: {}", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "ffmpeg STT audio extraction failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(())
+    }
+
+    fn try_local_whisper(
+        bin: &str,
+        wav_path: &Path,
+        out_dir: &Path,
+        cancel_flag: &AtomicBool,
+    ) -> Result<Vec<SrtEntry>, String> {
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Đã dừng theo yêu cầu".to_string());
+            }
+            let out_base = out_dir.join(format!("stt_{}", attempt));
+            let expected_srt = PathBuf::from(format!("{}.srt", out_base.display()));
+            let _ = fs::remove_file(&expected_srt);
+
+            let mut cmd = Command::new(bin);
+            apply_no_window(&mut cmd);
+            if bin == "whisper-cli" {
+                cmd.args(["-f"])
+                    .arg(wav_path)
+                    .args(["-osrt", "-of"])
+                    .arg(&out_base);
+            } else {
+                cmd.arg(wav_path)
+                    .args(["--output_format", "srt", "--output_dir"])
+                    .arg(out_dir);
+            }
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    let srt_candidate = if expected_srt.exists() {
+                        expected_srt.clone()
+                    } else {
+                        let stem = wav_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("audio");
+                        out_dir.join(format!("{}.srt", stem))
+                    };
+                    if let Ok(raw) = fs::read_to_string(&srt_candidate) {
+                        let entries = parse_srt_str(&raw);
+                        if !entries.is_empty() {
+                            return Ok(entries);
+                        }
+                    }
+                    last_err = format!("{} produced empty SRT output", bin);
+                }
+                Ok(out) => {
+                    last_err = format!(
+                        "{} failed: {}",
+                        bin,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                Err(e) => {
+                    last_err = format!("Failed to run {}: {}", bin, e);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn transcribe_via_api(
+        &self,
+        cfg: &AppConfig,
+        wav_path: &Path,
+        cancel_flag: &AtomicBool,
+    ) -> Result<Vec<SrtEntry>, String> {
+        let base_url = if cfg.stt_api_url.trim().is_empty() {
+            cfg.ninerouter_url.trim()
+        } else {
+            cfg.stt_api_url.trim()
+        };
+        let api_key = if cfg.stt_api_key.trim().is_empty() {
+            cfg.ninerouter_key.trim()
+        } else {
+            cfg.stt_api_key.trim()
+        };
+        let model = if cfg.stt_model.trim().is_empty() {
+            "whisper-large-v3-turbo"
+        } else {
+            cfg.stt_model.trim()
+        };
+        let endpoint = format!("{}/v1/audio/transcriptions", base_url.trim_end_matches('/'));
+
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Đã dừng theo yêu cầu".to_string());
+            }
+            if attempt > 0 {
+                let mut remaining = 1000u64 * (1 << (attempt - 1));
+                while remaining > 0 {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err("Đã dừng theo yêu cầu".to_string());
+                    }
+                    let step = remaining.min(50);
+                    std::thread::sleep(Duration::from_millis(step));
+                    remaining -= step;
+                }
+            }
+
+            let form = reqwest::blocking::multipart::Form::new()
+                .text("model", model.to_string())
+                .text("response_format", "srt".to_string())
+                .file("file", wav_path)
+                .map_err(|e| format!("Failed to attach WAV for STT API: {}", e))?;
+
+            let mut req = self.client.post(&endpoint).multipart(form);
+            if !api_key.is_empty() {
+                req = req.bearer_auth(api_key);
+            }
+            match req.send() {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        let raw = resp
+                            .text()
+                            .map_err(|e| format!("Failed reading STT API response: {}", e))?;
+                        let entries = parse_srt_str(&raw);
+                        if entries.is_empty() {
+                            return Err("STT API returned empty SRT".to_string());
+                        }
+                        return Ok(entries);
+                    }
+                    let err_txt = resp.text().unwrap_or_default();
+                    last_err = format!("STT API HTTP {}: {}", status, err_txt);
+                    let code = status.as_u16();
+                    if code != 429 && code < 500 {
+                        return Err(last_err);
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("STT API request failed: {}", e);
+                }
+            }
+        }
+        Err(last_err)
+    }
+}
+
+impl Transcriber for HybridTranscriber {
+    fn transcribe(
+        &self,
+        cfg: &AppConfig,
+        video_path: &Path,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let work_dir = std::env::temp_dir().join(format!("video_dubber_stt_{}_{}", std::process::id(), seq));
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| format!("Failed to create STT temp dir: {}", e))?;
+        struct TempDirCleanup(PathBuf);
+        impl Drop for TempDirCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = TempDirCleanup(work_dir.clone());
+
+        let wav_path = work_dir.join("audio_16k.wav");
+        Self::extract_wav_16k_mono(video_path, &wav_path)?;
+
+        let provider = cfg.stt_provider.trim().to_ascii_lowercase();
+        if provider == "api" {
+            return self.transcribe_via_api(cfg, &wav_path, cancel_flag);
+        }
+
+        if let Some(bin) = find_local_whisper() {
+            match Self::try_local_whisper(bin, &wav_path, &work_dir, cancel_flag) {
+                Ok(entries) => return Ok(entries),
+                Err(local_err) => {
+                    if provider == "local" || cancel_flag.load(Ordering::Relaxed) {
+                        return Err(local_err);
+                    }
+                }
+            }
+        } else if provider == "local" {
+            return Err("Không tìm thấy Local Whisper (whisper-cli / faster-whisper) trong PATH".to_string());
+        }
+
+        self.transcribe_via_api(cfg, &wav_path, cancel_flag)
     }
 }
 

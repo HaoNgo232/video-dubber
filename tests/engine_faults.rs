@@ -69,6 +69,7 @@ fn make_lesson(root: &Path, name: &str, cue_count: usize) -> LessonItem {
         video_path: None,
         out_srt_path,
         out_audio_path,
+        has_source_srt: true,
         has_srt_vi: false,
         has_audio_vi: false,
         last_error: None,
@@ -86,6 +87,7 @@ fn test_config(root: &Path) -> AppConfig {
         max_speed: 1.4,
         concurrency: 1,
         vieneu_url: "http://127.0.0.1:0".to_string(),
+        ..AppConfig::default()
     }
 }
 

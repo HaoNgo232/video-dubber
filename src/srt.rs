@@ -35,9 +35,7 @@ pub fn format_timestamp_ms(ms: u64) -> String {
     format!("{:02}:{:02}:{:02},{:03}", h, m, s, rem_ms)
 }
 
-pub fn parse_srt_file(path: &Path) -> Result<Vec<SrtEntry>, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+pub fn parse_srt_str(raw: &str) -> Vec<SrtEntry> {
     let content = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let mut entries = Vec::new();
 
@@ -79,7 +77,13 @@ pub fn parse_srt_file(path: &Path) -> Result<Vec<SrtEntry>, String> {
             });
         }
     }
-    Ok(entries)
+    entries
+}
+
+pub fn parse_srt_file(path: &Path) -> Result<Vec<SrtEntry>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    Ok(parse_srt_str(&raw))
 }
 
 pub const MIN_VALID_AUDIO_BYTES: u64 = 512;

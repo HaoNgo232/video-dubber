@@ -7,3 +7,5 @@
 - **Dubbed Track**: The synthesized, timestamp-aligned Vietnamese audio file (`.vi.m4a`) produced for a Lesson.
 - **Translated Subtitle**: The Vietnamese subtitle file (`.vi.srt`) preserving the original Cue timestamps for on-screen display.
 - **Fallback Voice**: The secondary speech synthesis voice automatically activated when the primary voice fails or hits rate limits.
+- **Source Subtitle**: The timed subtitle file (`.srt`) in the video's original language, either supplied alongside the video or generated via transcription.
+- **Transcriber**: The speech-to-text component that generates a Source Subtitle from a video's audio track when no Source Subtitle exists.

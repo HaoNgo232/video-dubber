@@ -302,7 +302,7 @@ impl<'a> DubEngine<'a> {
         cancel_flag: &Arc<AtomicBool>,
         log: &mut dyn FnMut(&str),
     ) -> Result<Vec<SrtEntry>, (String, usize, String)> {
-        if lesson.out_srt_path.exists() {
+        if crate::srt::is_valid_srt_artifact(&lesson.out_srt_path) {
             log("  Đã có file .vi.srt, bỏ qua bước dịch.");
             return parse_srt_file(&lesson.out_srt_path)
                 .map_err(|err| ("error".to_string(), 0, err));
@@ -325,21 +325,46 @@ impl<'a> DubEngine<'a> {
                     "Đã dừng theo yêu cầu".to_string(),
                 ));
             }
-            let batch_out = self
-                .translator
-                .translate_batch(cfg, chunk)
-                .map_err(|err| ("error".to_string(), translated.len(), err))?;
-            if batch_out.len() != chunk.len() {
-                return Err((
-                    "error".to_string(),
-                    translated.len(),
-                    format!(
-                        "Số câu dịch trả về ({}) không khớp batch ({})",
-                        batch_out.len(),
-                        chunk.len()
-                    ),
-                ));
+            let mut batch_out_opt = None;
+            let mut last_err = String::new();
+            for attempt in 0..3 {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err((
+                        "cancelled".to_string(),
+                        translated.len(),
+                        "Đã dừng theo yêu cầu".to_string(),
+                    ));
+                }
+                if attempt > 0 && self.retry_delay_ms > 0 {
+                    if Self::sleep_cancellable(self.retry_delay_ms * attempt as u64, cancel_flag) {
+                        return Err((
+                            "cancelled".to_string(),
+                            translated.len(),
+                            "Đã dừng theo yêu cầu".to_string(),
+                        ));
+                    }
+                }
+                match self.translator.translate_batch(cfg, chunk) {
+                    Ok(out) if out.len() == chunk.len() => {
+                        batch_out_opt = Some(out);
+                        break;
+                    }
+                    Ok(out) => {
+                        last_err = format!(
+                            "Số câu dịch trả về ({}) không khớp batch ({})",
+                            out.len(),
+                            chunk.len()
+                        );
+                    }
+                    Err(err) => {
+                        last_err = err;
+                    }
+                }
             }
+            let batch_out = match batch_out_opt {
+                Some(out) => out,
+                None => return Err(("error".to_string(), translated.len(), last_err)),
+            };
             translated.extend(batch_out);
             log(&format!(
                 "  Dịch xong {}/{} câu...",
@@ -362,7 +387,7 @@ impl<'a> DubEngine<'a> {
         log: &mut dyn FnMut(&str),
     ) -> LessonResult {
         let mut active_tts_model = cfg.tts_model.clone();
-        if lesson.out_audio_path.exists() {
+        if crate::srt::is_valid_audio_artifact(&lesson.out_audio_path) {
             log("  Đã có file audio .vi.m4a, bỏ qua bước TTS.");
             return LessonResult {
                 title: lesson.rel_title.clone(),
@@ -409,9 +434,10 @@ impl<'a> DubEngine<'a> {
                 };
             }
 
+            let clean_text = sanitize_tts_text(&entry.text);
             let raw_bytes = match self.call_tts_with_fallback(
                 cfg,
-                &entry.text,
+                &clean_text,
                 &mut active_tts_model,
                 cancel_flag,
                 log,
@@ -507,7 +533,10 @@ impl<'a> DubEngine<'a> {
             }
         }
 
-        if let Err(err) = self.audio.encode_m4a(&timeline, &lesson.out_audio_path) {
+        let tmp_audio_path =
+            std::path::PathBuf::from(format!("{}.tmp", lesson.out_audio_path.display()));
+        if let Err(err) = self.audio.encode_m4a(&timeline, &tmp_audio_path) {
+            let _ = fs::remove_file(&tmp_audio_path);
             return LessonResult {
                 title: lesson.rel_title.clone(),
                 status: "error".to_string(),
@@ -515,6 +544,31 @@ impl<'a> DubEngine<'a> {
                 synthesized_utterances: utterances.len(),
                 active_tts_model,
                 error: Some(err),
+            };
+        }
+        let tmp_ok = fs::metadata(&tmp_audio_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        if !tmp_ok {
+            let _ = fs::remove_file(&tmp_audio_path);
+            return LessonResult {
+                title: lesson.rel_title.clone(),
+                status: "error".to_string(),
+                translated_cues: vi_entries.len(),
+                synthesized_utterances: utterances.len(),
+                active_tts_model,
+                error: Some("Encoded audio output is empty".to_string()),
+            };
+        }
+        if let Err(err) = fs::rename(&tmp_audio_path, &lesson.out_audio_path) {
+            let _ = fs::remove_file(&tmp_audio_path);
+            return LessonResult {
+                title: lesson.rel_title.clone(),
+                status: "error".to_string(),
+                translated_cues: vi_entries.len(),
+                synthesized_utterances: utterances.len(),
+                active_tts_model,
+                error: Some(format!("Failed to finalize audio file: {}", err)),
             };
         }
 
@@ -550,7 +604,12 @@ impl<'a> DubEngine<'a> {
         log: &mut dyn FnMut(&str),
     ) -> Result<Vec<u8>, String> {
         let mut last_err = String::new();
-        for attempt in 0..2 {
+        let primary_attempts = if active_tts_model == FALLBACK_TTS_MODEL {
+            3
+        } else {
+            2
+        };
+        for attempt in 0..primary_attempts {
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err("Đã dừng theo yêu cầu".to_string());
             }
@@ -682,6 +741,14 @@ pub fn compress_internal_silence(samples: &[i16], target_samples: usize, sample_
         out.extend_from_slice(&samples[cursor..]);
     }
     out
+}
+
+pub fn sanitize_tts_text(text: &str) -> String {
+    let replaced = text
+        .replace('&', " và ")
+        .replace('<', " ")
+        .replace('>', " ");
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn trim_pcm_silence(samples: &[i16]) -> &[i16] {

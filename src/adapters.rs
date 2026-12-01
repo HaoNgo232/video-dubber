@@ -73,24 +73,43 @@ impl Translator for HttpTranslator {
             serde_json::to_string(&batch_input).unwrap()
         );
 
-        let body = json!({
-            "model": cfg.chat_model,
-            "messages": [
-                {"role": "system", "content": "You are a professional Vietnamese subtitle translator. Output valid JSON array only."},
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.2,
-            "stream": false
-        });
+        let send_chat = |disable_reasoning: bool| -> Result<reqwest::blocking::Response, String> {
+            let mut body = json!({
+                "model": cfg.chat_model,
+                "messages": [
+                    {"role": "system", "content": "You are a professional Vietnamese subtitle translator. Output valid JSON array only."},
+                    {"role": "user", "content": prompt}
+                ],
+                "temperature": 0.2,
+                "stream": false
+            });
+            if disable_reasoning {
+                body["reasoning_effort"] = json!("none");
+            }
+            let mut req = self.client.post(&url).json(&body);
+            if !cfg.ninerouter_key.trim().is_empty() {
+                req = req.bearer_auth(cfg.ninerouter_key.trim());
+            }
+            req.send()
+                .map_err(|e| format!("9Router chat request failed: {}", e))
+        };
 
-        let mut req = self.client.post(&url).json(&body);
-        if !cfg.ninerouter_key.trim().is_empty() {
-            req = req.bearer_auth(cfg.ninerouter_key.trim());
+        let mut resp = send_chat(true)?;
+        if resp.status().as_u16() == 400 {
+            // Some models/providers reject reasoning_effort="none" (e.g. thinkingCanDisable=false)
+            let err_txt = resp.text().unwrap_or_default();
+            let retry_resp = send_chat(false)?;
+            if retry_resp.status().is_success() {
+                resp = retry_resp;
+            } else {
+                let status = retry_resp.status();
+                let retry_err = retry_resp.text().unwrap_or_default();
+                return Err(format!(
+                    "9Router chat HTTP {}: {} (initial 400: {})",
+                    status, retry_err, err_txt
+                ));
+            }
         }
-
-        let resp = req
-            .send()
-            .map_err(|e| format!("9Router chat request failed: {}", e))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let err_txt = resp.text().unwrap_or_default();
@@ -105,7 +124,11 @@ impl Translator for HttpTranslator {
             .ok_or_else(|| "Missing choices[0].message.content in chat response".to_string())?;
 
         let cleaned = strip_code_fences(content);
-        let parsed: Vec<BatchLine> = serde_json::from_str(cleaned).map_err(|e| {
+        let json_slice = match (cleaned.find('['), cleaned.rfind(']')) {
+            (Some(start), Some(end)) if start < end => &cleaned[start..=end],
+            _ => cleaned,
+        };
+        let parsed: Vec<BatchLine> = serde_json::from_str(json_slice).map_err(|e| {
             let mut end = cleaned.len().min(200);
             while !cleaned.is_char_boundary(end) {
                 end -= 1;
@@ -301,6 +324,7 @@ impl AudioProcessor for FfmpegAudioProcessor {
     }
 
     fn encode_m4a(&self, pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
+        let tmp_path = PathBuf::from(format!("{}.tmp", out_path.display()));
         let mut cmd = Command::new("ffmpeg");
         apply_no_window(&mut cmd);
         let child = cmd
@@ -322,8 +346,10 @@ impl AudioProcessor for FfmpegAudioProcessor {
                 "aac",
                 "-b:a",
                 "128k",
+                "-f",
+                "mp4",
             ])
-            .arg(out_path)
+            .arg(&tmp_path)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -333,7 +359,21 @@ impl AudioProcessor for FfmpegAudioProcessor {
         for s in pcm_samples {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        let _ = run_ffmpeg_with_stdin(child, &bytes, "ffmpeg m4a encode")?;
+        if let Err(e) = run_ffmpeg_with_stdin(child, &bytes, "ffmpeg m4a encode") {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        let non_empty = std::fs::metadata(&tmp_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        if !non_empty {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("ffmpeg produced empty m4a output".to_string());
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, out_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to finalize {}: {}", out_path.display(), e));
+        }
         Ok(())
     }
 
@@ -434,8 +474,8 @@ pub fn scan_course(input_dir: &Path, output_dir: &Path) -> Vec<LessonItem> {
         let out_audio_path = PathBuf::from(format!("{}.vi.m4a", out_base.display()));
 
         let video_path = find_matching_video(path);
-        let has_srt_vi = out_srt_path.exists();
-        let has_audio_vi = out_audio_path.exists();
+        let has_srt_vi = crate::srt::is_valid_srt_artifact(&out_srt_path);
+        let has_audio_vi = crate::srt::is_valid_audio_artifact(&out_audio_path);
 
         items.push(LessonItem {
             rel_title: rel_no_ext.to_string_lossy().replace('\\', "/"),

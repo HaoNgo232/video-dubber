@@ -356,7 +356,7 @@ fn test_resume_skips_existing_outputs() {
     // Pre-create both .vi.srt and .vi.m4a
     write_sample_srt(&lesson.out_srt_path, 2);
     fs::create_dir_all(lesson.out_audio_path.parent().unwrap()).unwrap();
-    fs::write(&lesson.out_audio_path, b"EXISTING_M4A").unwrap();
+    fs::write(&lesson.out_audio_path, vec![0xAA; 1024]).unwrap();
 
     let translator = FakeTranslator::ok();
     let tts = FakeTtsEngine::ok();
@@ -801,12 +801,16 @@ fn test_two_stage_pipeline_isolates_translation_error_and_cancels_cleanly() {
         make_lesson(tmp.path(), "lesson_1_fail", 1),
         make_lesson(tmp.path(), "lesson_2_ok", 1),
     ];
+    fs::write(
+        &lessons[1].srt_path,
+        "1\n00:00:00,000 --> 00:00:02,500\nFAIL_ME\n\n",
+    )
+    .unwrap();
 
     struct SelectiveTranslator;
     impl Translator for SelectiveTranslator {
         fn translate_batch(&self, _cfg: &AppConfig, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
-            static CALLS: AtomicUsize = AtomicUsize::new(0);
-            if CALLS.fetch_add(1, Ordering::SeqCst) == 1 {
+            if cues.iter().any(|c| c.text.contains("FAIL_ME")) {
                 return Err("Simulated batch error".to_string());
             }
             Ok(cues.iter().map(|c| SrtEntry { text: format!("vi: {}", c.text), ..c.clone() }).collect())

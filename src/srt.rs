@@ -82,6 +82,19 @@ pub fn parse_srt_file(path: &Path) -> Result<Vec<SrtEntry>, String> {
     Ok(entries)
 }
 
+pub const MIN_VALID_AUDIO_BYTES: u64 = 512;
+
+pub fn is_valid_srt_artifact(path: &Path) -> bool {
+    path.is_file()
+        && matches!(parse_srt_file(path), Ok(entries) if !entries.is_empty())
+}
+
+pub fn is_valid_audio_artifact(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > MIN_VALID_AUDIO_BYTES)
+        .unwrap_or(false)
+}
+
 pub fn write_srt_file(path: &Path, entries: &[SrtEntry]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -97,5 +110,14 @@ pub fn write_srt_file(path: &Path, entries: &[SrtEntry]) -> Result<(), String> {
             e.text.trim()
         ));
     }
-    fs::write(path, out).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+    let tmp_path = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+    if let Err(e) = fs::write(&tmp_path, out) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write {}: {}", tmp_path.display(), e));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to rename {} to {}: {}", tmp_path.display(), path.display(), e));
+    }
+    Ok(())
 }

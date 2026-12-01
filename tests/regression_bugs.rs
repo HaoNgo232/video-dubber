@@ -1,4 +1,4 @@
-use course_dubber::adapters::HttpTranslator;
+use course_dubber::adapters::{scan_course, HttpTranslator};
 use course_dubber::engine::{
     compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence, DubEngine,
     FALLBACK_TTS_MODEL,
@@ -457,4 +457,418 @@ fn r2_bug2_tts_retry_respects_cancel_flag() {
         1,
         "TTS retry loop must stop immediately once cancel_flag is set"
     );
+}
+
+// --- Reliable Resume & Atomic Output Validation Spec Tests ---
+
+struct OkTts {
+    calls: AtomicUsize,
+}
+
+impl TtsEngine for OkTts {
+    fn synthesize(&self, _cfg: &AppConfig, _model: &str, _text: &str) -> Result<Vec<u8>, HttpError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![1, 2, 3, 4])
+    }
+}
+
+struct FailingEncodeAudio;
+
+impl AudioProcessor for FailingEncodeAudio {
+    fn decode_pcm_s16le(&self, _raw_bytes: &[u8], _atempo: Option<f32>) -> Result<Vec<i16>, String> {
+        Ok(vec![500i16; 4800])
+    }
+
+    fn encode_m4a(&self, _pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        // Simulate partial/corrupt write before ffmpeg fails
+        fs::write(out_path, b"partial-corrupt-aac").map_err(|e| e.to_string())?;
+        Err("simulated encode failure".to_string())
+    }
+
+    fn probe_duration_ms(&self, _video_path: Option<&Path>, fallback_ms: u64) -> u64 {
+        fallback_ms
+    }
+}
+
+// Spec 1: Empty (0-byte) or malformed .vi.srt triggers re-translation in DubEngine
+#[test]
+fn spec_resume_1_empty_or_malformed_vi_srt_triggers_retranslation() {
+    let temp = TempDirGuard::new("spec_resume_1");
+
+    // Case A: 0-byte .vi.srt
+    let lesson_empty = make_lesson(temp.path(), "lesson_empty");
+    fs::create_dir_all(lesson_empty.out_srt_path.parent().unwrap()).unwrap();
+    fs::write(&lesson_empty.out_srt_path, b"").unwrap();
+
+    // Case B: malformed .vi.srt (0 parseable cues)
+    let lesson_malformed = make_lesson(temp.path(), "lesson_malformed");
+    fs::write(&lesson_malformed.out_srt_path, b"not a valid srt\njust garbage\n").unwrap();
+
+    let cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    let translated_count = Arc::new(AtomicUsize::new(0));
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::clone(&translated_count),
+    };
+    let tts = OkTts {
+        calls: AtomicUsize::new(0),
+    };
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+
+    let res_empty = engine.process_lesson(&cfg, &lesson_empty, true, &cancel_flag, &mut |_| {});
+    assert_eq!(res_empty.status, "translated");
+    assert_eq!(res_empty.translated_cues, 1);
+    assert_eq!(
+        translated_count.load(Ordering::SeqCst),
+        1,
+        "0-byte .vi.srt must trigger re-translation"
+    );
+    assert_eq!(parse_srt_file(&lesson_empty.out_srt_path).unwrap().len(), 1);
+
+    let res_malformed =
+        engine.process_lesson(&cfg, &lesson_malformed, true, &cancel_flag, &mut |_| {});
+    assert_eq!(res_malformed.status, "translated");
+    assert_eq!(res_malformed.translated_cues, 1);
+    assert_eq!(
+        translated_count.load(Ordering::SeqCst),
+        2,
+        "Malformed 0-cue .vi.srt must trigger re-translation"
+    );
+    assert_eq!(
+        parse_srt_file(&lesson_malformed.out_srt_path).unwrap().len(),
+        1
+    );
+}
+
+// Spec 2: Truncated .vi.m4a (<= 512 bytes) triggers re-synthesis in DubEngine
+#[test]
+fn spec_resume_2_truncated_vi_m4a_triggers_resynthesis() {
+    let temp = TempDirGuard::new("spec_resume_2");
+    let lesson = make_lesson(temp.path(), "lesson_trunc");
+    fs::create_dir_all(lesson.out_srt_path.parent().unwrap()).unwrap();
+    write_sample_srt(&lesson.out_srt_path, "[VI] Xin chao");
+    fs::write(&lesson.out_audio_path, vec![0u8; 512]).unwrap();
+
+    let cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let tts = OkTts {
+        calls: AtomicUsize::new(0),
+    };
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+
+    let res = engine.process_lesson(&cfg, &lesson, false, &cancel_flag, &mut |_| {});
+    assert_eq!(res.status, "done");
+    assert_eq!(
+        tts.calls.load(Ordering::SeqCst),
+        1,
+        "Truncated <=512-byte .vi.m4a must trigger re-synthesis"
+    );
+    assert_eq!(res.synthesized_utterances, 1);
+}
+
+// Spec 3: Failed AudioProcessor::encode_m4a leaves no final .vi.m4a on disk
+#[test]
+fn spec_resume_3_failed_encode_m4a_leaves_no_final_file() {
+    let temp = TempDirGuard::new("spec_resume_3");
+    let lesson = make_lesson(temp.path(), "lesson_fail_encode");
+
+    let cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let tts = OkTts {
+        calls: AtomicUsize::new(0),
+    };
+    let audio = FailingEncodeAudio;
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+
+    let res = engine.process_lesson(&cfg, &lesson, false, &cancel_flag, &mut |_| {});
+    assert_eq!(res.status, "error");
+    assert!(
+        !lesson.out_audio_path.exists(),
+        "Failed encode_m4a must not leave a final .vi.m4a on disk"
+    );
+}
+
+// Spec 4: scan_course reports has_srt_vi = false and has_audio_vi = false for 0-byte .vi.srt and <= 512-byte .vi.m4a
+#[test]
+fn spec_resume_4_scan_course_rejects_empty_srt_and_truncated_m4a() {
+    let temp = TempDirGuard::new("spec_resume_4");
+    let input_dir = temp.path().join("input");
+    let output_dir = temp.path().join("output");
+    fs::create_dir_all(&input_dir).unwrap();
+    fs::create_dir_all(&output_dir).unwrap();
+
+    // Invalid lesson_a: 0-byte .vi.srt and 512-byte .vi.m4a
+    write_sample_srt(&input_dir.join("01_bad.srt"), "English 1");
+    fs::write(output_dir.join("01_bad.vi.srt"), b"").unwrap();
+    fs::write(output_dir.join("01_bad.vi.m4a"), vec![0u8; 512]).unwrap();
+
+    // Valid lesson_b: valid .vi.srt and 513-byte .vi.m4a
+    write_sample_srt(&input_dir.join("02_good.srt"), "English 2");
+    write_sample_srt(&output_dir.join("02_good.vi.srt"), "[VI] Tiếng Việt 2");
+    fs::write(output_dir.join("02_good.vi.m4a"), vec![0u8; 513]).unwrap();
+
+    let items = scan_course(&input_dir, &output_dir);
+    assert_eq!(items.len(), 2);
+
+    let bad = items.iter().find(|i| i.rel_title == "01_bad").unwrap();
+    assert!(
+        !bad.has_srt_vi,
+        "0-byte .vi.srt must yield has_srt_vi = false"
+    );
+    assert!(
+        !bad.has_audio_vi,
+        "<=512-byte .vi.m4a must yield has_audio_vi = false"
+    );
+
+    let good = items.iter().find(|i| i.rel_title == "02_good").unwrap();
+    assert!(good.has_srt_vi, "Valid .vi.srt must yield has_srt_vi = true");
+    assert!(
+        good.has_audio_vi,
+        ">512-byte .vi.m4a must yield has_audio_vi = true"
+    );
+}
+
+// --- Resilience Regression Tests ---
+
+// Resilience 1: HttpTranslator::translate_batch extracts JSON array ignoring leading/trailing prose
+#[test]
+fn resilience_1_translator_extracts_json_array_ignoring_prose() {
+    let content = "Here is your JSON:\n[{\"id\":1,\"text\":\"Xin chao\"}]\nDone!";
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": content
+            }
+        }]
+    })
+    .to_string();
+
+    let (url, handle) = spawn_single_http_json_server(body);
+    let cfg = test_config_with_url(url);
+    let translator = HttpTranslator::new().expect("HttpTranslator::new");
+    let cues = vec![SrtEntry {
+        index: 1,
+        start_ms: 0,
+        end_ms: 1000,
+        text: "Hello".to_string(),
+    }];
+
+    let res = translator.translate_batch(&cfg, &cues);
+    let _ = handle.join();
+    let out = res.expect("Translator must extract JSON array ignoring surrounding prose");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].text, "Xin chao");
+}
+
+struct FlakyTranslator {
+    calls: AtomicUsize,
+}
+
+impl Translator for FlakyTranslator {
+    fn translate_batch(
+        &self,
+        _cfg: &AppConfig,
+        cues: &[SrtEntry],
+    ) -> Result<Vec<SrtEntry>, String> {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if attempt == 1 {
+            return Err("transient batch failure: missing cue id".to_string());
+        }
+        Ok(cues
+            .iter()
+            .map(|c| SrtEntry {
+                index: c.index,
+                start_ms: c.start_ms,
+                end_ms: c.end_ms,
+                text: format!("[VI] {}", c.text),
+            })
+            .collect())
+    }
+}
+
+// Resilience 2: DubEngine::translate_lesson retries transient batch failure
+#[test]
+fn resilience_2_translate_lesson_retries_transient_batch_failure() {
+    let temp = TempDirGuard::new("resilience_2");
+    let lesson = make_lesson(temp.path(), "lesson_flaky_trans");
+    let cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+
+    let translator = FlakyTranslator {
+        calls: AtomicUsize::new(0),
+    };
+    let tts = OkTts {
+        calls: AtomicUsize::new(0),
+    };
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let res = engine.process_lesson(&cfg, &lesson, true, &cancel_flag, &mut |_| {});
+    assert_eq!(res.status, "translated", "Expected retry to succeed: {:?}", res.error);
+    assert_eq!(translator.calls.load(Ordering::SeqCst), 2);
+}
+
+struct Flaky502Tts {
+    calls: AtomicUsize,
+}
+
+impl TtsEngine for Flaky502Tts {
+    fn synthesize(&self, _cfg: &AppConfig, _model: &str, _text: &str) -> Result<Vec<u8>, HttpError> {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if attempt <= 2 {
+            Err(HttpError {
+                status_code: 502,
+                message: "Bad Gateway".to_string(),
+            })
+        } else {
+            Ok(vec![1, 2, 3, 4])
+        }
+    }
+}
+
+// Resilience 3: Primary edge-tts retries at least 3 attempts on HTTP 502
+#[test]
+fn resilience_3_primary_edge_tts_retries_three_attempts_on_502() {
+    let temp = TempDirGuard::new("resilience_3");
+    let lesson = make_lesson(temp.path(), "lesson_edge_502");
+    let mut cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    cfg.tts_model = "edge-tts/vi-VN-NamMinhNeural".to_string();
+
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let tts = Flaky502Tts {
+        calls: AtomicUsize::new(0),
+    };
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let res = engine.process_lesson(&cfg, &lesson, false, &cancel_flag, &mut |_| {});
+    assert_eq!(res.status, "done", "Expected 3rd TTS attempt to succeed: {:?}", res.error);
+    assert_eq!(tts.calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn resilience_4_translator_disables_reasoning_and_falls_back_on_400() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let handle = std::thread::spawn(move || {
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+
+            if attempt == 0 {
+                assert!(
+                    req_str.contains("\"reasoning_effort\":\"none\""),
+                    "First attempt must send reasoning_effort=none, got: {}",
+                    req_str
+                );
+                let body = r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                assert!(
+                    !req_str.contains("reasoning_effort"),
+                    "Fallback attempt must omit reasoning_effort, got: {}",
+                    req_str
+                );
+                let body = r#"{"choices":[{"message":{"content":"[{\"id\":1,\"text\":\"Xin chao\"}]"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let translator = HttpTranslator::new().unwrap();
+    let cfg = test_config_with_url(format!("http://{}", addr));
+    let cues = vec![SrtEntry {
+        index: 1,
+        start_ms: 0,
+        end_ms: 1000,
+        text: "Hello".to_string(),
+    }];
+
+    let out = translator
+        .translate_batch(&cfg, &cues)
+        .expect("Expected fallback without reasoning_effort to succeed on 400");
+    assert_eq!(out[0].text, "Xin chao");
+    handle.join().unwrap();
+}
+
+#[test]
+fn resilience_5_sanitize_tts_text_escapes_xml_special_chars() {
+    let cleaned = course_dubber::engine::sanitize_tts_text("Bấm vào mục Hỏi & Đáp (Q&A) <test>.");
+    assert!(!cleaned.contains('&'));
+    assert!(!cleaned.contains('<'));
+    assert!(!cleaned.contains('>'));
+    assert_eq!(cleaned, "Bấm vào mục Hỏi và Đáp (Q và A) test .");
+}
+
+#[test]
+fn resilience_5b_dub_engine_sanitizes_xml_chars_before_tts() {
+    let temp = TempDirGuard::new("resilience_5b");
+    let lesson = make_lesson(temp.path(), "lesson_xml_chars");
+    fs::create_dir_all(lesson.out_srt_path.parent().unwrap()).unwrap();
+    fs::write(
+        &lesson.out_srt_path,
+        "1\n00:00:00,000 --> 00:00:02,000\nBấm vào mục Hỏi & Đáp (Q&A) <tag>.\n\n",
+    )
+    .unwrap();
+
+    struct XmlStrictTts;
+    impl TtsEngine for XmlStrictTts {
+        fn synthesize(&self, _cfg: &AppConfig, _model: &str, text: &str) -> Result<Vec<u8>, HttpError> {
+            if text.contains('&') || text.contains('<') || text.contains('>') {
+                return Err(HttpError {
+                    status_code: 500,
+                    message: "Bing TTS failed: 500 (invalid SSML XML)".to_string(),
+                });
+            }
+            Ok(vec![1, 2, 3, 4])
+        }
+    }
+
+    let cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let tts = XmlStrictTts;
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let res = engine.process_lesson(&cfg, &lesson, false, &cancel_flag, &mut |_| {});
+    assert_eq!(res.status, "done", "Expected sanitized TTS call to succeed: {:?}", res.error);
 }

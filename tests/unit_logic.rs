@@ -256,7 +256,11 @@ fn test_scan_course() {
     // Pre-create output .vi.srt for lesson 1 to verify has_srt_vi detection
     let out_section = output_dir.join("01 Intro");
     fs::create_dir_all(&out_section).unwrap();
-    fs::write(out_section.join("001 Foo & Bar.vi.srt"), "existing").unwrap();
+    fs::write(
+        out_section.join("001 Foo & Bar.vi.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nXin chao\n\n",
+    )
+    .unwrap();
 
     let lessons = scan_course(&input_dir, &output_dir);
     assert_eq!(lessons.len(), 3);

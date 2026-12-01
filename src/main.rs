@@ -636,10 +636,18 @@ fn main() {
         });
     }
     {
+        let lessons_state = lessons_state.clone();
         let spawn_worker = spawn_worker.clone();
         ui.on_run_one_clicked(move |idx| {
             if idx >= 0 {
-                spawn_worker(vec![idx as usize]);
+                let uidx = idx as usize;
+                if let Some(lesson) = lessons_state.lock().unwrap().get_mut(uidx) {
+                    if lesson.has_srt_vi && lesson.has_audio_vi {
+                        let _ = std::fs::remove_file(&lesson.out_audio_path);
+                        lesson.has_audio_vi = false;
+                    }
+                }
+                spawn_worker(vec![uidx]);
             }
         });
     }

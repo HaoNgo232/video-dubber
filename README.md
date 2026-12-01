@@ -47,3 +47,9 @@ video-dubber --cli --only-translate --filter "01 Intro" --json
 - `src/adapters.rs`: HTTP translator, TTS engine, FFmpeg audio processor, hybrid transcriber, folder scanner, and environment checks.
 - `src/engine.rs`: `DubEngine` pipeline, retry and fallback logic, and PCM timeline assembly.
 - `src/cli.rs`, `src/main.rs`, `ui/app.slint`: CLI runner and Slint desktop interface.
+
+## License
+
+Video Dubber source code is licensed under the [Apache License 2.0](LICENSE).
+
+The desktop UI is built with [Slint](https://slint.dev) and distributed under the Slint Royalty-Free License. Made with [Slint](https://slint.dev).

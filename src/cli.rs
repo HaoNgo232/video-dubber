@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 #[derive(Parser, Debug)]
-#[command(name = "video-dubber", about = "Translate & dub videos via 9Router + TTS")]
+#[command(name = "video-dubber", about = "Translate & dub videos via OpenAI-compatible API + TTS")]
 pub struct CliArgs {
     /// Run in headless CLI mode instead of opening the Slint GUI
     #[arg(long)]
@@ -22,15 +22,15 @@ pub struct CliArgs {
     #[arg(long)]
     pub output: Option<String>,
 
-    /// 9Router base URL (e.g. http://localhost:20128)
+    /// OpenAI-compatible API base URL (falls back to OPENAI_BASE_URL / NINEROUTER_URL)
     #[arg(long)]
     pub url: Option<String>,
 
-    /// 9Router API key (falls back to NINEROUTER_KEY env var)
+    /// API key (falls back to OPENAI_API_KEY / NINEROUTER_KEY env var)
     #[arg(long)]
     pub key: Option<String>,
 
-    /// Chat model for translation (e.g. ocg/deepseek-v4.1-flash)
+    /// Chat model for translation (e.g. gpt-4o-mini)
     #[arg(long)]
     pub chat_model: Option<String>,
 

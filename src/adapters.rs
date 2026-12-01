@@ -95,7 +95,7 @@ impl Translator for HttpTranslator {
                 req = req.bearer_auth(cfg.ninerouter_key.trim());
             }
             req.send()
-                .map_err(|e| format!("9Router chat request failed: {}", e))
+                .map_err(|e| format!("LLM chat request failed: {}", e))
         };
 
         let mut resp = send_chat(true)?;
@@ -109,7 +109,7 @@ impl Translator for HttpTranslator {
                 let status = retry_resp.status();
                 let retry_err = retry_resp.text().unwrap_or_default();
                 return Err(format!(
-                    "9Router chat HTTP {}: {} (initial 400: {})",
+                    "LLM chat HTTP {}: {} (initial 400: {})",
                     status, retry_err, err_txt
                 ));
             }
@@ -117,7 +117,7 @@ impl Translator for HttpTranslator {
         if !resp.status().is_success() {
             let status = resp.status();
             let err_txt = resp.text().unwrap_or_default();
-            return Err(format!("9Router chat HTTP {}: {}", status, err_txt));
+            return Err(format!("LLM chat HTTP {}: {}", status, err_txt));
         }
 
         let resp_json: serde_json::Value = resp
@@ -240,19 +240,19 @@ impl TtsEngine for HttpTtsEngine {
         }
         let resp = req.send().map_err(|e| HttpError {
             status_code: 0,
-            message: format!("9Router TTS request failed: {}", e),
+            message: format!("TTS API request failed: {}", e),
         })?;
         let status = resp.status();
         if !status.is_success() {
             let err_txt = resp.text().unwrap_or_default();
             return Err(HttpError {
                 status_code: status.as_u16(),
-                message: format!("9Router TTS HTTP {}: {}", status, err_txt),
+                message: format!("TTS API HTTP {}: {}", status, err_txt),
             });
         }
         resp.bytes().map(|b| b.to_vec()).map_err(|e| HttpError {
             status_code: 0,
-            message: format!("9Router TTS read bytes failed: {}", e),
+            message: format!("TTS API read bytes failed: {}", e),
         })
     }
 }
@@ -679,7 +679,7 @@ pub fn check_environment(cfg: &AppConfig) -> EnvCheckReport {
     }
     if !ninerouter_ok {
         warnings.push(format!(
-            "Không kết nối được 9Router tại {} — hãy bật 9Router hoặc kiểm tra lại URL/API Key.",
+            "Không kết nối được API tại {} — hãy kiểm tra lại URL/API Key.",
             cfg.ninerouter_url
         ));
     }
@@ -963,9 +963,9 @@ pub fn fetch_ninerouter_models(url: &str, key: &str) -> Result<Vec<String>, Stri
     }
     let resp = req
         .send()
-        .map_err(|e| format!("Không thể kết nối 9Router /v1/models: {}", e))?;
+        .map_err(|e| format!("Không thể kết nối /v1/models: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("9Router /v1/models HTTP {}", resp.status()));
+        return Err(format!("/v1/models HTTP {}", resp.status()));
     }
     let json: serde_json::Value = resp
         .json()
@@ -979,7 +979,7 @@ pub fn fetch_ninerouter_models(url: &str, key: &str) -> Result<Vec<String>, Stri
         })
         .unwrap_or_default();
     if ids.is_empty() {
-        return Err("Danh sách model từ 9Router đang trống".to_string());
+        return Err("Danh sách model từ /v1/models đang trống".to_string());
     }
     ids.dedup();
     Ok(ids)

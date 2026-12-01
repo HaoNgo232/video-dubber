@@ -278,7 +278,7 @@ fn main() {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = ui_w.upgrade() {
                             apply_models_to_ui(&ui, models);
-                            append_log(&ui, &format!("Đã tải {} model từ 9Router.", count));
+                            append_log(&ui, &format!("Đã tải {} model từ API.", count));
                         }
                     });
                 }
@@ -307,7 +307,7 @@ fn main() {
                         if report.warnings.is_empty() {
                             ui.set_env_warning(SharedString::from(""));
                             if log_ok {
-                                append_log(&ui, "Kiểm tra môi trường: Tất cả thành phần (FFmpeg, VLC, 9Router, TTS) đều sẵn sàng.");
+                                append_log(&ui, "Kiểm tra môi trường: Tất cả thành phần (FFmpeg, VLC, API, TTS) đều sẵn sàng.");
                             }
                         } else {
                             let joined = report.warnings.join("\n• ");

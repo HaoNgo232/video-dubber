@@ -16,13 +16,13 @@ export component AppWindow inherits Window {
     background: #0D1518;
 
     // Config properties
-    in-out property <string> ninerouter-url: "http://localhost:20128";
+    in-out property <string> ninerouter-url: "https://api.openai.com";
     in-out property <string> ninerouter-key: "";
     in-out property <string> vieneu-url: "http://localhost:8000";
     in-out property <int> voice-preset-idx: 0;
     in-out property <string> tts-model: "edge-tts/vi-VN-NamMinhNeural";
     in-out property <int> chat-preset-idx: 0;
-    in-out property <[string]> chat-models: ["ocg/deepseek-v4.1-flash", "Tùy chỉnh..."];
+    in-out property <[string]> chat-models: ["gpt-4o-mini", "Tùy chỉnh..."];
     in-out property <string> chat-model: "ocg/deepseek-v4.1-flash";
     in-out property <int> jobs-preset-idx: 2;
     in-out property <int> stt-provider-idx: 0;
@@ -475,7 +475,7 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                         }
 
-                        // Section 1: 9Router Connection
+                        // Section 1: OpenAI-compatible API Connection
                         Rectangle {
                             background: #0D1518;
                             border-radius: 8px;
@@ -484,19 +484,19 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 padding: 14px;
                                 spacing: 12px;
-                                Text { text: "1. Kết nối 9Router"; color: #2A9D8F; font-size: 13.5px; font-weight: 600; }
+                                Text { text: "1. Kết nối API (OpenAI-compatible)"; color: #2A9D8F; font-size: 13.5px; font-weight: 600; }
                                 HorizontalLayout {
                                     spacing: 14px;
                                     VerticalLayout {
                                         spacing: 6px;
                                         horizontal-stretch: 1;
-                                        Text { text: "9Router URL"; color: #8A9BA3; font-size: 12px; }
+                                        Text { text: "API Base URL"; color: #8A9BA3; font-size: 12px; }
                                         LineEdit { height: 36px; text <=> root.ninerouter-url; enabled: !root.is-running; }
                                     }
                                     VerticalLayout {
                                         spacing: 6px;
                                         horizontal-stretch: 1;
-                                        Text { text: "9Router API Key (tự nhận NINEROUTER_KEY)"; color: #8A9BA3; font-size: 12px; }
+                                        Text { text: "API Key (tự nhận OPENAI_API_KEY)"; color: #8A9BA3; font-size: 12px; }
                                         LineEdit {
                                             height: 36px;
                                             text <=> root.ninerouter-key;
@@ -562,7 +562,7 @@ export component AppWindow inherits Window {
                                         spacing: 6px;
                                         alignment: start;
                                         horizontal-stretch: 1;
-                                        Text { text: "Model dịch (9Router - tất cả provider)"; color: #8A9BA3; font-size: 12px; }
+                                        Text { text: "Model dịch (LLM)"; color: #8A9BA3; font-size: 12px; }
                                         HorizontalLayout {
                                             spacing: 8px;
                                             ComboBox {
@@ -670,7 +670,7 @@ export component AppWindow inherits Window {
                                     VerticalLayout {
                                         spacing: 6px;
                                         horizontal-stretch: 1;
-                                        Text { text: "STT API URL (để trống = dùng 9Router URL)"; color: #8A9BA3; font-size: 12px; }
+                                        Text { text: "STT API URL (để trống = dùng API Base URL)"; color: #8A9BA3; font-size: 12px; }
                                         LineEdit {
                                             height: 36px;
                                             text <=> root.stt-api-url;
@@ -681,7 +681,7 @@ export component AppWindow inherits Window {
                                     VerticalLayout {
                                         spacing: 6px;
                                         horizontal-stretch: 1;
-                                        Text { text: "STT API Key (để trống = dùng 9Router Key)"; color: #8A9BA3; font-size: 12px; }
+                                        Text { text: "STT API Key (để trống = dùng API Key)"; color: #8A9BA3; font-size: 12px; }
                                         LineEdit {
                                             height: 36px;
                                             text <=> root.stt-api-key;

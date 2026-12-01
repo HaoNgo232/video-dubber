@@ -87,10 +87,13 @@ impl Default for AppConfig {
             "output_vi".to_string()
         };
         Self {
-            ninerouter_url: std::env::var("NINEROUTER_URL")
-                .unwrap_or_else(|_| "http://localhost:20128".to_string()),
-            ninerouter_key: std::env::var("NINEROUTER_KEY").unwrap_or_default(),
-            chat_model: "ocg/deepseek-v4.1-flash".to_string(),
+            ninerouter_url: std::env::var("OPENAI_BASE_URL")
+                .or_else(|_| std::env::var("NINEROUTER_URL"))
+                .unwrap_or_else(|_| "https://api.openai.com".to_string()),
+            ninerouter_key: std::env::var("OPENAI_API_KEY")
+                .or_else(|_| std::env::var("NINEROUTER_KEY"))
+                .unwrap_or_default(),
+            chat_model: "gpt-4o-mini".to_string(),
             tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
             input_dir: default_in,
             output_dir: default_out,
@@ -130,7 +133,9 @@ impl AppConfig {
 
     pub fn apply_env_fallback(&mut self) {
         if self.ninerouter_key.trim().is_empty() {
-            if let Ok(env_key) = std::env::var("NINEROUTER_KEY") {
+            if let Ok(env_key) = std::env::var("OPENAI_API_KEY")
+                .or_else(|_| std::env::var("NINEROUTER_KEY"))
+            {
                 if !env_key.trim().is_empty() {
                     self.ninerouter_key = env_key;
                 }

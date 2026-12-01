@@ -24,7 +24,7 @@ All `.srt` and `.vi.m4a` outputs are written through `.tmp` files and atomic ren
 ## Quick start
 
 1. Download `video-dubber.exe` from Releases, or build from source with `cargo build --release`.
-2. Open the app, go to **Cài đặt** (Settings), and enter your OpenAI-compatible API URL and key (or set `NINEROUTER_KEY` in your environment).
+2. Open the app, go to **Cài đặt** (Settings), and enter your OpenAI-compatible API URL and key (or set `OPENAI_API_KEY` in your environment).
 3. Choose a video folder and click **Chạy tất cả** (Run All) or **Chạy** on a single video.
 4. When a video reaches `Hoàn tất`, click **Mở VLC** to watch it with Vietnamese audio and subtitles.
 

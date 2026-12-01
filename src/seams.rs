@@ -26,6 +26,24 @@ fn default_vieneu_url() -> String {
     std::env::var("VIENEU_URL").unwrap_or_else(|_| "http://localhost:8000".to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LessonStage {
+    Pending,
+    Translating,
+    QueuedForTts,
+    Synthesizing,
+    Done,
+    Error(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub enum CourseEvent {
+    StageChanged { index: usize, stage: LessonStage },
+    Log { index: usize, title: String, message: String },
+    LessonCompleted(LessonResult),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EnvCheckReport {
     pub has_ffmpeg: bool,
@@ -73,7 +91,7 @@ impl AppConfig {
         PathBuf::from("course-dubber.config.json")
     }
 
-    pub fn load() -> Self {
+    pub fn load_file_only() -> Self {
         let mut cfg = Self::default();
         let path = Self::config_path();
         if let Ok(data) = fs::read_to_string(&path) {
@@ -81,15 +99,24 @@ impl AppConfig {
                 cfg = loaded;
             }
         }
-        if cfg.ninerouter_key.trim().is_empty() {
+        cfg.max_speed = cfg.max_speed.clamp(1.0, 1.5);
+        cfg.concurrency = cfg.concurrency.clamp(1, 8);
+        cfg
+    }
+
+    pub fn apply_env_fallback(&mut self) {
+        if self.ninerouter_key.trim().is_empty() {
             if let Ok(env_key) = std::env::var("NINEROUTER_KEY") {
                 if !env_key.trim().is_empty() {
-                    cfg.ninerouter_key = env_key;
+                    self.ninerouter_key = env_key;
                 }
             }
         }
-        cfg.max_speed = cfg.max_speed.clamp(1.0, 1.5);
-        cfg.concurrency = cfg.concurrency.clamp(1, 8);
+    }
+
+    pub fn load() -> Self {
+        let mut cfg = Self::load_file_only();
+        cfg.apply_env_fallback();
         cfg
     }
 

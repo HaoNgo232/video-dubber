@@ -699,3 +699,136 @@ fn test_internal_silence_compression_avoids_atempo() {
     assert_eq!(decode_calls.len(), 2);
     assert!(decode_calls.iter().all(|c| c.is_none()), "Expected no atempo calls, got: {:?}", decode_calls);
 }
+
+#[test]
+fn test_two_stage_pipeline_translation_advances_while_tts_blocked() {
+    let tmp = TempDirGuard::new("two_stage_overlap");
+    let mut cfg = test_config(tmp.path());
+    cfg.concurrency = 3;
+    cfg.tts_model = "edge-tts/vi-VN-NamMinhNeural".to_string();
+
+    let lessons = vec![
+        make_lesson(tmp.path(), "lesson_0", 1),
+        make_lesson(tmp.path(), "lesson_1", 1),
+        make_lesson(tmp.path(), "lesson_2", 1),
+    ];
+
+    let translated_count = Arc::new(AtomicUsize::new(0));
+    let tc_clone = translated_count.clone();
+    struct CountingTranslator(Arc<AtomicUsize>);
+    impl Translator for CountingTranslator {
+        fn translate_batch(&self, _cfg: &AppConfig, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(cues.iter().map(|c| SrtEntry { text: format!("vi: {}", c.text), ..c.clone() }).collect())
+        }
+    }
+
+    let translator = CountingTranslator(tc_clone);
+    let tts = FakeTtsEngine::with_handler(move |_model, text, _idx| {
+        if text.contains("Line 1") {
+            for _ in 0..200 {
+                if translated_count.load(Ordering::SeqCst) >= 3 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                translated_count.load(Ordering::SeqCst) >= 3,
+                "Expected translation pool to finish all 3 lessons while TTS was blocked"
+            );
+        }
+        Ok(vec![1, 2, 3])
+    });
+    let audio = FakeAudioProcessor::new(SAMPLE_RATE / 2);
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let results = engine.process_course(&cfg, &lessons, false, &cancel, &|_| {});
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.status == "done" && r.error.is_none()));
+}
+
+#[test]
+fn test_two_stage_pipeline_clamps_tts_workers_for_vieneu_and_google() {
+    assert_eq!(DubEngine::tts_workers_for_model("edge-tts/vi-VN-NamMinhNeural", 3), 3);
+    assert_eq!(DubEngine::tts_workers_for_model("vieneu-tts", 3), 1);
+    assert_eq!(DubEngine::tts_workers_for_model("google-tts/vi", 3), 1);
+
+    let tmp = TempDirGuard::new("two_stage_clamp");
+    let mut cfg = test_config(tmp.path());
+    cfg.concurrency = 3;
+    cfg.tts_model = "vieneu-tts".to_string();
+
+    let lessons = vec![
+        make_lesson(tmp.path(), "lesson_0", 1),
+        make_lesson(tmp.path(), "lesson_1", 1),
+        make_lesson(tmp.path(), "lesson_2", 1),
+    ];
+
+    let active_tts = Arc::new(AtomicUsize::new(0));
+    let max_active_tts = Arc::new(AtomicUsize::new(0));
+    let a_clone = active_tts.clone();
+    let m_clone = max_active_tts.clone();
+
+    let translator = FakeTranslator::ok();
+    let tts = FakeTtsEngine::with_handler(move |_model, _text, _idx| {
+        let cur = a_clone.fetch_add(1, Ordering::SeqCst) + 1;
+        m_clone.fetch_max(cur, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        a_clone.fetch_sub(1, Ordering::SeqCst);
+        Ok(vec![1, 2, 3])
+    });
+    let audio = FakeAudioProcessor::new(SAMPLE_RATE / 2);
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let results = engine.process_course(&cfg, &lessons, false, &cancel, &|_| {});
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.status == "done"));
+    assert_eq!(max_active_tts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_two_stage_pipeline_isolates_translation_error_and_cancels_cleanly() {
+    let tmp = TempDirGuard::new("two_stage_err_cancel");
+    let mut cfg = test_config(tmp.path());
+    cfg.concurrency = 3;
+
+    let lessons = vec![
+        make_lesson(tmp.path(), "lesson_0_ok", 1),
+        make_lesson(tmp.path(), "lesson_1_fail", 1),
+        make_lesson(tmp.path(), "lesson_2_ok", 1),
+    ];
+
+    struct SelectiveTranslator;
+    impl Translator for SelectiveTranslator {
+        fn translate_batch(&self, _cfg: &AppConfig, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Err("Simulated batch error".to_string());
+            }
+            Ok(cues.iter().map(|c| SrtEntry { text: format!("vi: {}", c.text), ..c.clone() }).collect())
+        }
+    }
+
+    let translator = SelectiveTranslator;
+    let tts = FakeTtsEngine::ok();
+    let audio = FakeAudioProcessor::new(SAMPLE_RATE / 2);
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let results = engine.process_course(&cfg, &lessons, false, &cancel, &|_| {});
+    assert_eq!(results.len(), 3);
+    let done_count = results.iter().filter(|r| r.status == "done").count();
+    let err_count = results.iter().filter(|r| r.status == "error").count();
+    assert_eq!(done_count, 2);
+    assert_eq!(err_count, 1);
+
+    let cancel_now = Arc::new(AtomicBool::new(true));
+    let cancelled_res = engine.process_course(&cfg, &lessons, false, &cancel_now, &|_| {});
+    assert_eq!(cancelled_res.len(), 3);
+    assert!(cancelled_res.iter().all(|r| r.status == "cancelled"));
+}

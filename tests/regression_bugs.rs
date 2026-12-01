@@ -1,14 +1,19 @@
 use course_dubber::adapters::HttpTranslator;
 use course_dubber::engine::{
-    compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence,
+    compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence, DubEngine,
+    FALLBACK_TTS_MODEL,
 };
-use course_dubber::seams::{AppConfig, Translator};
+use course_dubber::seams::{
+    AppConfig, AudioProcessor, CourseEvent, HttpError, LessonItem, LessonStage, Translator,
+    TtsEngine,
+};
 use course_dubber::srt::{parse_srt_file, SrtEntry};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(1);
@@ -213,5 +218,243 @@ fn bug10_merge_short_entries_does_not_shrink_end_ms_on_overlap() {
     assert_eq!(
         merged[0].end_ms, 2500,
         "Merged end_ms must not shrink below first cue's end_ms (2500)"
+    );
+}
+
+// --- Round 2 Regression Tests ---
+
+fn write_sample_srt(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let content = format!("1\n00:00:00,000 --> 00:00:02,000\n{}\n\n", text);
+    fs::write(path, content).unwrap();
+}
+
+fn make_lesson(root: &Path, name: &str) -> LessonItem {
+    let srt_path = root.join("input").join(format!("{}.srt", name));
+    let out_srt_path = root.join("output").join(format!("{}.vi.srt", name));
+    let out_audio_path = root.join("output").join(format!("{}.vi.m4a", name));
+    write_sample_srt(&srt_path, &format!("English {}", name));
+    LessonItem {
+        rel_title: name.to_string(),
+        srt_path,
+        video_path: None,
+        out_srt_path,
+        out_audio_path,
+        has_srt_vi: false,
+        has_audio_vi: false,
+        last_error: None,
+    }
+}
+
+struct CountingFakeTranslator {
+    translated_count: Arc<AtomicUsize>,
+}
+
+impl Translator for CountingFakeTranslator {
+    fn translate_batch(
+        &self,
+        _cfg: &AppConfig,
+        cues: &[SrtEntry],
+    ) -> Result<Vec<SrtEntry>, String> {
+        let out = cues
+            .iter()
+            .map(|c| SrtEntry {
+                index: c.index,
+                start_ms: c.start_ms,
+                end_ms: c.end_ms,
+                text: format!("[VI] {}", c.text),
+            })
+            .collect();
+        self.translated_count.fetch_add(1, Ordering::SeqCst);
+        Ok(out)
+    }
+}
+
+struct FakeAudioOk;
+
+impl AudioProcessor for FakeAudioOk {
+    fn decode_pcm_s16le(&self, _raw_bytes: &[u8], _atempo: Option<f32>) -> Result<Vec<i16>, String> {
+        Ok(vec![500i16; 4800])
+    }
+
+    fn encode_m4a(&self, _pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(out_path, b"fake-m4a").map_err(|e| e.to_string())
+    }
+
+    fn probe_duration_ms(&self, _video_path: Option<&Path>, fallback_ms: u64) -> u64 {
+        fallback_ms
+    }
+}
+
+struct CancelOnQueueTts {
+    translated_count: Arc<AtomicUsize>,
+    expected_queued: usize,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl TtsEngine for CancelOnQueueTts {
+    fn synthesize(&self, _cfg: &AppConfig, _model: &str, _text: &str) -> Result<Vec<u8>, HttpError> {
+        let start = std::time::Instant::now();
+        while self.translated_count.load(Ordering::SeqCst) < self.expected_queued {
+            if start.elapsed().as_secs() >= 2 {
+                break;
+            }
+            thread::yield_now();
+        }
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        Ok(vec![1, 2, 3, 4])
+    }
+}
+
+// Round 2 Bug #1: src/engine.rs:182-235 — process_course must emit LessonStage::Cancelled
+// for lessons queued in sync_channel when cancel_flag stops Stage 2 workers.
+#[test]
+fn r2_bug1_process_course_emits_cancelled_for_queued_lessons() {
+    let temp = TempDirGuard::new("r2_bug1_queued_cancel");
+    let lessons = vec![
+        make_lesson(temp.path(), "lesson_0"),
+        make_lesson(temp.path(), "lesson_1"),
+        make_lesson(temp.path(), "lesson_2"),
+    ];
+    let mut cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    cfg.tts_model = "google-tts/vi".to_string();
+    cfg.concurrency = 1;
+
+    let translated_count = Arc::new(AtomicUsize::new(0));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::clone(&translated_count),
+    };
+    let tts = CancelOnQueueTts {
+        translated_count: Arc::clone(&translated_count),
+        expected_queued: lessons.len(),
+        cancel_flag: Arc::clone(&cancel_flag),
+    };
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+
+    let events: Mutex<Vec<(usize, LessonStage)>> = Mutex::new(Vec::new());
+    let results = engine.process_course(&cfg, &lessons, false, &cancel_flag, &|ev| {
+        if let CourseEvent::StageChanged { index, stage } = ev {
+            events.lock().unwrap().push((index, stage));
+        }
+    });
+
+    assert_eq!(results.len(), 3);
+    let recorded = events.into_inner().unwrap();
+    for (idx, res) in results.iter().enumerate() {
+        if res.status == "cancelled" {
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(i, s)| *i == idx && *s == LessonStage::Cancelled),
+                "Lesson {} has status='cancelled' but no LessonStage::Cancelled event was emitted. Events: {:?}",
+                idx,
+                recorded
+            );
+        }
+    }
+}
+
+struct Fallback401Tts {
+    primary_calls: AtomicUsize,
+    fallback_calls: AtomicUsize,
+}
+
+impl TtsEngine for Fallback401Tts {
+    fn synthesize(&self, _cfg: &AppConfig, model: &str, _text: &str) -> Result<Vec<u8>, HttpError> {
+        if model == FALLBACK_TTS_MODEL {
+            self.fallback_calls.fetch_add(1, Ordering::SeqCst);
+            Err(HttpError {
+                status_code: 401,
+                message: "Unauthorized".to_string(),
+            })
+        } else {
+            self.primary_calls.fetch_add(1, Ordering::SeqCst);
+            Err(HttpError {
+                status_code: 429,
+                message: "Rate limited".to_string(),
+            })
+        }
+    }
+}
+
+// Round 2 Bug #2a: src/engine.rs:541-551 — fallback retry loop must fail fast on non-retryable 401
+#[test]
+fn r2_bug2_fallback_fails_fast_on_non_retryable_401() {
+    let temp = TempDirGuard::new("r2_bug2_401");
+    let lesson = make_lesson(temp.path(), "lesson_401");
+    let mut cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    cfg.tts_model = "google-tts/vi".to_string();
+
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let tts = Fallback401Tts {
+        primary_calls: AtomicUsize::new(0),
+        fallback_calls: AtomicUsize::new(0),
+    };
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let res = engine.process_lesson(&cfg, &lesson, false, &cancel_flag, &mut |_| {});
+    assert_eq!(res.status, "error");
+    assert_eq!(
+        tts.fallback_calls.load(Ordering::SeqCst),
+        1,
+        "Fallback model must not retry non-retryable HTTP 401"
+    );
+}
+
+struct CancelDuringRetryTts {
+    calls: AtomicUsize,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl TtsEngine for CancelDuringRetryTts {
+    fn synthesize(&self, _cfg: &AppConfig, _model: &str, _text: &str) -> Result<Vec<u8>, HttpError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        Err(HttpError {
+            status_code: 429,
+            message: "Rate limited".to_string(),
+        })
+    }
+}
+
+// Round 2 Bug #2b: src/engine.rs:512-555 — call_tts_with_fallback must abort retries when cancel_flag is set
+#[test]
+fn r2_bug2_tts_retry_respects_cancel_flag() {
+    let temp = TempDirGuard::new("r2_bug2_cancel");
+    let lesson = make_lesson(temp.path(), "lesson_cancel");
+    let mut cfg = test_config_with_url("http://127.0.0.1:0".to_string());
+    cfg.tts_model = "google-tts/vi".to_string();
+
+    let translator = CountingFakeTranslator {
+        translated_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let tts = CancelDuringRetryTts {
+        calls: AtomicUsize::new(0),
+        cancel_flag: Arc::clone(&cancel_flag),
+    };
+    let audio = FakeAudioOk;
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 10;
+
+    let res = engine.process_lesson(&cfg, &lesson, false, &cancel_flag, &mut |_| {});
+    assert_eq!(res.status, "cancelled");
+    assert_eq!(
+        tts.calls.load(Ordering::SeqCst),
+        1,
+        "TTS retry loop must stop immediately once cancel_flag is set"
     );
 }

@@ -1,8 +1,13 @@
-use crate::seams::{AppConfig, AudioProcessor, LessonItem, LessonResult, Translator, TtsEngine};
+use crate::seams::{
+    AppConfig, AudioProcessor, CourseEvent, LessonItem, LessonResult, LessonStage, Translator,
+    TtsEngine,
+};
 use crate::srt::{parse_srt_file, write_srt_file, SrtEntry};
+use std::collections::VecDeque;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const SAMPLE_RATE: usize = 48_000;
@@ -30,6 +35,219 @@ impl<'a> DubEngine<'a> {
         }
     }
 
+    pub fn tts_workers_for_model(tts_model: &str, concurrency: usize) -> usize {
+        let low = tts_model.to_lowercase();
+        if low.starts_with("vieneu") || low.starts_with("google-tts") {
+            1
+        } else {
+            concurrency.clamp(1, 8)
+        }
+    }
+
+    pub fn process_course(
+        &self,
+        cfg: &AppConfig,
+        lessons: &[LessonItem],
+        only_translate: bool,
+        cancel_flag: &Arc<AtomicBool>,
+        on_event: &(dyn Fn(CourseEvent) + Sync),
+    ) -> Vec<LessonResult> {
+        let total = lessons.len();
+        if total == 0 {
+            return Vec::new();
+        }
+
+        let trans_workers = cfg.concurrency.clamp(1, 8).min(total);
+        let tts_workers = if only_translate {
+            0
+        } else {
+            Self::tts_workers_for_model(&cfg.tts_model, trans_workers).min(total)
+        };
+        let queue_cap = (trans_workers * 2).max(6);
+
+        let trans_queue: Mutex<VecDeque<usize>> = Mutex::new((0..total).collect());
+        let results_slots: Mutex<Vec<Option<LessonResult>>> = Mutex::new(vec![None; total]);
+        let (tx, rx) = mpsc::sync_channel::<(usize, Vec<SrtEntry>)>(queue_cap);
+        let tx_holder = Mutex::new(Some(tx));
+        let active_translators = AtomicUsize::new(trans_workers);
+        let rx_shared = Mutex::new(rx);
+
+        std::thread::scope(|s| {
+            // Stage 1: Translation Pool
+            for _ in 0..trans_workers {
+                s.spawn(|| {
+                    loop {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let next_idx = { trans_queue.lock().unwrap().pop_front() };
+                        let Some(idx) = next_idx else { break };
+                        let lesson = &lessons[idx];
+
+                        on_event(CourseEvent::StageChanged {
+                            index: idx,
+                            stage: LessonStage::Translating,
+                        });
+
+                        let mut log_fn = |msg: &str| {
+                            on_event(CourseEvent::Log {
+                                index: idx,
+                                title: lesson.rel_title.clone(),
+                                message: msg.to_string(),
+                            });
+                        };
+
+                        match self.translate_lesson(cfg, lesson, cancel_flag, &mut log_fn) {
+                            Ok(vi_entries) => {
+                                if only_translate {
+                                    let res = LessonResult {
+                                        title: lesson.rel_title.clone(),
+                                        status: "translated".to_string(),
+                                        translated_cues: vi_entries.len(),
+                                        synthesized_utterances: 0,
+                                        active_tts_model: cfg.tts_model.clone(),
+                                        error: None,
+                                    };
+                                    results_slots.lock().unwrap()[idx] = Some(res.clone());
+                                    on_event(CourseEvent::StageChanged {
+                                        index: idx,
+                                        stage: LessonStage::Done,
+                                    });
+                                    on_event(CourseEvent::LessonCompleted(res));
+                                } else {
+                                    on_event(CourseEvent::StageChanged {
+                                        index: idx,
+                                        stage: LessonStage::QueuedForTts,
+                                    });
+                                    let mut payload = (idx, vi_entries);
+                                    loop {
+                                        if cancel_flag.load(Ordering::Relaxed) {
+                                            let res = LessonResult {
+                                                title: lesson.rel_title.clone(),
+                                                status: "cancelled".to_string(),
+                                                translated_cues: payload.1.len(),
+                                                synthesized_utterances: 0,
+                                                active_tts_model: cfg.tts_model.clone(),
+                                                error: Some("Đã dừng theo yêu cầu".to_string()),
+                                            };
+                                            results_slots.lock().unwrap()[idx] = Some(res.clone());
+                                            on_event(CourseEvent::StageChanged {
+                                                index: idx,
+                                                stage: LessonStage::Cancelled,
+                                            });
+                                            on_event(CourseEvent::LessonCompleted(res));
+                                            break;
+                                        }
+                                        let send_res = {
+                                            let guard = tx_holder.lock().unwrap();
+                                            match guard.as_ref() {
+                                                Some(sender) => sender.try_send(payload),
+                                                None => break,
+                                            }
+                                        };
+                                        match send_res {
+                                            Ok(()) => break,
+                                            Err(TrySendError::Full(returned)) => {
+                                                payload = returned;
+                                                std::thread::sleep(Duration::from_millis(20));
+                                            }
+                                            Err(TrySendError::Disconnected(_)) => break,
+                                        }
+                                    }
+                                }
+                            }
+                            Err((status, translated_cues, err)) => {
+                                let stage = if status == "cancelled" {
+                                    LessonStage::Cancelled
+                                } else {
+                                    LessonStage::Error(err.clone())
+                                };
+                                let res = LessonResult {
+                                    title: lesson.rel_title.clone(),
+                                    status,
+                                    translated_cues,
+                                    synthesized_utterances: 0,
+                                    active_tts_model: cfg.tts_model.clone(),
+                                    error: Some(err),
+                                };
+                                results_slots.lock().unwrap()[idx] = Some(res.clone());
+                                on_event(CourseEvent::StageChanged { index: idx, stage });
+                                on_event(CourseEvent::LessonCompleted(res));
+                            }
+                        }
+                    }
+
+                    if active_translators.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        // Last translation worker closes channel so TTS workers exit cleanly
+                        tx_holder.lock().unwrap().take();
+                    }
+                });
+            }
+
+            // Stage 2: Synthesis Pool
+            for _ in 0..tts_workers {
+                s.spawn(|| loop {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let item = { rx_shared.lock().unwrap().recv() };
+                    let Ok((idx, vi_entries)) = item else { break };
+                    let lesson = &lessons[idx];
+
+                    on_event(CourseEvent::StageChanged {
+                        index: idx,
+                        stage: LessonStage::Synthesizing,
+                    });
+
+                    let mut log_fn = |msg: &str| {
+                        on_event(CourseEvent::Log {
+                            index: idx,
+                            title: lesson.rel_title.clone(),
+                            message: msg.to_string(),
+                        });
+                    };
+
+                    let res =
+                        self.synthesize_lesson(cfg, lesson, &vi_entries, cancel_flag, &mut log_fn);
+                    let stage = if res.status == "cancelled" {
+                        LessonStage::Cancelled
+                    } else if let Some(err) = &res.error {
+                        LessonStage::Error(err.clone())
+                    } else {
+                        LessonStage::Done
+                    };
+                    results_slots.lock().unwrap()[idx] = Some(res.clone());
+                    on_event(CourseEvent::StageChanged { index: idx, stage });
+                    on_event(CourseEvent::LessonCompleted(res));
+                });
+            }
+        });
+
+        let mut slots = results_slots.into_inner().unwrap();
+        let mut out = Vec::with_capacity(total);
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let Some(res) = slot.take() {
+                out.push(res);
+            } else {
+                let res = LessonResult {
+                    title: lessons[idx].rel_title.clone(),
+                    status: "cancelled".to_string(),
+                    translated_cues: 0,
+                    synthesized_utterances: 0,
+                    active_tts_model: cfg.tts_model.clone(),
+                    error: Some("Đã dừng theo yêu cầu".to_string()),
+                };
+                on_event(CourseEvent::StageChanged {
+                    index: idx,
+                    stage: LessonStage::Cancelled,
+                });
+                on_event(CourseEvent::LessonCompleted(res.clone()));
+                out.push(res);
+            }
+        }
+        out
+    }
+
     pub fn process_lesson(
         &self,
         cfg: &AppConfig,
@@ -38,110 +256,18 @@ impl<'a> DubEngine<'a> {
         cancel_flag: &Arc<AtomicBool>,
         log: &mut dyn FnMut(&str),
     ) -> LessonResult {
-        let mut active_tts_model = cfg.tts_model.clone();
-
-        // 1. Translate SRT
-        let vi_entries = if lesson.out_srt_path.exists() {
-            log("  Đã có file .vi.srt, bỏ qua bước dịch.");
-            match parse_srt_file(&lesson.out_srt_path) {
-                Ok(e) => e,
-                Err(err) => {
-                    return LessonResult {
-                        title: lesson.rel_title.clone(),
-                        status: "error".to_string(),
-                        translated_cues: 0,
-                        synthesized_utterances: 0,
-                        active_tts_model,
-                        error: Some(err),
-                    };
-                }
-            }
-        } else {
-            log("  Đang dịch phụ đề...");
-            let src_entries = match parse_srt_file(&lesson.srt_path) {
-                Ok(e) if !e.is_empty() => e,
-                Ok(_) => {
-                    return LessonResult {
-                        title: lesson.rel_title.clone(),
-                        status: "error".to_string(),
-                        translated_cues: 0,
-                        synthesized_utterances: 0,
-                        active_tts_model,
-                        error: Some("File phụ đề gốc trống".to_string()),
-                    };
-                }
-                Err(err) => {
-                    return LessonResult {
-                        title: lesson.rel_title.clone(),
-                        status: "error".to_string(),
-                        translated_cues: 0,
-                        synthesized_utterances: 0,
-                        active_tts_model,
-                        error: Some(err),
-                    };
-                }
-            };
-
-            let mut translated = Vec::with_capacity(src_entries.len());
-            let batch_size = 30;
-            for (batch_idx, chunk) in src_entries.chunks(batch_size).enumerate() {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return LessonResult {
-                        title: lesson.rel_title.clone(),
-                        status: "cancelled".to_string(),
-                        translated_cues: translated.len(),
-                        synthesized_utterances: 0,
-                        active_tts_model,
-                        error: Some("Đã dừng theo yêu cầu".to_string()),
-                    };
-                }
-                match self.translator.translate_batch(cfg, chunk) {
-                    Ok(batch_out) => {
-                        if batch_out.len() != chunk.len() {
-                            return LessonResult {
-                                title: lesson.rel_title.clone(),
-                                status: "error".to_string(),
-                                translated_cues: translated.len(),
-                                synthesized_utterances: 0,
-                                active_tts_model,
-                                error: Some(format!(
-                                    "Số câu dịch trả về ({}) không khớp batch ({})",
-                                    batch_out.len(),
-                                    chunk.len()
-                                )),
-                            };
-                        }
-                        translated.extend(batch_out);
-                        log(&format!(
-                            "  Dịch xong {}/{} câu...",
-                            (batch_idx * batch_size + chunk.len()).min(src_entries.len()),
-                            src_entries.len()
-                        ));
-                    }
-                    Err(err) => {
-                        return LessonResult {
-                            title: lesson.rel_title.clone(),
-                            status: "error".to_string(),
-                            translated_cues: translated.len(),
-                            synthesized_utterances: 0,
-                            active_tts_model,
-                            error: Some(err),
-                        };
-                    }
-                }
-            }
-
-            if let Err(err) = write_srt_file(&lesson.out_srt_path, &translated) {
+        let vi_entries = match self.translate_lesson(cfg, lesson, cancel_flag, log) {
+            Ok(e) => e,
+            Err((status, translated_cues, err)) => {
                 return LessonResult {
                     title: lesson.rel_title.clone(),
-                    status: "error".to_string(),
-                    translated_cues: translated.len(),
+                    status,
+                    translated_cues,
                     synthesized_utterances: 0,
-                    active_tts_model,
+                    active_tts_model: cfg.tts_model.clone(),
                     error: Some(err),
                 };
             }
-            translated
         };
 
         if only_translate {
@@ -150,7 +276,7 @@ impl<'a> DubEngine<'a> {
                 status: "translated".to_string(),
                 translated_cues: vi_entries.len(),
                 synthesized_utterances: 0,
-                active_tts_model,
+                active_tts_model: cfg.tts_model.clone(),
                 error: None,
             };
         }
@@ -161,12 +287,81 @@ impl<'a> DubEngine<'a> {
                 status: "cancelled".to_string(),
                 translated_cues: vi_entries.len(),
                 synthesized_utterances: 0,
-                active_tts_model,
+                active_tts_model: cfg.tts_model.clone(),
                 error: Some("Đã dừng theo yêu cầu".to_string()),
             };
         }
 
-        // 2. Synthesize audio
+        self.synthesize_lesson(cfg, lesson, &vi_entries, cancel_flag, log)
+    }
+
+    fn translate_lesson(
+        &self,
+        cfg: &AppConfig,
+        lesson: &LessonItem,
+        cancel_flag: &Arc<AtomicBool>,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<Vec<SrtEntry>, (String, usize, String)> {
+        if lesson.out_srt_path.exists() {
+            log("  Đã có file .vi.srt, bỏ qua bước dịch.");
+            return parse_srt_file(&lesson.out_srt_path)
+                .map_err(|err| ("error".to_string(), 0, err));
+        }
+
+        log("  Đang dịch phụ đề...");
+        let src_entries = match parse_srt_file(&lesson.srt_path) {
+            Ok(e) if !e.is_empty() => e,
+            Ok(_) => return Err(("error".to_string(), 0, "File phụ đề gốc trống".to_string())),
+            Err(err) => return Err(("error".to_string(), 0, err)),
+        };
+
+        let mut translated = Vec::with_capacity(src_entries.len());
+        let batch_size = 30;
+        for (batch_idx, chunk) in src_entries.chunks(batch_size).enumerate() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err((
+                    "cancelled".to_string(),
+                    translated.len(),
+                    "Đã dừng theo yêu cầu".to_string(),
+                ));
+            }
+            let batch_out = self
+                .translator
+                .translate_batch(cfg, chunk)
+                .map_err(|err| ("error".to_string(), translated.len(), err))?;
+            if batch_out.len() != chunk.len() {
+                return Err((
+                    "error".to_string(),
+                    translated.len(),
+                    format!(
+                        "Số câu dịch trả về ({}) không khớp batch ({})",
+                        batch_out.len(),
+                        chunk.len()
+                    ),
+                ));
+            }
+            translated.extend(batch_out);
+            log(&format!(
+                "  Dịch xong {}/{} câu...",
+                (batch_idx * batch_size + chunk.len()).min(src_entries.len()),
+                src_entries.len()
+            ));
+        }
+
+        write_srt_file(&lesson.out_srt_path, &translated)
+            .map_err(|err| ("error".to_string(), translated.len(), err))?;
+        Ok(translated)
+    }
+
+    fn synthesize_lesson(
+        &self,
+        cfg: &AppConfig,
+        lesson: &LessonItem,
+        vi_entries: &[SrtEntry],
+        cancel_flag: &Arc<AtomicBool>,
+        log: &mut dyn FnMut(&str),
+    ) -> LessonResult {
+        let mut active_tts_model = cfg.tts_model.clone();
         if lesson.out_audio_path.exists() {
             log("  Đã có file audio .vi.m4a, bỏ qua bước TTS.");
             return LessonResult {
@@ -192,7 +387,7 @@ impl<'a> DubEngine<'a> {
             }
         }
 
-        let utterances = merge_short_entries_for_tts(&vi_entries);
+        let utterances = merge_short_entries_for_tts(vi_entries);
         let fallback_dur = vi_entries.last().map(|e| e.end_ms + 2000).unwrap_or(5000);
         let total_dur_ms = self
             .audio
@@ -218,17 +413,23 @@ impl<'a> DubEngine<'a> {
                 cfg,
                 &entry.text,
                 &mut active_tts_model,
+                cancel_flag,
                 log,
             ) {
                 Ok(b) => b,
                 Err(err) => {
+                    let is_cancelled = cancel_flag.load(Ordering::Relaxed);
                     return LessonResult {
                         title: lesson.rel_title.clone(),
-                        status: "error".to_string(),
+                        status: if is_cancelled { "cancelled" } else { "error" }.to_string(),
                         translated_cues: vi_entries.len(),
                         synthesized_utterances: i,
                         active_tts_model,
-                        error: Some(err),
+                        error: Some(if is_cancelled {
+                            "Đã dừng theo yêu cầu".to_string()
+                        } else {
+                            err
+                        }),
                     };
                 }
             };
@@ -327,22 +528,44 @@ impl<'a> DubEngine<'a> {
         }
     }
 
+    fn sleep_cancellable(total_ms: u64, cancel_flag: &AtomicBool) -> bool {
+        let mut remaining = total_ms;
+        while remaining > 0 {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return true;
+            }
+            let step = remaining.min(50);
+            std::thread::sleep(Duration::from_millis(step));
+            remaining -= step;
+        }
+        cancel_flag.load(Ordering::Relaxed)
+    }
+
     fn call_tts_with_fallback(
         &self,
         cfg: &AppConfig,
         text: &str,
         active_tts_model: &mut String,
+        cancel_flag: &AtomicBool,
         log: &mut dyn FnMut(&str),
     ) -> Result<Vec<u8>, String> {
         let mut last_err = String::new();
         for attempt in 0..2 {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Đã dừng theo yêu cầu".to_string());
+            }
             if attempt > 0 && self.retry_delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(self.retry_delay_ms));
+                if Self::sleep_cancellable(self.retry_delay_ms, cancel_flag) {
+                    return Err("Đã dừng theo yêu cầu".to_string());
+                }
             }
             match self.tts.synthesize(cfg, active_tts_model, text) {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) => {
                     last_err = err.message.clone();
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err("Đã dừng theo yêu cầu".to_string());
+                    }
                     if !err.is_retryable() {
                         return Err(last_err);
                     }
@@ -351,20 +574,37 @@ impl<'a> DubEngine<'a> {
         }
 
         if active_tts_model != FALLBACK_TTS_MODEL {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Đã dừng theo yêu cầu".to_string());
+            }
             log(&format!(
                 "  [Fallback] {} bị lỗi/giới hạn ({}), chuyển sang {}...",
                 active_tts_model, last_err, FALLBACK_TTS_MODEL
             ));
             *active_tts_model = FALLBACK_TTS_MODEL.to_string();
             for attempt in 0..3 {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Đã dừng theo yêu cầu".to_string());
+                }
                 if attempt > 0 && self.retry_delay_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(
+                    if Self::sleep_cancellable(
                         self.retry_delay_ms * (1 << attempt),
-                    ));
+                        cancel_flag,
+                    ) {
+                        return Err("Đã dừng theo yêu cầu".to_string());
+                    }
                 }
                 match self.tts.synthesize(cfg, active_tts_model, text) {
                     Ok(bytes) => return Ok(bytes),
-                    Err(err) => last_err = err.message,
+                    Err(err) => {
+                        last_err = err.message.clone();
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return Err("Đã dừng theo yêu cầu".to_string());
+                        }
+                        if !err.is_retryable() {
+                            return Err(last_err);
+                        }
+                    }
                 }
             }
         }

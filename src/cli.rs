@@ -1,9 +1,8 @@
 use crate::adapters::scan_course;
 use crate::engine::DubEngine;
-use crate::seams::{AppConfig, LessonResult};
+use crate::seams::{AppConfig, CourseEvent, LessonItem, LessonResult, LessonStage};
 use clap::Parser;
 use serde::Serialize;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -129,62 +128,51 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
         return 1;
     }
 
+    let target_lessons: Vec<LessonItem> = lessons.into_iter().take(total).collect();
     let workers = cfg.concurrency.clamp(1, 8).min(total);
+    let tts_workers = if args.only_translate {
+        0
+    } else {
+        DubEngine::tts_workers_for_model(&cfg.tts_model, workers).min(total)
+    };
     if !args.json {
         println!(
-            "Found {} matching lessons (processing {} with {} parallel jobs).",
-            lessons.len(),
-            total,
-            workers
+            "Processing {} lessons (translate jobs: {}, tts jobs: {}).",
+            total, workers, tts_workers
         );
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let queue: Mutex<VecDeque<(usize, _ )>> = Mutex::new(
-        lessons.iter().take(total).enumerate().collect(),
-    );
-    let results_slots: Mutex<Vec<Option<LessonResult>>> = Mutex::new(vec![None; total]);
     let print_lock = Mutex::new(());
-
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| loop {
-                let next = { queue.lock().unwrap().pop_front() };
-                let Some((idx, lesson)) = next else { break };
-
-                if !args.json {
-                    let _g = print_lock.lock().unwrap();
-                    println!("[{}/{}] {}", idx + 1, total, lesson.rel_title);
+    let results = engine.process_course(&cfg, &target_lessons, args.only_translate, &cancel, &|ev| {
+        let _g = print_lock.lock().unwrap();
+        match ev {
+            CourseEvent::LessonCompleted(res) => {
+                if args.json {
+                    println!("{}", serde_json::to_string(&res).unwrap());
                 }
-                let res = engine.process_lesson(&cfg, lesson, args.only_translate, &cancel, &mut |msg| {
-                    if !args.json && workers == 1 {
-                        println!("{}", msg);
-                    }
-                });
-                {
-                    let _g = print_lock.lock().unwrap();
-                    if let Some(err) = &res.error {
-                        if !args.json {
-                            eprintln!("  ERROR [{}]: {}", lesson.rel_title, err);
-                        }
-                    } else if !args.json && workers > 1 {
-                        println!("  DONE [{}]", lesson.rel_title);
-                    }
-                    if args.json {
-                        println!("{}", serde_json::to_string(&res).unwrap());
-                    }
+            }
+            CourseEvent::StageChanged { index, stage } => {
+                if args.json {
+                    return;
                 }
-                results_slots.lock().unwrap()[idx] = Some(res);
-            });
+                let title = &target_lessons[index].rel_title;
+                match stage {
+                    LessonStage::Translating => println!("[{}/{}] Translating: {}", index + 1, total, title),
+                    LessonStage::Synthesizing => println!("[{}/{}] Synthesizing: {}", index + 1, total, title),
+                    LessonStage::Done => println!("[{}/{}] DONE: {}", index + 1, total, title),
+                    LessonStage::Error(err) => eprintln!("[{}/{}] ERROR [{}]: {}", index + 1, total, title, err),
+                    _ => {}
+                }
+            }
+            CourseEvent::Log { title, message, .. } => {
+                if !args.json && workers == 1 {
+                    println!("[{}] {}", title, message.trim());
+                }
+            }
         }
     });
 
-    let results: Vec<LessonResult> = results_slots
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .flatten()
-        .collect();
     let failed = results.iter().filter(|r| r.error.is_some()).count();
 
     if args.json {

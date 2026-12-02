@@ -61,6 +61,8 @@ export component AppWindow inherits Window {
     callback open-vlc-clicked(int);
     callback voice-preset-changed(int);
     callback chat-preset-changed(int);
+    callback jobs-preset-changed(int);
+    callback stt-provider-changed(int);
     callback refresh-models-clicked();
     callback check-env-clicked();
 
@@ -613,6 +615,7 @@ export component AppWindow inherits Window {
                                             enabled: !root.is-running;
                                             current-index <=> root.jobs-preset-idx;
                                             model: ["1 (Tuần tự)", "2 luồng", "3 luồng (Khuyên dùng)", "4 luồng", "5 luồng", "6 luồng", "7 luồng", "8 luồng"];
+                                            selected(val) => { root.jobs-preset-changed(self.current-index); }
                                         }
                                     }
                                     VerticalLayout {
@@ -651,6 +654,7 @@ export component AppWindow inherits Window {
                                             enabled: !root.is-running;
                                             current-index <=> root.stt-provider-idx;
                                             model: ["Tự động (Local -> API)", "Chỉ Local Whisper", "Chỉ API"];
+                                            selected(val) => { root.stt-provider-changed(self.current-index); }
                                         }
                                     }
                                     VerticalLayout {

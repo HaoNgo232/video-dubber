@@ -421,12 +421,25 @@ fn main() {
     }
     {
         let ui_weak = ui.as_weak();
+        let lessons_state = lessons_state.clone();
         ui.on_browse_output(move || {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_output_dir(SharedString::from(folder.display().to_string()));
                     let _ = read_cfg_from_ui(&ui);
+                    perform_scan(&ui, &lessons_state);
                 }
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let lessons_state = lessons_state.clone();
+        ui.on_clear_output(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_output_dir(SharedString::from(""));
+                let _ = read_cfg_from_ui(&ui);
+                perform_scan(&ui, &lessons_state);
             }
         });
     }
@@ -434,7 +447,18 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_open_output_folder(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                let dir = PathBuf::from(ui.get_output_dir().to_string());
+                let out = ui.get_output_dir().to_string();
+                let target = if out.trim().is_empty() {
+                    ui.get_input_dir().to_string()
+                } else {
+                    out
+                };
+                if target.trim().is_empty() {
+                    append_log(&ui, "Chưa chọn thư mục video hoặc thư mục xuất.");
+                    ui.set_active_tab(2);
+                    return;
+                }
+                let dir = PathBuf::from(target);
                 if let Err(e) = open_folder_in_explorer(&dir) {
                     append_log(&ui, &e);
                     ui.set_active_tab(2);

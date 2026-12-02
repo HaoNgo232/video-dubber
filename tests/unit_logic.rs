@@ -7,7 +7,7 @@ use video_dubber::srt::{
     format_timestamp_ms, parse_srt_file, parse_timestamp_ms, write_srt_file, SrtEntry,
 };
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TEST_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -286,6 +286,61 @@ fn test_scan_course() {
 }
 
 #[test]
+fn test_scan_course_beside_source_when_output_dir_empty() {
+    let tmp = TempDirGuard::new("scan_course_beside_source");
+    let input_dir = tmp.path.join("course");
+    let section_dir = input_dir.join("01 Intro");
+    fs::create_dir_all(&section_dir).expect("create section dir");
+
+    // 1. Video with matching .srt + existing .vi.srt and .vi.m4a beside it
+    let srt1 = section_dir.join("001 Welcome.srt");
+    let mp4_1 = section_dir.join("001 Welcome.mp4");
+    let vi_srt_1 = section_dir.join("001 Welcome.vi.srt");
+    let vi_m4a_1 = section_dir.join("001 Welcome.vi.m4a");
+    fs::write(&srt1, "1\n00:00:00,000 --> 00:00:01,000\nHello\n\n").unwrap();
+    fs::write(&mp4_1, b"fake mp4 1").unwrap();
+    fs::write(&vi_srt_1, "1\n00:00:00,000 --> 00:00:01,000\nXin chao\n\n").unwrap();
+    fs::write(&vi_m4a_1, vec![0u8; 2048]).unwrap();
+
+    // 2. Video without source .srt (and an unrelated .vi.srt that must be ignored)
+    let mp4_2 = section_dir.join("002 NoSub.mp4");
+    let orphan_vi_srt = section_dir.join("002 NoSub.vi.srt");
+    fs::write(&mp4_2, b"fake mp4 2").unwrap();
+    fs::write(&orphan_vi_srt, "1\n00:00:00,000 --> 00:00:01,000\nKhong co sub goc\n\n").unwrap();
+
+    // 3. Standalone .srt without video
+    let srt3 = section_dir.join("003 AudioOnly.srt");
+    fs::write(&srt3, "1\n00:00:00,000 --> 00:00:01,000\nText only\n\n").unwrap();
+
+    for empty_out in [Path::new(""), Path::new("   ")] {
+        let lessons = scan_course(&input_dir, empty_out);
+        assert_eq!(lessons.len(), 3, "existing *.vi.srt must not create extra lessons");
+
+        assert_eq!(lessons[0].rel_title, "01 Intro/001 Welcome");
+        assert_eq!(lessons[0].srt_path, srt1);
+        assert_eq!(lessons[0].out_srt_path, vi_srt_1);
+        assert_eq!(lessons[0].out_audio_path, vi_m4a_1);
+        assert!(lessons[0].has_source_srt);
+        assert!(lessons[0].has_srt_vi);
+        assert!(lessons[0].has_audio_vi);
+
+        assert_eq!(lessons[1].rel_title, "01 Intro/002 NoSub");
+        assert_eq!(lessons[1].srt_path, section_dir.join("002 NoSub.srt"));
+        assert_eq!(lessons[1].out_srt_path, orphan_vi_srt);
+        assert_eq!(lessons[1].out_audio_path, section_dir.join("002 NoSub.vi.m4a"));
+        assert!(!lessons[1].has_source_srt);
+        assert!(lessons[1].has_srt_vi);
+        assert!(!lessons[1].has_audio_vi);
+
+        assert_eq!(lessons[2].rel_title, "01 Intro/003 AudioOnly");
+        assert_eq!(lessons[2].srt_path, srt3);
+        assert_eq!(lessons[2].out_srt_path, section_dir.join("003 AudioOnly.vi.srt"));
+        assert_eq!(lessons[2].out_audio_path, section_dir.join("003 AudioOnly.vi.m4a"));
+        assert!(lessons[2].has_source_srt);
+    }
+}
+
+#[test]
 fn test_compress_internal_silence() {
     let sr = 48_000usize;
     // Speech (500ms) + Silence (400ms >= 120ms) + Speech (500ms) = 1400ms (67,200 samples)
@@ -338,6 +393,15 @@ fn test_default_config_is_provider_agnostic() {
         assert_eq!(cfg.ninerouter_url, "https://api.openai.com");
     }
     assert!(!cfg.chat_model.starts_with("ocg/"));
+}
+
+#[test]
+fn test_default_config_paths_empty_and_no_legacy_udemy() {
+    let cfg = AppConfig::default();
+    assert_eq!(cfg.input_dir, "");
+    assert_eq!(cfg.output_dir, "");
+    assert!(!cfg.input_dir.to_ascii_lowercase().contains("udemy"));
+    assert!(!cfg.output_dir.to_ascii_lowercase().contains("udemy"));
 }
 
 #[test]

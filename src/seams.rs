@@ -89,16 +89,6 @@ pub struct EnvCheckReport {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let default_in = if Path::new(r"d:\udemy\facebookmarketingsystem").exists() {
-            r"d:\udemy\facebookmarketingsystem".to_string()
-        } else {
-            String::new()
-        };
-        let default_out = if Path::new(r"d:\udemy\facebookmarketingsystem").exists() {
-            r"d:\udemy\output_vi".to_string()
-        } else {
-            "output_vi".to_string()
-        };
         Self {
             ninerouter_url: std::env::var("OPENAI_BASE_URL")
                 .or_else(|_| std::env::var("NINEROUTER_URL"))
@@ -108,8 +98,8 @@ impl Default for AppConfig {
                 .unwrap_or_default(),
             chat_model: "gpt-4o-mini".to_string(),
             tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
-            input_dir: default_in,
-            output_dir: default_out,
+            input_dir: String::new(),
+            output_dir: String::new(),
             max_speed: 1.5,
             concurrency: 3,
             vieneu_url: default_vieneu_url(),

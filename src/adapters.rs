@@ -733,7 +733,9 @@ fn find_matching_srt(video_path: &Path) -> Option<PathBuf> {
                     .unwrap_or(false)
             {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if !name.ends_with(".vi.srt") && name.starts_with(&prefix_space) {
+                    if !name.to_ascii_lowercase().ends_with(".vi.srt")
+                        && name.starts_with(&prefix_space)
+                    {
                         return Some(p);
                     }
                 }
@@ -759,6 +761,11 @@ pub fn scan_course(input_dir: &Path, output_dir: &Path) -> Vec<LessonItem> {
     if !input_dir.exists() {
         return items;
     }
+
+    let beside_source = output_dir
+        .to_str()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or_else(|| output_dir.as_os_str().is_empty());
 
     let mut seen_titles = HashSet::new();
     let mut seen_srt_paths = HashSet::new();
@@ -786,7 +793,14 @@ pub fn scan_course(input_dir: &Path, output_dir: &Path) -> Vec<LessonItem> {
                 continue;
             }
 
-            let out_base = output_dir.join(&rel_no_ext);
+            let out_base = if beside_source {
+                matched_srt
+                    .as_deref()
+                    .unwrap_or(path)
+                    .with_extension("")
+            } else {
+                output_dir.join(&rel_no_ext)
+            };
             let out_source_srt = PathBuf::from(format!("{}.srt", out_base.display()));
             let out_srt_path = PathBuf::from(format!("{}.vi.srt", out_base.display()));
             let out_audio_path = PathBuf::from(format!("{}.vi.m4a", out_base.display()));
@@ -823,7 +837,7 @@ pub fn scan_course(input_dir: &Path, output_dir: &Path) -> Vec<LessonItem> {
             .unwrap_or(false);
         if is_srt {
             let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !fname.ends_with(".vi.srt") {
+            if !fname.to_ascii_lowercase().ends_with(".vi.srt") {
                 standalone_srts.push(path.to_path_buf());
             }
         }
@@ -841,7 +855,11 @@ pub fn scan_course(input_dir: &Path, output_dir: &Path) -> Vec<LessonItem> {
             continue;
         }
 
-        let out_base = output_dir.join(&rel_no_ext);
+        let out_base = if beside_source {
+            path.with_extension("")
+        } else {
+            output_dir.join(&rel_no_ext)
+        };
         let out_srt_path = PathBuf::from(format!("{}.vi.srt", out_base.display()));
         let out_audio_path = PathBuf::from(format!("{}.vi.m4a", out_base.display()));
 

@@ -30,7 +30,7 @@ export component AppWindow inherits Window {
     in-out property <string> stt-api-key: "";
     in-out property <string> stt-model: "whisper-large-v3-turbo";
     in-out property <string> input-dir: "";
-    in-out property <string> output-dir: "output_vi";
+    in-out property <string> output-dir: "";
 
     // Navigation & UI state
     in-out property <int> active-tab: 0; // 0=Lessons, 1=Settings, 2=Logs
@@ -49,6 +49,7 @@ export component AppWindow inherits Window {
 
     callback browse-input();
     callback browse-output();
+    callback clear-output();
     callback open-output-folder();
     callback clear-logs();
     callback open-log-file();
@@ -624,7 +625,20 @@ export component AppWindow inherits Window {
                                         Text { text: "Thư mục xuất (.vi.srt & .vi.m4a)"; color: #8A9BA3; font-size: 12px; }
                                         HorizontalLayout {
                                             spacing: 8px;
-                                            LineEdit { height: 36px; text <=> root.output-dir; enabled: !root.is-running; horizontal-stretch: 1; }
+                                            LineEdit {
+                                                height: 36px;
+                                                text <=> root.output-dir;
+                                                placeholder-text: "Để trống = xuất cạnh video nguồn";
+                                                enabled: !root.is-running;
+                                                horizontal-stretch: 1;
+                                            }
+                                            if root.output-dir != "" : Button {
+                                                height: 36px;
+                                                width: 68px;
+                                                text: "Xóa";
+                                                enabled: !root.is-running;
+                                                clicked => { root.clear-output(); }
+                                            }
                                             Button { height: 36px; width: 72px; text: "Chọn..."; enabled: !root.is-running; clicked => { root.browse-output(); } }
                                             Button { height: 36px; width: 96px; text: "Mở thư mục"; clicked => { root.open-output-folder(); } }
                                         }

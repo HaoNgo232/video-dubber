@@ -159,6 +159,8 @@ impl AppConfig {
             v
         }
     }
+
+    /// Legacy JSON config path next to the executable (used only for one-time migration).
     pub fn config_path() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -168,12 +170,29 @@ impl AppConfig {
         PathBuf::from("video-dubber.config.json")
     }
 
+    /// Loads config from the SQLite store at `%APPDATA%\video-dubber\video-dubber.db`,
+    /// migrating legacy `video-dubber.config.json` once if SQLite is empty.
     pub fn load_file_only() -> Self {
+        let db_path = crate::store::default_db_path();
+        let legacy_path = Self::config_path();
+        Self::load_file_only_from(&db_path, &legacy_path)
+    }
+
+    /// Injectable variant of `load_file_only` for deterministic tests.
+    pub fn load_file_only_from(db_path: &Path, legacy_json_path: &Path) -> Self {
         let mut cfg = Self::default();
-        let path = Self::config_path();
-        if let Ok(data) = fs::read_to_string(&path) {
-            if let Ok(loaded) = serde_json::from_str::<Self>(&data) {
-                cfg = loaded;
+        match crate::store::SettingsStore::open(db_path) {
+            Ok(store) => {
+                if let Ok(Some(loaded)) = store.load_or_migrate_config(Some(legacy_json_path)) {
+                    cfg = loaded;
+                }
+            }
+            Err(_) => {
+                if let Ok(data) = fs::read_to_string(legacy_json_path) {
+                    if let Ok(loaded) = serde_json::from_str::<Self>(&data) {
+                        cfg = loaded;
+                    }
+                }
             }
         }
         cfg.max_speed = cfg.max_speed.clamp(1.0, 1.5);
@@ -199,11 +218,16 @@ impl AppConfig {
         cfg
     }
 
+    /// Saves config to the SQLite store at `%APPDATA%\video-dubber\video-dubber.db`.
     pub fn save(&self) {
-        let path = Self::config_path();
-        if let Ok(data) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, data);
-        }
+        let db_path = crate::store::default_db_path();
+        let _ = self.save_to(&db_path);
+    }
+
+    /// Injectable variant of `save` for deterministic tests.
+    pub fn save_to(&self, db_path: &Path) -> Result<(), String> {
+        let store = crate::store::SettingsStore::open(db_path)?;
+        store.save_config(self)
     }
 }
 

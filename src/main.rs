@@ -8,7 +8,8 @@ use video_dubber::adapters::{
 use video_dubber::cli::{run_cli_with_engine, CliArgs};
 use video_dubber::engine::DubEngine;
 use video_dubber::seams::{AppConfig, CourseEvent, LessonItem, LessonStage};
-use slint::{Model, ModelRc, SharedString, VecModel};
+use video_dubber::store::{default_db_path, SettingsStore};
+use slint::{CloseRequestResponse, Model, ModelRc, SharedString, VecModel};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -175,6 +176,15 @@ fn read_cfg_from_ui(ui: &AppWindow) -> AppConfig {
     cfg
 }
 
+fn record_recent_input_dir(input_dir: &str) {
+    if input_dir.trim().is_empty() {
+        return;
+    }
+    if let Ok(store) = SettingsStore::open(&default_db_path()) {
+        let _ = store.record_recent_folder(input_dir);
+    }
+}
+
 fn perform_scan(ui: &AppWindow, lessons_state: &Arc<Mutex<Vec<LessonItem>>>) {
     let cfg = read_cfg_from_ui_no_save(ui);
     if cfg.input_dir.trim().is_empty() {
@@ -324,6 +334,7 @@ fn main() {
     };
 
     // Auto-scan course on startup + preflight environment check + fetch models
+    record_recent_input_dir(&cfg.input_dir);
     perform_scan(&ui, &lessons_state);
     spawn_env_check(cfg.clone(), false);
     spawn_fetch_models(cfg.ninerouter_url.clone(), cfg.ninerouter_key.clone(), false);
@@ -361,6 +372,23 @@ fn main() {
                         ui.set_chat_model(val);
                     }
                 }
+                let _ = read_cfg_from_ui(&ui);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_jobs_preset_changed(move |_| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = read_cfg_from_ui(&ui);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_stt_provider_changed(move |_| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = read_cfg_from_ui(&ui);
             }
         });
     }
@@ -369,9 +397,8 @@ fn main() {
         let spawn_fetch = spawn_fetch_models.clone();
         ui.on_refresh_models_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                let url = ui.get_ninerouter_url().to_string();
-                let key = ui.get_ninerouter_key().to_string();
-                spawn_fetch(url, key, true);
+                let updated_cfg = read_cfg_from_ui(&ui);
+                spawn_fetch(updated_cfg.ninerouter_url, updated_cfg.ninerouter_key, true);
             }
         });
     }
@@ -383,7 +410,10 @@ fn main() {
         ui.on_browse_input(move || {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_input_dir(SharedString::from(folder.display().to_string()));
+                    let path_str = folder.display().to_string();
+                    ui.set_input_dir(SharedString::from(path_str.as_str()));
+                    let _ = read_cfg_from_ui(&ui);
+                    record_recent_input_dir(&path_str);
                     perform_scan(&ui, &lessons_state);
                 }
             }
@@ -395,6 +425,7 @@ fn main() {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_output_dir(SharedString::from(folder.display().to_string()));
+                    let _ = read_cfg_from_ui(&ui);
                 }
             }
         });
@@ -444,6 +475,8 @@ fn main() {
         let lessons_state = lessons_state.clone();
         ui.on_scan_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
+                let saved = read_cfg_from_ui(&ui);
+                record_recent_input_dir(&saved.input_dir);
                 perform_scan(&ui, &lessons_state);
             }
         });
@@ -714,6 +747,17 @@ fn main() {
                     }
                 }
             }
+        });
+    }
+
+    // Save settings on window close
+    {
+        let ui_weak = ui.as_weak();
+        ui.window().on_close_requested(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = read_cfg_from_ui(&ui);
+            }
+            CloseRequestResponse::HideWindow
         });
     }
 

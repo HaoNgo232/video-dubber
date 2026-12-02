@@ -482,3 +482,164 @@ fn test_cli_parses_tts_url_key_voice_flags() {
     assert_eq!(args.tts_key.as_deref(), Some("tts-secret"));
     assert_eq!(args.tts_voice.as_deref(), Some("shimmer"));
 }
+
+#[test]
+fn test_check_environment_suppresses_tts_and_stt_warnings_when_not_needed() {
+    use std::cell::RefCell;
+    use video_dubber::adapters::check_environment_with_probes;
+
+    let cfg = AppConfig {
+        ninerouter_url: "https://llm.example.com".to_string(),
+        ninerouter_key: "sk-llm".to_string(),
+        tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
+        vieneu_url: "http://localhost:8000".to_string(),
+        tts_api_url: "https://tts.unreachable.local".to_string(),
+        stt_provider: "auto".to_string(),
+        stt_api_url: "https://stt.unreachable.local".to_string(),
+        ..Default::default()
+    };
+
+    let probed_urls = RefCell::new(Vec::<String>::new());
+    let report = check_environment_with_probes(&cfg, true, true, true, true, |url, _key| {
+        probed_urls.borrow_mut().push(url.to_string());
+        url.starts_with("https://llm.example.com")
+    });
+
+    assert!(report.warnings.is_empty(), "expected no warnings, got {:?}", report.warnings);
+    assert!(report.ninerouter_ok);
+    assert!(report.has_local_whisper);
+    let urls = probed_urls.into_inner();
+    assert_eq!(urls, vec!["https://llm.example.com/v1/models".to_string()]);
+}
+
+#[test]
+fn test_check_environment_warns_for_custom_tts_and_stt_api_when_needed() {
+    use video_dubber::adapters::check_environment_with_probes;
+
+    // 1. Custom OpenAI-compatible TTS with unreachable tts_api_url + stt_provider="api" with unreachable stt_api_url
+    let cfg = AppConfig {
+        ninerouter_url: "https://llm.example.com".to_string(),
+        ninerouter_key: "sk-llm".to_string(),
+        tts_model: "tts-1".to_string(),
+        tts_api_url: "https://tts.down.local".to_string(),
+        stt_provider: "api".to_string(),
+        stt_api_url: "https://stt.down.local".to_string(),
+        ..Default::default()
+    };
+
+    let report = check_environment_with_probes(&cfg, true, true, true, true, |url, _key| {
+        url.starts_with("https://llm.example.com")
+    });
+    assert!(
+        report.warnings.iter().any(|w| w.contains("TTS API") && w.contains("https://tts.down.local")),
+        "expected TTS API warning, got {:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("STT API") && w.contains("https://stt.down.local")),
+        "expected STT API warning, got {:?}",
+        report.warnings
+    );
+    // stt_provider == "api" should not warn about missing Local Whisper
+    assert!(
+        !report.warnings.iter().any(|w| w.contains("Local Whisper")),
+        "did not expect Local Whisper warning in api mode, got {:?}",
+        report.warnings
+    );
+
+    // 2. stt_provider == "auto" with has_local_whisper == false and unreachable stt_api_url -> warns both
+    let cfg_auto = AppConfig {
+        ninerouter_url: "https://llm.example.com".to_string(),
+        ninerouter_key: "sk-llm".to_string(),
+        tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
+        stt_provider: "auto".to_string(),
+        stt_api_url: "https://stt.down.local".to_string(),
+        ..Default::default()
+    };
+    let report_auto = check_environment_with_probes(&cfg_auto, true, true, true, false, |url, _key| {
+        url.starts_with("https://llm.example.com")
+    });
+    assert!(
+        report_auto.warnings.iter().any(|w| w.contains("Local Whisper")),
+        "expected Local Whisper warning, got {:?}",
+        report_auto.warnings
+    );
+    assert!(
+        report_auto.warnings.iter().any(|w| w.contains("STT API") && w.contains("https://stt.down.local")),
+        "expected STT API warning when local whisper missing, got {:?}",
+        report_auto.warnings
+    );
+
+    // 3. stt_provider == "local" with has_local_whisper == false -> warns Local Whisper only, not STT API
+    let cfg_local = AppConfig {
+        stt_provider: "local".to_string(),
+        ..cfg_auto
+    };
+    let report_local = check_environment_with_probes(&cfg_local, true, true, true, false, |url, _key| {
+        url.starts_with("https://llm.example.com")
+    });
+    assert!(
+        report_local.warnings.iter().any(|w| w.contains("Local Whisper")),
+        "expected Local Whisper warning, got {:?}",
+        report_local.warnings
+    );
+    assert!(
+        !report_local.warnings.iter().any(|w| w.contains("STT API")),
+        "did not expect STT API warning in local mode, got {:?}",
+        report_local.warnings
+    );
+}
+
+#[test]
+fn test_preflight_api_key_guard() {
+    use video_dubber::seams::{check_preflight_api_key, LessonItem};
+
+    let make_lesson = |has_srt_vi: bool| LessonItem {
+        rel_title: "01. Intro".to_string(),
+        video_path: None,
+        srt_path: PathBuf::from("01.srt"),
+        out_srt_path: PathBuf::from("01.vi.srt"),
+        out_audio_path: PathBuf::from("01.vi.m4a"),
+        has_source_srt: true,
+        has_srt_vi,
+        has_audio_vi: false,
+        last_error: None,
+    };
+
+    let needs_translate = make_lesson(false);
+    let already_translated = make_lesson(true);
+
+    // Non-localhost + empty key + lesson needs translation -> Err
+    let cfg_remote_no_key = AppConfig {
+        ninerouter_url: "https://api.openai.com".to_string(),
+        ninerouter_key: "   ".to_string(),
+        ..Default::default()
+    };
+    assert!(check_preflight_api_key(&cfg_remote_no_key, &[&needs_translate]).is_err());
+
+    // Non-localhost + empty key + all lessons already translated -> Ok
+    assert!(check_preflight_api_key(&cfg_remote_no_key, &[&already_translated]).is_ok());
+
+    // Localhost + empty key + lesson needs translation -> Ok
+    let cfg_localhost = AppConfig {
+        ninerouter_url: "http://localhost:11434".to_string(),
+        ninerouter_key: "".to_string(),
+        ..Default::default()
+    };
+    assert!(check_preflight_api_key(&cfg_localhost, &[&needs_translate]).is_ok());
+
+    let cfg_loopback = AppConfig {
+        ninerouter_url: "http://127.0.0.1:8080".to_string(),
+        ninerouter_key: "".to_string(),
+        ..Default::default()
+    };
+    assert!(check_preflight_api_key(&cfg_loopback, &[&needs_translate]).is_ok());
+
+    // Non-localhost + non-empty key + lesson needs translation -> Ok
+    let cfg_remote_with_key = AppConfig {
+        ninerouter_url: "https://api.openai.com".to_string(),
+        ninerouter_key: "sk-test".to_string(),
+        ..Default::default()
+    };
+    assert!(check_preflight_api_key(&cfg_remote_with_key, &[&needs_translate]).is_ok());
+}

@@ -304,3 +304,24 @@ impl Transcriber for NoopTranscriber {
         Err("Không có bộ tạo phụ đề (Transcriber) được cấu hình".to_string())
     }
 }
+
+/// Fail-fast pre-flight check: blocks execution if any queued lesson needs LLM translation
+/// and the configured API endpoint is non-localhost with an empty API key.
+pub fn check_preflight_api_key(
+    cfg: &AppConfig,
+    queued_lessons: &[&LessonItem],
+) -> Result<(), String> {
+    let needs_translation = queued_lessons.iter().any(|l| !l.has_srt_vi);
+    if !needs_translation {
+        return Ok(());
+    }
+    let url = cfg.ninerouter_url.trim().to_ascii_lowercase();
+    let is_localhost = url.contains("localhost") || url.contains("127.0.0.1");
+    if !is_localhost && cfg.ninerouter_key.trim().is_empty() {
+        return Err(
+            "Thiếu API Key cho endpoint không phải localhost — vui lòng nhập API Key trong tab Cài đặt trước khi chạy."
+                .to_string(),
+        );
+    }
+    Ok(())
+}

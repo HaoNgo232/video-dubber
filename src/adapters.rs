@@ -972,20 +972,28 @@ pub fn resolve_whisper_model_path(cfg: &AppConfig, managed_dir: Option<&Path>) -
     })
 }
 
-pub fn check_environment_with_managed_dir(
+pub fn check_environment_with_probes<F>(
     cfg: &AppConfig,
-    managed_dir: Option<&Path>,
-) -> EnvCheckReport {
-    let has_ffmpeg = check_cmd_ok("ffmpeg", "-version");
-    let has_ffprobe = check_cmd_ok("ffprobe", "-version");
-    let has_vlc = find_vlc_exe().is_some();
-    let has_local_whisper = find_local_whisper_in(managed_dir).is_some();
+    has_ffmpeg: bool,
+    has_ffprobe: bool,
+    has_vlc: bool,
+    has_local_whisper: bool,
+    mut probe_http: F,
+) -> EnvCheckReport
+where
+    F: FnMut(&str, Option<&str>) -> bool,
+{
+    let llm_base = cfg.ninerouter_url.trim().trim_end_matches('/');
+    let llm_models_url = format!("{}/v1/models", llm_base);
+    let ninerouter_ok = probe_http(&llm_models_url, Some(&cfg.ninerouter_key));
 
-    let ninerouter_models_url = format!("{}/v1/models", cfg.ninerouter_url.trim_end_matches('/'));
-    let ninerouter_ok = check_http_endpoint_ok(&ninerouter_models_url, Some(&cfg.ninerouter_key));
-
-    let vieneu_models_url = format!("{}/v1/models", cfg.vieneu_url.trim_end_matches('/'));
-    let vieneu_ok = check_http_endpoint_ok(&vieneu_models_url, None);
+    let tts_mode = AppConfig::tts_mode(&cfg.tts_model);
+    let vieneu_ok = if tts_mode == crate::seams::TtsProviderMode::VieNeuTts {
+        let vieneu_models_url = format!("{}/v1/models", cfg.vieneu_url.trim().trim_end_matches('/'));
+        probe_http(&vieneu_models_url, None)
+    } else {
+        true
+    };
 
     let mut warnings = Vec::new();
     if !has_ffmpeg || !has_ffprobe {
@@ -994,7 +1002,9 @@ pub fn check_environment_with_managed_dir(
     if !has_vlc {
         warnings.push("Không tìm thấy VLC Media Player trên máy — vẫn dịch & tạo audio được, nhưng nút Mở VLC sẽ không hoạt động.".to_string());
     }
-    if !has_local_whisper {
+
+    let stt_provider = cfg.stt_provider.trim().to_ascii_lowercase();
+    if !has_local_whisper && stt_provider != "api" {
         warnings.push("Không tìm thấy Local Whisper (whisper-cli / faster-whisper) — sẽ tự động dùng API Fallback khi video chưa có phụ đề.".to_string());
     }
     if !ninerouter_ok {
@@ -1003,13 +1013,53 @@ pub fn check_environment_with_managed_dir(
             cfg.ninerouter_url
         ));
     }
-    if (cfg.tts_model.eq_ignore_ascii_case("vieneu-tts") || cfg.tts_model.starts_with("vieneu:"))
-        && !vieneu_ok
-    {
-        warnings.push(format!(
-            "VieNeu-TTS chưa chạy trên máy này ({}). Hãy bật Docker VieNeu-TTS hoặc đổi sang Giọng Nam/Nữ (Edge TTS) trong Cài đặt.",
-            cfg.vieneu_url
-        ));
+
+    match tts_mode {
+        crate::seams::TtsProviderMode::EdgeTts => {}
+        crate::seams::TtsProviderMode::VieNeuTts => {
+            if !vieneu_ok {
+                warnings.push(format!(
+                    "VieNeu-TTS chưa chạy trên máy này ({}). Hãy bật Docker VieNeu-TTS hoặc đổi sang Giọng Nam/Nữ (Edge TTS) trong Cài đặt.",
+                    cfg.vieneu_url
+                ));
+            }
+        }
+        crate::seams::TtsProviderMode::OpenAiCompatible => {
+            let tts_base = cfg.effective_tts_url().trim_end_matches('/');
+            let tts_key = cfg.effective_tts_key();
+            if tts_base != llm_base || tts_key != cfg.ninerouter_key.trim() {
+                let tts_models_url = format!("{}/v1/models", tts_base);
+                if !probe_http(&tts_models_url, Some(tts_key)) {
+                    warnings.push(format!(
+                        "Không kết nối được TTS API tại {} — hãy kiểm tra lại TTS API URL/Key.",
+                        cfg.effective_tts_url()
+                    ));
+                }
+            }
+        }
+    }
+
+    let stt_needs_api = stt_provider == "api" || (stt_provider != "local" && !has_local_whisper);
+    if stt_needs_api {
+        let stt_base = if cfg.stt_api_url.trim().is_empty() {
+            llm_base
+        } else {
+            cfg.stt_api_url.trim().trim_end_matches('/')
+        };
+        let stt_key = if cfg.stt_api_key.trim().is_empty() {
+            cfg.ninerouter_key.trim()
+        } else {
+            cfg.stt_api_key.trim()
+        };
+        if stt_base != llm_base || stt_key != cfg.ninerouter_key.trim() {
+            let stt_models_url = format!("{}/v1/models", stt_base);
+            if !probe_http(&stt_models_url, Some(stt_key)) {
+                warnings.push(format!(
+                    "Không kết nối được STT API tại {} — hãy kiểm tra lại STT API URL/Key.",
+                    stt_base
+                ));
+            }
+        }
     }
 
     EnvCheckReport {
@@ -1021,6 +1071,24 @@ pub fn check_environment_with_managed_dir(
         vieneu_ok,
         warnings,
     }
+}
+
+pub fn check_environment_with_managed_dir(
+    cfg: &AppConfig,
+    managed_dir: Option<&Path>,
+) -> EnvCheckReport {
+    let has_ffmpeg = check_cmd_ok("ffmpeg", "-version");
+    let has_ffprobe = check_cmd_ok("ffprobe", "-version");
+    let has_vlc = find_vlc_exe().is_some();
+    let has_local_whisper = find_local_whisper_in(managed_dir).is_some();
+    check_environment_with_probes(
+        cfg,
+        has_ffmpeg,
+        has_ffprobe,
+        has_vlc,
+        has_local_whisper,
+        check_http_endpoint_ok,
+    )
 }
 
 pub fn check_environment(cfg: &AppConfig) -> EnvCheckReport {

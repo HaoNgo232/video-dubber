@@ -21,6 +21,9 @@ export component AppWindow inherits Window {
     in-out property <string> vieneu-url: "http://localhost:8000";
     in-out property <int> voice-preset-idx: 0;
     in-out property <string> tts-model: "edge-tts/vi-VN-NamMinhNeural";
+    in-out property <string> tts-api-url: "";
+    in-out property <string> tts-api-key: "";
+    in-out property <string> tts-voice: "";
     in-out property <int> chat-preset-idx: 0;
     in-out property <[string]> chat-models: ["gpt-4o-mini", "Tùy chỉnh..."];
     in-out property <string> chat-model: "ocg/deepseek-v4.1-flash";
@@ -36,6 +39,10 @@ export component AppWindow inherits Window {
     in-out property <int> active-tab: 0; // 0=Lessons, 1=Settings, 2=Logs
     in-out property <bool> sidebar-expanded: true;
     in-out property <string> env-warning: "";
+    in-out property <bool> has-local-whisper: true;
+    in-out property <bool> is-installing-whisper: false;
+    in-out property <int> whisper-install-model-idx: 0;
+    in-out property <string> whisper-install-status: "";
     in-out property <int> filter-mode: 0; // 0=All, 1=Pending, 2=Error, 3=Done
     in-out property <string> search-query: "";
     in-out property <[LessonRow]> visible-lessons: [];
@@ -66,6 +73,9 @@ export component AppWindow inherits Window {
     callback stt-provider-changed(int);
     callback refresh-models-clicked();
     callback check-env-clicked();
+    callback settings-changed();
+    callback install-whisper-clicked();
+    callback cancel-install-whisper-clicked();
 
     HorizontalLayout {
         padding: 12px;
@@ -220,15 +230,33 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding: 10px;
                     spacing: 10px;
-                    Text {
-                        text: root.env-warning;
-                        color: #FDE68A;
-                        font-size: 12px;
-                        wrap: word-wrap;
+                    VerticalLayout {
                         horizontal-stretch: 1;
-                        vertical-alignment: center;
+                        spacing: 4px;
+                        Text {
+                            text: root.env-warning;
+                            color: #FDE68A;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.is-installing-whisper && root.whisper-install-status != "" : Text {
+                            text: root.whisper-install-status;
+                            color: #7DD3FC;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
                     }
-                    Button {
+                    if !root.has-local-whisper && !root.is-installing-whisper : Button {
+                        text: "Cài Local Whisper";
+                        primary: true;
+                        enabled: !root.is-running;
+                        clicked => { root.install-whisper-clicked(); }
+                    }
+                    if root.is-installing-whisper : Button {
+                        text: "Hủy";
+                        clicked => { root.cancel-install-whisper-clicked(); }
+                    }
+                    if root.active-tab != 1 : Button {
                         text: "Mở Cài đặt";
                         clicked => { root.active-tab = 1; }
                     }
@@ -494,7 +522,7 @@ export component AppWindow inherits Window {
                                         spacing: 6px;
                                         horizontal-stretch: 1;
                                         Text { text: "API Base URL"; color: #8A9BA3; font-size: 12px; }
-                                        LineEdit { height: 36px; text <=> root.ninerouter-url; enabled: !root.is-running; }
+                                        LineEdit { height: 36px; text <=> root.ninerouter-url; enabled: !root.is-running; edited => { root.settings-changed(); } }
                                     }
                                     VerticalLayout {
                                         spacing: 6px;
@@ -506,6 +534,7 @@ export component AppWindow inherits Window {
                                             input-type: password;
                                             placeholder-text: "Nhập API key...";
                                             enabled: !root.is-running;
+                                            edited => { root.settings-changed(); }
                                         }
                                     }
                                 }
@@ -543,11 +572,40 @@ export component AppWindow inherits Window {
                                             ];
                                             selected(val) => { root.voice-preset-changed(self.current-index); }
                                         }
-                                        if root.voice-preset-idx == 4 : LineEdit {
-                                            height: 36px;
-                                            text <=> root.tts-model;
-                                            enabled: !root.is-running;
-                                            placeholder-text: "vd: edge-tts/vi-VN-NamMinhNeural";
+                                        if root.voice-preset-idx == 4 : VerticalLayout {
+                                            spacing: 8px;
+                                            LineEdit {
+                                                height: 36px;
+                                                text <=> root.tts-model;
+                                                enabled: !root.is-running;
+                                                placeholder-text: "vd: tts-1, kokoro, edge-tts/vi-VN-NamMinhNeural";
+                                                edited => { root.settings-changed(); }
+                                            }
+                                            Text { text: "TTS API URL (để trống = dùng API Base URL)"; color: #8A9BA3; font-size: 12px; }
+                                            LineEdit {
+                                                height: 36px;
+                                                text <=> root.tts-api-url;
+                                                enabled: !root.is-running;
+                                                placeholder-text: "https://api.openai.com hoặc để trống";
+                                                edited => { root.settings-changed(); }
+                                            }
+                                            Text { text: "TTS API Key (để trống = dùng API Key)"; color: #8A9BA3; font-size: 12px; }
+                                            LineEdit {
+                                                height: 36px;
+                                                text <=> root.tts-api-key;
+                                                input-type: password;
+                                                enabled: !root.is-running;
+                                                placeholder-text: "sk-... hoặc để trống";
+                                                edited => { root.settings-changed(); }
+                                            }
+                                            Text { text: "TTS Voice (để trống = alloy)"; color: #8A9BA3; font-size: 12px; }
+                                            LineEdit {
+                                                height: 36px;
+                                                text <=> root.tts-voice;
+                                                enabled: !root.is-running;
+                                                placeholder-text: "alloy, nova, shimmer...";
+                                                edited => { root.settings-changed(); }
+                                            }
                                         }
                                         if root.voice-preset-idx == 3 : VerticalLayout {
                                             spacing: 4px;
@@ -557,6 +615,7 @@ export component AppWindow inherits Window {
                                                 text <=> root.vieneu-url;
                                                 enabled: !root.is-running;
                                                 placeholder-text: "http://localhost:8000";
+                                                edited => { root.settings-changed(); }
                                             }
                                         }
                                     }
@@ -680,6 +739,7 @@ export component AppWindow inherits Window {
                                             text <=> root.stt-model;
                                             enabled: !root.is-running;
                                             placeholder-text: "whisper-large-v3-turbo";
+                                            edited => { root.settings-changed(); }
                                         }
                                     }
                                 }
@@ -694,6 +754,7 @@ export component AppWindow inherits Window {
                                             text <=> root.stt-api-url;
                                             enabled: !root.is-running;
                                             placeholder-text: "https://api.groq.com/openai hoặc để trống";
+                                            edited => { root.settings-changed(); }
                                         }
                                     }
                                     VerticalLayout {
@@ -706,7 +767,39 @@ export component AppWindow inherits Window {
                                             input-type: password;
                                             enabled: !root.is-running;
                                             placeholder-text: "gsk_... hoặc để trống";
+                                            edited => { root.settings-changed(); }
                                         }
+                                    }
+                                }
+                                if !root.has-local-whisper || root.is-installing-whisper || root.whisper-install-status != "" : VerticalLayout {
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        ComboBox {
+                                            height: 36px;
+                                            width: 180px;
+                                            enabled: !root.is-installing-whisper && !root.is-running;
+                                            current-index <=> root.whisper-install-model-idx;
+                                            model: ["small (466 MB)", "base (142 MB)"];
+                                        }
+                                        if !root.has-local-whisper && !root.is-installing-whisper : Button {
+                                            height: 36px;
+                                            text: "Cài Local Whisper";
+                                            primary: true;
+                                            enabled: !root.is-running;
+                                            clicked => { root.install-whisper-clicked(); }
+                                        }
+                                        if root.is-installing-whisper : Button {
+                                            height: 36px;
+                                            text: "Hủy";
+                                            clicked => { root.cancel-install-whisper-clicked(); }
+                                        }
+                                    }
+                                    if root.whisper-install-status != "" : Text {
+                                        text: root.whisper-install-status;
+                                        color: #7DD3FC;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
                                     }
                                 }
                             }

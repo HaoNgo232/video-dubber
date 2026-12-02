@@ -7,8 +7,11 @@ use video_dubber::adapters::{
 };
 use video_dubber::cli::{run_cli_with_engine, CliArgs};
 use video_dubber::engine::DubEngine;
-use video_dubber::seams::{AppConfig, CourseEvent, LessonItem, LessonStage};
+use video_dubber::seams::{
+    check_preflight_api_key, AppConfig, CourseEvent, LessonItem, LessonStage,
+};
 use video_dubber::store::{default_db_path, SettingsStore};
+use video_dubber::whisper_installer::install_local_whisper;
 use slint::{CloseRequestResponse, Model, ModelRc, SharedString, VecModel};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -158,6 +161,9 @@ fn read_cfg_from_ui_no_save(ui: &AppWindow) -> AppConfig {
     cfg.ninerouter_key = ui.get_ninerouter_key().to_string();
     cfg.vieneu_url = ui.get_vieneu_url().to_string();
     cfg.tts_model = ui.get_tts_model().to_string();
+    cfg.tts_api_url = ui.get_tts_api_url().to_string();
+    cfg.tts_api_key = ui.get_tts_api_key().to_string();
+    cfg.tts_voice = ui.get_tts_voice().to_string();
     cfg.chat_model = ui.get_chat_model().to_string();
     cfg.concurrency = jobs_from_preset(ui.get_jobs_preset_idx());
     cfg.stt_provider = stt_provider_from_idx(ui.get_stt_provider_idx()).to_string();
@@ -260,6 +266,9 @@ fn main() {
     ui.set_ninerouter_key(SharedString::from(file_cfg.ninerouter_key.as_str()));
     ui.set_vieneu_url(SharedString::from(cfg.vieneu_url.as_str()));
     ui.set_tts_model(SharedString::from(cfg.tts_model.as_str()));
+    ui.set_tts_api_url(SharedString::from(cfg.tts_api_url.as_str()));
+    ui.set_tts_api_key(SharedString::from(file_cfg.tts_api_key.as_str()));
+    ui.set_tts_voice(SharedString::from(cfg.tts_voice.as_str()));
     ui.set_voice_preset_idx(preset_from_voice_model(&cfg.tts_model));
     ui.set_chat_model(SharedString::from(cfg.chat_model.as_str()));
     apply_models_to_ui(&ui, vec![cfg.chat_model.clone()]);
@@ -314,6 +323,7 @@ fn main() {
                 let report = check_environment(&check_cfg);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_w.upgrade() {
+                        ui.set_has_local_whisper(report.has_local_whisper);
                         if report.warnings.is_empty() {
                             ui.set_env_warning(SharedString::from(""));
                             if log_ok {
@@ -339,15 +349,25 @@ fn main() {
     spawn_env_check(cfg.clone(), false);
     spawn_fetch_models(cfg.ninerouter_url.clone(), cfg.ninerouter_key.clone(), false);
 
-    // Presets
+    // Presets & Settings auto-save
     {
         let ui_weak = ui.as_weak();
         let spawn_env = spawn_env_check.clone();
         ui.on_voice_preset_changed(move |idx| {
-            if let (Some(ui), Some(model)) = (ui_weak.upgrade(), voice_model_from_preset(idx)) {
-                ui.set_tts_model(SharedString::from(model));
+            if let Some(ui) = ui_weak.upgrade() {
+                if let Some(model) = voice_model_from_preset(idx) {
+                    ui.set_tts_model(SharedString::from(model));
+                }
                 let updated_cfg = read_cfg_from_ui(&ui);
                 spawn_env(updated_cfg, false);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_settings_changed(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = read_cfg_from_ui(&ui);
             }
         });
     }
@@ -358,6 +378,95 @@ fn main() {
             if let Some(ui) = ui_weak.upgrade() {
                 let updated_cfg = read_cfg_from_ui(&ui);
                 spawn_env(updated_cfg, true);
+            }
+        });
+    }
+    {
+        let whisper_cancel = Arc::new(AtomicBool::new(false));
+        let ui_weak = ui.as_weak();
+        let spawn_env = spawn_env_check.clone();
+        let cancel_start = whisper_cancel.clone();
+        ui.on_install_whisper_clicked(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if ui.get_is_installing_whisper() {
+                return;
+            }
+            cancel_start.store(false, Ordering::Relaxed);
+            ui.set_is_installing_whisper(true);
+            let variant = if ui.get_whisper_install_model_idx() == 1 {
+                "base"
+            } else {
+                "small"
+            };
+            ui.set_whisper_install_status(SharedString::from(format!(
+                "Đang chuẩn bị cài Local Whisper ({})...",
+                variant
+            )));
+
+            let ui_w = ui_weak.clone();
+            let cancel_bg = cancel_start.clone();
+            let spawn_env_bg = spawn_env.clone();
+            let variant_owned = variant.to_string();
+            std::thread::spawn(move || {
+                let mut last_stage = String::new();
+                let mut last_pct: Option<u8> = Some(255);
+                let result = install_local_whisper(
+                    &variant_owned,
+                    |p| {
+                        let changed = p.stage != last_stage || p.percent != last_pct;
+                        if !changed {
+                            return;
+                        }
+                        last_stage = p.stage.clone();
+                        last_pct = p.percent;
+                        let dl_mb = p.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        let msg = if let (Some(pct), Some(total)) = (p.percent, p.total_bytes) {
+                            let total_mb = total as f64 / (1024.0 * 1024.0);
+                            format!("Đang tải {}: {}% ({:.1} / {:.1} MB)", p.stage, pct, dl_mb, total_mb)
+                        } else {
+                            format!("Đang xử lý {}: {:.1} MB", p.stage, dl_mb)
+                        };
+                        let ui_p = ui_w.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_p.upgrade() {
+                                ui.set_whisper_install_status(SharedString::from(msg.as_str()));
+                            }
+                        });
+                    },
+                    &cancel_bg,
+                );
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_is_installing_whisper(false);
+                        match result {
+                            Ok(_cli_path) => {
+                                ui.set_has_local_whisper(true);
+                                ui.set_whisper_install_status(SharedString::from(
+                                    "Đã cài Local Whisper thành công.",
+                                ));
+                                append_log(&ui, "Đã cài Local Whisper thành công.");
+                                let updated_cfg = read_cfg_from_ui_no_save(&ui);
+                                spawn_env_bg(updated_cfg, true);
+                            }
+                            Err(err) => {
+                                let msg = format!("Cài Local Whisper: {}", err);
+                                ui.set_whisper_install_status(SharedString::from(msg.as_str()));
+                                append_log(&ui, &format!("[Local Whisper] {}", err));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+        let ui_weak_cancel = ui.as_weak();
+        ui.on_cancel_install_whisper_clicked(move || {
+            whisper_cancel.store(true, Ordering::Relaxed);
+            if let Some(ui) = ui_weak_cancel.upgrade() {
+                ui.set_whisper_install_status(SharedString::from(
+                    "Đang hủy cài đặt Local Whisper...",
+                ));
             }
         });
     }
@@ -386,9 +495,11 @@ fn main() {
     }
     {
         let ui_weak = ui.as_weak();
+        let spawn_env = spawn_env_check.clone();
         ui.on_stt_provider_changed(move |_| {
             if let Some(ui) = ui_weak.upgrade() {
-                let _ = read_cfg_from_ui(&ui);
+                let updated_cfg = read_cfg_from_ui(&ui);
+                spawn_env(updated_cfg, false);
             }
         });
     }
@@ -545,6 +656,20 @@ fn main() {
             }
             let Some(ui) = ui_weak.upgrade() else { return };
             let cfg = read_cfg_from_ui(&ui);
+            let queued_lessons: Vec<LessonItem> = {
+                let ls = lessons_state.lock().unwrap();
+                indices
+                    .iter()
+                    .filter_map(|&orig_idx| ls.get(orig_idx).cloned())
+                    .collect()
+            };
+            let queued_refs: Vec<&LessonItem> = queued_lessons.iter().collect();
+            if let Err(msg) = check_preflight_api_key(&cfg, &queued_refs) {
+                append_log(&ui, &msg);
+                ui.set_status_text(SharedString::from(msg.as_str()));
+                ui.set_active_tab(1);
+                return;
+            }
             cancel_flag.store(false, Ordering::Relaxed);
             ui.set_is_stopping(false);
             ui.set_is_running(true);

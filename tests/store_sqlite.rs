@@ -80,6 +80,7 @@ fn test_save_and_reload_app_config_roundtrip() {
         stt_api_url: "https://stt.example.invalid".to_string(),
         stt_api_key: "stt-key-456".to_string(),
         stt_model: "whisper-1".to_string(),
+        ..AppConfig::default()
     };
 
     cfg.save_to(&db_path).expect("save_to");

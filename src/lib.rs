@@ -4,3 +4,4 @@ pub mod engine;
 pub mod seams;
 pub mod srt;
 pub mod store;
+pub mod whisper_installer;

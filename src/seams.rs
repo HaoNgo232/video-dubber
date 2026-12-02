@@ -26,6 +26,19 @@ pub struct AppConfig {
     pub stt_api_key: String,
     #[serde(default = "default_stt_model")]
     pub stt_model: String,
+    #[serde(default)]
+    pub tts_api_url: String,
+    #[serde(default)]
+    pub tts_api_key: String,
+    #[serde(default)]
+    pub tts_voice: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtsProviderMode {
+    EdgeTts,
+    VieNeuTts,
+    OpenAiCompatible,
 }
 
 fn default_concurrency() -> usize {
@@ -104,11 +117,48 @@ impl Default for AppConfig {
             stt_api_url: String::new(),
             stt_api_key: String::new(),
             stt_model: default_stt_model(),
+            tts_api_url: String::new(),
+            tts_api_key: String::new(),
+            tts_voice: String::new(),
         }
     }
 }
 
 impl AppConfig {
+    pub fn tts_mode(model: &str) -> TtsProviderMode {
+        if model.eq_ignore_ascii_case("vieneu-tts") || model.starts_with("vieneu:") {
+            TtsProviderMode::VieNeuTts
+        } else if model.starts_with("edge-tts/") || model.eq_ignore_ascii_case("edge-tts") {
+            TtsProviderMode::EdgeTts
+        } else {
+            TtsProviderMode::OpenAiCompatible
+        }
+    }
+
+    pub fn effective_tts_url(&self) -> &str {
+        if self.tts_api_url.trim().is_empty() {
+            self.ninerouter_url.trim()
+        } else {
+            self.tts_api_url.trim()
+        }
+    }
+
+    pub fn effective_tts_key(&self) -> &str {
+        if self.tts_api_key.trim().is_empty() {
+            self.ninerouter_key.trim()
+        } else {
+            self.tts_api_key.trim()
+        }
+    }
+
+    pub fn effective_tts_voice(&self) -> &str {
+        let v = self.tts_voice.trim();
+        if v.is_empty() {
+            "alloy"
+        } else {
+            v
+        }
+    }
     pub fn config_path() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {

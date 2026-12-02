@@ -1148,3 +1148,215 @@ fn auto_sub_4_hybrid_transcriber_api_fallback_mock() {
         Err(other) => panic!("Unexpected HybridTranscriber API error: {}", other),
     }
 }
+
+fn spawn_single_http_speech_mock(
+    expected_auth: &'static str,
+    expected_model: &'static str,
+    expected_voice: &'static str,
+    expected_input: &'static str,
+    resp_bytes: Vec<u8>,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept http");
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            req_str.starts_with("POST /v1/audio/speech "),
+            "Expected POST /v1/audio/speech, got: {}",
+            req_str
+        );
+        let req_lower = req_str.to_ascii_lowercase();
+        assert!(
+            req_lower.contains(&format!("authorization: bearer {}", expected_auth).to_ascii_lowercase()),
+            "Expected Bearer {}, got headers:\n{}",
+            expected_auth,
+            req_str
+        );
+        let body_part = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: serde_json::Value =
+            serde_json::from_str(body_part).expect("valid JSON body in /v1/audio/speech");
+        assert_eq!(parsed["model"].as_str(), Some(expected_model));
+        assert_eq!(parsed["voice"].as_str(), Some(expected_voice));
+        assert_eq!(parsed["input"].as_str(), Some(expected_input));
+
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp_bytes.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&resp_bytes);
+        let _ = stream.flush();
+    });
+    (format!("http://{}", addr), handle)
+}
+
+#[test]
+fn ticket01_openai_tts_inherits_primary_url_and_key_when_blank() {
+    use video_dubber::adapters::HttpTtsEngine;
+    use video_dubber::seams::TtsEngine;
+
+    let (url, handle) =
+        spawn_single_http_speech_mock("primary-key", "tts-1", "alloy", "Xin chao", b"FAKE_MP3".to_vec());
+    let mut cfg = test_config_with_url(url);
+    cfg.ninerouter_key = "primary-key".to_string();
+    cfg.tts_model = "tts-1".to_string();
+    cfg.tts_api_url = String::new();
+    cfg.tts_api_key = String::new();
+    cfg.tts_voice = String::new();
+
+    let engine = HttpTtsEngine::new().unwrap();
+    let out = engine
+        .synthesize(&cfg, &cfg.tts_model, "Xin chao")
+        .expect("OpenAI TTS with inherited primary URL/key should succeed");
+    handle.join().unwrap();
+    assert_eq!(out, b"FAKE_MP3");
+}
+
+#[test]
+fn ticket01_openai_tts_uses_separate_tts_url_key_voice_override() {
+    use video_dubber::adapters::HttpTtsEngine;
+    use video_dubber::seams::TtsEngine;
+
+    let (tts_url, handle) = spawn_single_http_speech_mock(
+        "tts-secret",
+        "gpt-4o-mini-tts",
+        "nova",
+        "Hello world",
+        b"OVERRIDE_MP3".to_vec(),
+    );
+    let mut cfg = test_config_with_url("http://127.0.0.1:1".to_string());
+    cfg.ninerouter_key = "llm-key".to_string();
+    cfg.tts_model = "gpt-4o-mini-tts".to_string();
+    cfg.tts_api_url = tts_url;
+    cfg.tts_api_key = "tts-secret".to_string();
+    cfg.tts_voice = "nova".to_string();
+
+    let engine = HttpTtsEngine::new().unwrap();
+    let out = engine
+        .synthesize(&cfg, &cfg.tts_model, "Hello world")
+        .expect("OpenAI TTS with separate override should succeed");
+    handle.join().unwrap();
+    assert_eq!(out, b"OVERRIDE_MP3");
+}
+
+#[test]
+fn ticket01_edge_tts_uses_explicit_gateway_when_tts_api_url_configured() {
+    use video_dubber::adapters::HttpTtsEngine;
+    use video_dubber::seams::TtsEngine;
+
+    let (tts_url, handle) = spawn_single_http_speech_mock(
+        "gw-key",
+        "edge-tts/vi-VN-HoaiMyNeural",
+        "vi-VN-HoaiMyNeural",
+        "Chao buoi sang",
+        b"GW_EDGE_MP3".to_vec(),
+    );
+    let mut cfg = test_config_with_url("http://127.0.0.1:1".to_string());
+    cfg.tts_model = "edge-tts/vi-VN-HoaiMyNeural".to_string();
+    cfg.tts_api_url = tts_url;
+    cfg.tts_api_key = "gw-key".to_string();
+
+    let engine = HttpTtsEngine::new().unwrap();
+    let out = engine
+        .synthesize(&cfg, &cfg.tts_model, "Chao buoi sang")
+        .expect("Explicit gateway for Edge TTS should succeed");
+    handle.join().unwrap();
+    assert_eq!(out, b"GW_EDGE_MP3");
+}
+
+#[test]
+fn ticket01_native_edge_tts_websocket_protocol() {
+    use tungstenite::{accept, Message};
+    use video_dubber::adapters::HttpTtsEngine;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws localhost");
+    let addr = listener.local_addr().unwrap();
+
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept ws");
+        let mut ws = accept(stream).expect("ws handshake");
+
+        let msg1 = ws.read().expect("read speech.config");
+        let txt1 = msg1.into_text().expect("speech.config text");
+        assert!(txt1.contains("Path:speech.config"), "got: {}", txt1);
+        assert!(txt1.contains("audio-24khz-48kbitrate-mono-mp3"));
+
+        let msg2 = ws.read().expect("read ssml");
+        let txt2 = msg2.into_text().expect("ssml text");
+        assert!(txt2.contains("Path:ssml"), "got: {}", txt2);
+        assert!(txt2.contains("xml:lang='vi-VN'"), "got: {}", txt2);
+        assert!(txt2.contains("name='vi-VN-NamMinhNeural'"), "got: {}", txt2);
+        assert!(txt2.contains("Xin chào &lt;A &amp; B&gt;"), "got: {}", txt2);
+
+        let make_audio_frame = |payload: &[u8]| -> Vec<u8> {
+            let hdr = b"X-RequestId:123\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n";
+            let len_be = (hdr.len() as u16).to_be_bytes();
+            let mut frame = Vec::with_capacity(2 + hdr.len() + payload.len());
+            frame.extend_from_slice(&len_be);
+            frame.extend_from_slice(hdr);
+            frame.extend_from_slice(payload);
+            frame
+        };
+
+        ws.send(Message::Binary(make_audio_frame(b"MP3CHUNK1").into()))
+            .unwrap();
+        ws.send(Message::Binary(make_audio_frame(b"MP3CHUNK2").into()))
+            .unwrap();
+        ws.send(Message::Text("X-RequestId:123\r\nPath:turn.end\r\n\r\n".into()))
+            .unwrap();
+    });
+
+    let engine = HttpTtsEngine::new().unwrap();
+    let ws_url = format!("ws://{}", addr);
+    let audio = engine
+        .synthesize_edge_tts_ws(&ws_url, "vi-VN-NamMinhNeural", "Xin chào <A & B>")
+        .expect("native Edge TTS WS protocol should succeed");
+    handle.join().unwrap();
+    assert_eq!(audio, b"MP3CHUNK1MP3CHUNK2");
+}
+
+#[test]
+fn ticket01_vieneu_tts_behavior_intact() {
+    use std::io::{Read, Write};
+    use video_dubber::adapters::HttpTtsEngine;
+    use video_dubber::seams::TtsEngine;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        let body_part = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body_part).unwrap();
+        assert_eq!(parsed["model"].as_str(), Some("vieneu-v3-turbo"));
+        assert_eq!(parsed["voice"].as_str(), Some("Ngọc Huyền"));
+        assert_eq!(parsed["response_format"].as_str(), Some("wav"));
+        assert_eq!(parsed["input"].as_str(), Some("Xin chao"));
+
+        let wav = b"RIFF_FAKE_WAV";
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wav.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(wav);
+    });
+
+    let cfg = AppConfig {
+        vieneu_url: format!("http://{}", addr),
+        tts_model: "vieneu:Ngọc Huyền".to_string(),
+        ..Default::default()
+    };
+
+    let engine = HttpTtsEngine::new().unwrap();
+    let out = engine.synthesize(&cfg, &cfg.tts_model, "Xin chao").unwrap();
+    handle.join().unwrap();
+    assert_eq!(out, b"RIFF_FAKE_WAV");
+}

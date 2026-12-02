@@ -34,9 +34,21 @@ pub struct CliArgs {
     #[arg(long)]
     pub chat_model: Option<String>,
 
-    /// TTS model (e.g. edge-tts/vi-VN-NamMinhNeural, google-tts/vi, vieneu-tts)
+    /// TTS model (e.g. edge-tts/vi-VN-NamMinhNeural, tts-1, vieneu-tts)
     #[arg(long)]
     pub tts_model: Option<String>,
+
+    /// TTS API base URL (overrides --url for /v1/audio/speech)
+    #[arg(long)]
+    pub tts_url: Option<String>,
+
+    /// TTS API key (overrides --key for /v1/audio/speech)
+    #[arg(long)]
+    pub tts_key: Option<String>,
+
+    /// TTS voice name for OpenAI-compatible /v1/audio/speech (e.g. alloy, nova)
+    #[arg(long)]
+    pub tts_voice: Option<String>,
 
     /// Max atempo speed factor (1.0 .. 1.5)
     #[arg(long)]
@@ -90,6 +102,15 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
     }
     if let Some(v) = &args.tts_model {
         cfg.tts_model = v.clone();
+    }
+    if let Some(v) = &args.tts_url {
+        cfg.tts_api_url = v.clone();
+    }
+    if let Some(v) = &args.tts_key {
+        cfg.tts_api_key = v.clone();
+    }
+    if let Some(v) = &args.tts_voice {
+        cfg.tts_voice = v.clone();
     }
     if let Some(v) = args.max_speed {
         cfg.max_speed = v.clamp(1.0, 1.5);

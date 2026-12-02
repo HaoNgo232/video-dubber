@@ -339,3 +339,82 @@ fn test_default_config_is_provider_agnostic() {
     }
     assert!(!cfg.chat_model.starts_with("ocg/"));
 }
+
+#[test]
+fn test_app_config_backward_compat_deserialization_without_tts_fields() {
+    let legacy_json = r#"{
+        "ninerouter_url": "https://api.example.com",
+        "ninerouter_key": "sk-primary",
+        "chat_model": "gpt-4o-mini",
+        "tts_model": "edge-tts/vi-VN-NamMinhNeural",
+        "input_dir": "in",
+        "output_dir": "out",
+        "max_speed": 1.3
+    }"#;
+    let cfg: AppConfig = serde_json::from_str(legacy_json).expect("legacy config must deserialize");
+    assert_eq!(cfg.tts_api_url, "");
+    assert_eq!(cfg.tts_api_key, "");
+    assert_eq!(cfg.tts_voice, "");
+    assert_eq!(cfg.effective_tts_url(), "https://api.example.com");
+    assert_eq!(cfg.effective_tts_key(), "sk-primary");
+    assert_eq!(cfg.effective_tts_voice(), "alloy");
+}
+
+#[test]
+fn test_app_config_tts_override_and_mode_detection() {
+    use video_dubber::seams::TtsProviderMode;
+
+    let cfg = AppConfig {
+        ninerouter_url: "https://llm.example.com".to_string(),
+        ninerouter_key: "llm-key".to_string(),
+        tts_api_url: "https://tts.example.com/".to_string(),
+        tts_api_key: "tts-key".to_string(),
+        tts_voice: "nova".to_string(),
+        ..Default::default()
+    };
+
+    assert_eq!(cfg.effective_tts_url(), "https://tts.example.com/");
+    assert_eq!(cfg.effective_tts_key(), "tts-key");
+    assert_eq!(cfg.effective_tts_voice(), "nova");
+
+    assert_eq!(
+        AppConfig::tts_mode("edge-tts/vi-VN-NamMinhNeural"),
+        TtsProviderMode::EdgeTts
+    );
+    assert_eq!(AppConfig::tts_mode("edge-tts"), TtsProviderMode::EdgeTts);
+    assert_eq!(AppConfig::tts_mode("vieneu-tts"), TtsProviderMode::VieNeuTts);
+    assert_eq!(AppConfig::tts_mode("vieneu:Ngoc"), TtsProviderMode::VieNeuTts);
+    assert_eq!(
+        AppConfig::tts_mode("tts-1"),
+        TtsProviderMode::OpenAiCompatible
+    );
+    assert_eq!(
+        AppConfig::tts_mode("gpt-4o-mini-tts"),
+        TtsProviderMode::OpenAiCompatible
+    );
+}
+
+#[test]
+fn test_cli_parses_tts_url_key_voice_flags() {
+    use clap::Parser;
+    use video_dubber::cli::CliArgs;
+
+    let args = CliArgs::try_parse_from([
+        "video-dubber",
+        "--cli",
+        "--tts-model",
+        "tts-1",
+        "--tts-url",
+        "https://tts.custom.local",
+        "--tts-key",
+        "tts-secret",
+        "--tts-voice",
+        "shimmer",
+    ])
+    .expect("CLI flags should parse");
+
+    assert_eq!(args.tts_model.as_deref(), Some("tts-1"));
+    assert_eq!(args.tts_url.as_deref(), Some("https://tts.custom.local"));
+    assert_eq!(args.tts_key.as_deref(), Some("tts-secret"));
+    assert_eq!(args.tts_voice.as_deref(), Some("shimmer"));
+}

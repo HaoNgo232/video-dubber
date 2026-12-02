@@ -1,20 +1,26 @@
 use crate::seams::{
     AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, Transcriber, Translator,
-    TtsEngine,
+    TtsEngine, TtsProviderMode,
 };
 use crate::srt::{is_valid_audio_artifact, is_valid_srt_artifact, parse_srt_str, SrtEntry};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use tungstenite::client::IntoClientRequest;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::Message;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -23,7 +29,6 @@ fn apply_no_window(cmd: &mut Command) {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
-use std::time::Duration;
 use walkdir::WalkDir;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -173,6 +178,82 @@ impl Translator for HttpTranslator {
     }
 }
 
+const EDGE_TTS_TRUSTED_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+const EDGE_TTS_SEC_MS_GEC_VERSION: &str = "1-130.0.2849.68";
+
+fn generate_sec_ms_gec() -> String {
+    const WIN_EPOCH: u64 = 11_644_473_600;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut ticks = now_secs + WIN_EPOCH;
+    ticks -= ticks % 300;
+    let ticks_100ns = (ticks as u128) * 10_000_000;
+    let input = format!("{}{}", ticks_100ns, EDGE_TTS_TRUSTED_TOKEN);
+    let digest = Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{:02X}", b);
+    }
+    hex
+}
+
+fn edge_iso_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        y, m, d, hour, min, sec
+    )
+}
+
+fn xml_escape_edge(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn edge_xml_lang(voice: &str) -> String {
+    let mut parts = voice.split('-');
+    match (parts.next(), parts.next()) {
+        (Some(lang), Some(region)) if !lang.is_empty() && !region.is_empty() => {
+            format!("{}-{}", lang, region)
+        }
+        _ => "en-US".to_string(),
+    }
+}
+
 pub struct HttpTtsEngine {
     pub client: Client,
 }
@@ -185,58 +266,161 @@ impl HttpTtsEngine {
             .map_err(|e| e.to_string())?;
         Ok(Self { client })
     }
-}
 
-impl TtsEngine for HttpTtsEngine {
-    fn synthesize(&self, cfg: &AppConfig, model: &str, text: &str) -> Result<Vec<u8>, HttpError> {
-        if model.eq_ignore_ascii_case("vieneu-tts") || model.starts_with("vieneu:") {
-            let voice = model.strip_prefix("vieneu:").unwrap_or("Hải Đăng");
-            let body = json!({
-                "model": "vieneu-v3-turbo",
-                "input": text,
-                "voice": voice,
-                "response_format": "wav"
-            });
-            let vieneu_endpoint = format!(
-                "{}/v1/audio/speech",
-                cfg.vieneu_url.trim_end_matches('/')
-            );
-            let resp = self
-                .client
-                .post(&vieneu_endpoint)
-                .json(&body)
-                .send()
-                .map_err(|e| HttpError {
-                    status_code: 0,
-                    message: format!(
-                        "VieNeu-TTS không phản hồi tại {} ({}). Hãy bật Docker VieNeu-TTS hoặc đổi sang Edge TTS / Google TTS trong Cài đặt.",
-                        cfg.vieneu_url, e
-                    ),
-                })?;
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(HttpError {
-                    status_code: status.as_u16(),
-                    message: format!("VieNeu-TTS HTTP {}", status),
-                });
-            }
-            return resp.bytes().map(|b| b.to_vec()).map_err(|e| HttpError {
-                status_code: 0,
-                message: format!("VieNeu-TTS read bytes failed: {}", e),
-            });
+    pub fn synthesize_edge_tts_ws(
+        &self,
+        ws_url: &str,
+        voice: &str,
+        text: &str,
+    ) -> Result<Vec<u8>, HttpError> {
+        let mut req = ws_url.into_client_request().map_err(|e| HttpError {
+            status_code: 0,
+            message: format!("Edge TTS invalid WebSocket URL: {}", e),
+        })?;
+        let headers = req.headers_mut();
+        headers.insert("Pragma", "no-cache".parse().unwrap());
+        headers.insert("Cache-Control", "no-cache".parse().unwrap());
+        headers.insert(
+            "Origin",
+            "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("Accept-Encoding", "gzip, deflate, br".parse().unwrap());
+        headers.insert("Accept-Language", "en-US,en;q=0.9".parse().unwrap());
+        let muid = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
+        if let Ok(cookie_val) = format!("muid={};", muid).parse() {
+            headers.insert("Cookie", cookie_val);
         }
 
+        let (mut socket, _) = tungstenite::connect(req).map_err(|e| HttpError {
+            status_code: 0,
+            message: format!("Edge TTS WebSocket connect failed: {}", e),
+        })?;
+
+        let timeout = Some(Duration::from_secs(30));
+        match socket.get_mut() {
+            MaybeTlsStream::Plain(s) => {
+                let _ = s.set_read_timeout(timeout);
+                let _ = s.set_write_timeout(timeout);
+            }
+            MaybeTlsStream::Rustls(s) => {
+                let _ = s.get_mut().set_read_timeout(timeout);
+                let _ = s.get_mut().set_write_timeout(timeout);
+            }
+            _ => {}
+        }
+
+        let ts = edge_iso_timestamp();
+        let config_msg = format!(
+            "X-Timestamp:{}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"}},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}",
+            ts
+        );
+        socket
+            .send(Message::Text(config_msg.into()))
+            .map_err(|e| HttpError {
+                status_code: 0,
+                message: format!("Edge TTS send config failed: {}", e),
+            })?;
+
+        let req_id = uuid::Uuid::new_v4().simple().to_string();
+        let lang = edge_xml_lang(voice);
+        let escaped = xml_escape_edge(text);
+        let ssml = format!(
+            "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{}'><voice name='{}'><prosody pitch='+0Hz' rate='+0%' volume='+0%'>{}</prosody></voice></speak>",
+            lang, voice, escaped
+        );
+        let ssml_msg = format!(
+            "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{}\r\nPath:ssml\r\n\r\n{}",
+            req_id, ts, ssml
+        );
+        socket
+            .send(Message::Text(ssml_msg.into()))
+            .map_err(|e| HttpError {
+                status_code: 0,
+                message: format!("Edge TTS send SSML failed: {}", e),
+            })?;
+
+        let mut audio_bytes = Vec::new();
+        loop {
+            match socket.read() {
+                Ok(Message::Text(txt)) => {
+                    let header_part = txt.split("\r\n\r\n").next().unwrap_or("");
+                    if header_part.contains("Path:turn.end") {
+                        break;
+                    }
+                }
+                Ok(Message::Binary(data)) => {
+                    if data.len() >= 2 {
+                        let header_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                        if data.len() >= 2 + header_len {
+                            let header = &data[2..2 + header_len];
+                            if header.windows(10).any(|w| w == b"Path:audio") {
+                                audio_bytes.extend_from_slice(&data[2 + header_len..]);
+                            }
+                        }
+                    }
+                }
+                Ok(Message::Ping(p)) => {
+                    let _ = socket.send(Message::Pong(p));
+                }
+                Ok(Message::Close(_)) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(HttpError {
+                        status_code: 0,
+                        message: format!("Edge TTS WebSocket read failed: {}", e),
+                    });
+                }
+            }
+        }
+        let _ = socket.close(None);
+
+        if audio_bytes.is_empty() {
+            return Err(HttpError {
+                status_code: 0,
+                message: "Edge TTS returned empty audio".to_string(),
+            });
+        }
+        Ok(audio_bytes)
+    }
+
+    fn synthesize_edge_tts_direct(&self, voice: &str, text: &str) -> Result<Vec<u8>, HttpError> {
+        let sec_ms_gec = generate_sec_ms_gec();
+        let conn_id = uuid::Uuid::new_v4().simple().to_string();
+        let ws_url = format!(
+            "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken={}&Sec-MS-GEC={}&Sec-MS-GEC-Version={}&ConnectionId={}",
+            EDGE_TTS_TRUSTED_TOKEN, sec_ms_gec, EDGE_TTS_SEC_MS_GEC_VERSION, conn_id
+        );
+        self.synthesize_edge_tts_ws(&ws_url, voice, text)
+    }
+
+    fn synthesize_openai_speech(
+        &self,
+        cfg: &AppConfig,
+        model: &str,
+        voice: &str,
+        text: &str,
+    ) -> Result<Vec<u8>, HttpError> {
         let url = format!(
             "{}/v1/audio/speech",
-            cfg.ninerouter_url.trim_end_matches('/')
+            cfg.effective_tts_url().trim_end_matches('/')
         );
         let body = json!({
             "model": model,
+            "voice": voice,
             "input": text
         });
         let mut req = self.client.post(&url).json(&body);
-        if !cfg.ninerouter_key.trim().is_empty() {
-            req = req.bearer_auth(cfg.ninerouter_key.trim());
+        let key = cfg.effective_tts_key();
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
         }
         let resp = req.send().map_err(|e| HttpError {
             status_code: 0,
@@ -254,6 +438,89 @@ impl TtsEngine for HttpTtsEngine {
             status_code: 0,
             message: format!("TTS API read bytes failed: {}", e),
         })
+    }
+}
+
+impl TtsEngine for HttpTtsEngine {
+    fn synthesize(&self, cfg: &AppConfig, model: &str, text: &str) -> Result<Vec<u8>, HttpError> {
+        match AppConfig::tts_mode(model) {
+            TtsProviderMode::VieNeuTts => {
+                let voice = model.strip_prefix("vieneu:").unwrap_or("Hải Đăng");
+                let body = json!({
+                    "model": "vieneu-v3-turbo",
+                    "input": text,
+                    "voice": voice,
+                    "response_format": "wav"
+                });
+                let vieneu_endpoint = format!(
+                    "{}/v1/audio/speech",
+                    cfg.vieneu_url.trim_end_matches('/')
+                );
+                let resp = self
+                    .client
+                    .post(&vieneu_endpoint)
+                    .json(&body)
+                    .send()
+                    .map_err(|e| HttpError {
+                        status_code: 0,
+                        message: format!(
+                            "VieNeu-TTS không phản hồi tại {} ({}). Hãy bật Docker VieNeu-TTS hoặc đổi sang Edge TTS trong Cài đặt.",
+                            cfg.vieneu_url, e
+                        ),
+                    })?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(HttpError {
+                        status_code: status.as_u16(),
+                        message: format!("VieNeu-TTS HTTP {}", status),
+                    });
+                }
+                resp.bytes().map(|b| b.to_vec()).map_err(|e| HttpError {
+                    status_code: 0,
+                    message: format!("VieNeu-TTS read bytes failed: {}", e),
+                })
+            }
+            TtsProviderMode::EdgeTts => {
+                let voice = model
+                    .strip_prefix("edge-tts/")
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| {
+                        let v = cfg.tts_voice.trim();
+                        if v.is_empty() {
+                            "vi-VN-NamMinhNeural"
+                        } else {
+                            v
+                        }
+                    });
+                if !cfg.tts_api_url.trim().is_empty() {
+                    return self.synthesize_openai_speech(cfg, model, voice, text);
+                }
+                match self.synthesize_edge_tts_direct(voice, text) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(direct_err) => {
+                        match self.synthesize_openai_speech(cfg, model, voice, text) {
+                            Ok(bytes) => Ok(bytes),
+                            Err(gw_err) => Err(HttpError {
+                                status_code: if gw_err.status_code != 0 {
+                                    gw_err.status_code
+                                } else {
+                                    direct_err.status_code
+                                },
+                                message: format!(
+                                    "Edge TTS direct failed ({}); gateway fallback failed ({})",
+                                    direct_err.message, gw_err.message
+                                ),
+                            }),
+                        }
+                    }
+                }
+            }
+            TtsProviderMode::OpenAiCompatible => {
+                let voice = cfg.effective_tts_voice();
+                self.synthesize_openai_speech(cfg, model, voice, text)
+            }
+        }
     }
 }
 

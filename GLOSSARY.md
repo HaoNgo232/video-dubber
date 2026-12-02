@@ -9,3 +9,8 @@
 - **Fallback Voice**: The secondary speech synthesis voice automatically activated when the primary voice fails or hits rate limits.
 - **Source Subtitle**: The timed subtitle file (`.srt`) in the video's original language, either supplied alongside the video or generated via transcription.
 - **Transcriber**: The speech-to-text component that generates a Source Subtitle from a video's audio track when no Source Subtitle exists.
+- **LLM Endpoint**: An OpenAI-compatible Chat Completions service used to translate Source Subtitle cues into Vietnamese.
+- **TTS Endpoint**: A speech synthesis service or built-in engine (such as OpenAI-compatible speech API, direct Edge TTS, or VieNeu-TTS) used to voice each Utterance.
+- **STT Endpoint**: An OpenAI-compatible Audio Transcriptions service used to transcribe video audio into a Source Subtitle when Local Whisper is unavailable or bypassed.
+- **Local Whisper**: An offline speech-to-text engine (`whisper-cli` or `faster-whisper`) installed on the user's machine or managed in the app's local data directory.
+- **Settings Store**: Persistent user configuration and recent folder history preserved across app restarts, kept strictly separate from live Lesson status derived from disk.

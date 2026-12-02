@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use zip::ZipArchive;
 
+pub const WHISPER_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10";
 pub const WHISPER_BIN_ZIP_URL: &str =
-    "https://github.com/ggerganov/whisper.cpp/releases/latest/download/whisper-bin-x64.zip";
+    "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
 pub const GGML_SMALL_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin";
 pub const GGML_BASE_URL: &str =
@@ -355,6 +357,44 @@ where
     Ok(cli_path)
 }
 
+pub fn resolve_whisper_bin_zip_url_from_releases_json(json: &str) -> Option<String> {
+    let releases: serde_json::Value = serde_json::from_str(json).ok()?;
+    for release in releases.as_array()? {
+        let Some(assets) = release.get("assets").and_then(|a| a.as_array()) else {
+            continue;
+        };
+        for asset in assets {
+            let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if name.eq_ignore_ascii_case("whisper-bin-x64.zip") {
+                if let Some(url) = asset.get("browser_download_url").and_then(|u| u.as_str()) {
+                    if !url.trim().is_empty() {
+                        return Some(url.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_whisper_bin_zip_url(client: &Client) -> String {
+    if let Ok(resp) = client
+        .get(WHISPER_RELEASES_API_URL)
+        .header("User-Agent", "video-dubber")
+        .timeout(Duration::from_secs(10))
+        .send()
+    {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text() {
+                if let Some(url) = resolve_whisper_bin_zip_url_from_releases_json(&body) {
+                    return url;
+                }
+            }
+        }
+    }
+    WHISPER_BIN_ZIP_URL.to_string()
+}
+
 pub fn install_local_whisper<F>(
     model_variant: &str,
     on_progress: F,
@@ -366,10 +406,15 @@ where
     let install_dir = managed_whisper_dir()
         .ok_or_else(|| "Không xác định được thư mục %LOCALAPPDATA% trên máy".to_string())?;
     let (_, model_url) = model_spec(model_variant)?;
+    let probe_client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Không khởi tạo được HTTP client: {}", e))?;
+    let zip_url = resolve_whisper_bin_zip_url(&probe_client);
     install_local_whisper_with_urls(
         &install_dir,
         model_variant,
-        WHISPER_BIN_ZIP_URL,
+        &zip_url,
         model_url,
         on_progress,
         cancel_flag,

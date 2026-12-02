@@ -245,3 +245,38 @@ fn test_install_local_whisper_offline_mock_server_and_cancel_cleanup() {
 
     let _ = server.join();
 }
+
+#[test]
+fn test_resolve_whisper_bin_zip_url_skips_source_only_releases() {
+    let releases_json = r#"[
+        {
+            "tag_name": "v1.9.6",
+            "assets": []
+        },
+        {
+            "tag_name": "b5907",
+            "assets": [
+                {
+                    "name": "whisper-bin-Win32.zip",
+                    "browser_download_url": "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-Win32.zip"
+                },
+                {
+                    "name": "whisper-bin-x64.zip",
+                    "browser_download_url": "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip"
+                }
+            ]
+        }
+    ]"#;
+    let resolved =
+        video_dubber::whisper_installer::resolve_whisper_bin_zip_url_from_releases_json(
+            releases_json,
+        );
+    assert_eq!(
+        resolved.as_deref(),
+        Some("https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip")
+    );
+    assert_eq!(
+        video_dubber::whisper_installer::resolve_whisper_bin_zip_url_from_releases_json("[]"),
+        None
+    );
+}

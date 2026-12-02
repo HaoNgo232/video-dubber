@@ -1,4 +1,4 @@
-Status: ready
+Status: resolved
 
 # Ticket 01: Decouple TTS Endpoint & Add Native Edge TTS
 

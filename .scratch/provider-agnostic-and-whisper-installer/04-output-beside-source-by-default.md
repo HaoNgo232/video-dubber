@@ -1,4 +1,4 @@
-Status: ready
+Status: resolved
 
 # Ticket 04: Output Beside Source by Default
 

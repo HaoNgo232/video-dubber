@@ -1,4 +1,4 @@
-Status: ready
+Status: resolved
 
 # Ticket 02: Self-Contained `whisper.cpp` One-Click Installer & Discovery
 

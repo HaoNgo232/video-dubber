@@ -1,4 +1,4 @@
-Status: ready
+Status: resolved
 
 # Ticket 03: Context-Aware Environment Banner & Settings UI
 

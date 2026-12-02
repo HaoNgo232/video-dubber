@@ -1,4 +1,4 @@
-Status: ready
+Status: resolved
 
 # Provider-Agnostic AI Standards & One-Click Local Whisper Installer
 

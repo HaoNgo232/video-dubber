@@ -1,4 +1,4 @@
-Status: ready
+Status: resolved
 
 # Ticket 05: Bundled SQLite Settings Store & Auto-Save
 

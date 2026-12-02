@@ -649,17 +649,52 @@ pub fn check_http_endpoint_ok(url: &str, key: Option<&str>) -> bool {
     req.send().map(|r| r.status().is_success()).unwrap_or(false)
 }
 
-pub fn find_local_whisper() -> Option<&'static str> {
-    ["whisper-cli", "faster-whisper"]
-        .into_iter()
-        .find(|bin| check_cmd_ok(bin, "--help"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalWhisperBin {
+    WhisperCli(PathBuf),
+    FasterWhisper(PathBuf),
 }
 
-pub fn check_environment(cfg: &AppConfig) -> EnvCheckReport {
+pub fn find_local_whisper_in(managed_dir: Option<&Path>) -> Option<LocalWhisperBin> {
+    if check_cmd_ok("whisper-cli", "--help") {
+        return Some(LocalWhisperBin::WhisperCli(PathBuf::from("whisper-cli")));
+    }
+    if let Some(dir) = managed_dir {
+        if let Some(cli_path) = crate::whisper_installer::find_managed_whisper_cli_in(dir) {
+            return Some(LocalWhisperBin::WhisperCli(cli_path));
+        }
+    }
+    if check_cmd_ok("faster-whisper", "--help") {
+        return Some(LocalWhisperBin::FasterWhisper(PathBuf::from("faster-whisper")));
+    }
+    None
+}
+
+pub fn find_local_whisper() -> Option<LocalWhisperBin> {
+    find_local_whisper_in(crate::whisper_installer::managed_whisper_dir().as_deref())
+}
+
+pub fn resolve_whisper_model_path(cfg: &AppConfig, managed_dir: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = cfg.stt_model.trim();
+    if !trimmed.is_empty() {
+        let explicit = Path::new(trimmed);
+        if explicit.is_file() {
+            return Some(explicit.to_path_buf());
+        }
+    }
+    managed_dir.and_then(|dir| {
+        crate::whisper_installer::find_managed_ggml_model_in(dir, Some(trimmed))
+    })
+}
+
+pub fn check_environment_with_managed_dir(
+    cfg: &AppConfig,
+    managed_dir: Option<&Path>,
+) -> EnvCheckReport {
     let has_ffmpeg = check_cmd_ok("ffmpeg", "-version");
     let has_ffprobe = check_cmd_ok("ffprobe", "-version");
     let has_vlc = find_vlc_exe().is_some();
-    let has_local_whisper = find_local_whisper().is_some();
+    let has_local_whisper = find_local_whisper_in(managed_dir).is_some();
 
     let ninerouter_models_url = format!("{}/v1/models", cfg.ninerouter_url.trim_end_matches('/'));
     let ninerouter_ok = check_http_endpoint_ok(&ninerouter_models_url, Some(&cfg.ninerouter_key));
@@ -703,6 +738,13 @@ pub fn check_environment(cfg: &AppConfig) -> EnvCheckReport {
     }
 }
 
+pub fn check_environment(cfg: &AppConfig) -> EnvCheckReport {
+    check_environment_with_managed_dir(
+        cfg,
+        crate::whisper_installer::managed_whisper_dir().as_deref(),
+    )
+}
+
 pub struct HybridTranscriber {
     pub client: Client,
 }
@@ -736,12 +778,17 @@ impl HybridTranscriber {
     }
 
     fn try_local_whisper(
-        bin: &str,
+        bin: &LocalWhisperBin,
+        model_path: Option<&Path>,
         wav_path: &Path,
         out_dir: &Path,
         cancel_flag: &AtomicBool,
     ) -> Result<Vec<SrtEntry>, String> {
         let mut last_err = String::new();
+        let bin_label = match bin {
+            LocalWhisperBin::WhisperCli(_) => "whisper-cli",
+            LocalWhisperBin::FasterWhisper(_) => "faster-whisper",
+        };
         for attempt in 0..2 {
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err("Đã dừng theo yêu cầu".to_string());
@@ -750,18 +797,25 @@ impl HybridTranscriber {
             let expected_srt = PathBuf::from(format!("{}.srt", out_base.display()));
             let _ = fs::remove_file(&expected_srt);
 
-            let mut cmd = Command::new(bin);
+            let mut cmd = match bin {
+                LocalWhisperBin::WhisperCli(exe_path) => {
+                    let mut c = Command::new(exe_path);
+                    c.args(["-f"]).arg(wav_path);
+                    if let Some(m) = model_path {
+                        c.arg("-m").arg(m);
+                    }
+                    c.args(["-osrt", "-of"]).arg(&out_base);
+                    c
+                }
+                LocalWhisperBin::FasterWhisper(exe_path) => {
+                    let mut c = Command::new(exe_path);
+                    c.arg(wav_path)
+                        .args(["--output_format", "srt", "--output_dir"])
+                        .arg(out_dir);
+                    c
+                }
+            };
             apply_no_window(&mut cmd);
-            if bin == "whisper-cli" {
-                cmd.args(["-f"])
-                    .arg(wav_path)
-                    .args(["-osrt", "-of"])
-                    .arg(&out_base);
-            } else {
-                cmd.arg(wav_path)
-                    .args(["--output_format", "srt", "--output_dir"])
-                    .arg(out_dir);
-            }
             match cmd.output() {
                 Ok(out) if out.status.success() => {
                     let srt_candidate = if expected_srt.exists() {
@@ -779,17 +833,17 @@ impl HybridTranscriber {
                             return Ok(entries);
                         }
                     }
-                    last_err = format!("{} produced empty SRT output", bin);
+                    last_err = format!("{} produced empty SRT output", bin_label);
                 }
                 Ok(out) => {
                     last_err = format!(
                         "{} failed: {}",
-                        bin,
+                        bin_label,
                         String::from_utf8_lossy(&out.stderr).trim()
                     );
                 }
                 Err(e) => {
-                    last_err = format!("Failed to run {}: {}", bin, e);
+                    last_err = format!("Failed to run {}: {}", bin_label, e);
                 }
             }
         }
@@ -904,7 +958,17 @@ impl Transcriber for HybridTranscriber {
         }
 
         if let Some(bin) = find_local_whisper() {
-            match Self::try_local_whisper(bin, &wav_path, &work_dir, cancel_flag) {
+            let model_path = resolve_whisper_model_path(
+                cfg,
+                crate::whisper_installer::managed_whisper_dir().as_deref(),
+            );
+            match Self::try_local_whisper(
+                &bin,
+                model_path.as_deref(),
+                &wav_path,
+                &work_dir,
+                cancel_flag,
+            ) {
                 Ok(entries) => return Ok(entries),
                 Err(local_err) => {
                     if provider == "local" || cancel_flag.load(Ordering::Relaxed) {
@@ -913,7 +977,7 @@ impl Transcriber for HybridTranscriber {
                 }
             }
         } else if provider == "local" {
-            return Err("Không tìm thấy Local Whisper (whisper-cli / faster-whisper) trong PATH".to_string());
+            return Err("Không tìm thấy Local Whisper (whisper-cli / faster-whisper) trong PATH hoặc thư mục cài đặt".to_string());
         }
 
         self.transcribe_via_api(cfg, &wav_path, cancel_flag)

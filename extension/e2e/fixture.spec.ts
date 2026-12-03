@@ -241,7 +241,11 @@ test.describe('Video Dubber Extension Fixture E2E', () => {
 <html>
   <head><meta charset="utf-8"><title>Mock YouTube</title></head>
   <body>
-    <video class="html5-main-video" src="https://www.youtube.com/mock-media.wav" controls></video>
+    <div id="movie_player" class="html5-video-player">
+      <video class="html5-main-video" src="https://www.youtube.com/mock-media.wav" controls></video>
+      <div class="ytp-caption-window-container">YouTube native caption</div>
+      <div class="ytp-right-controls"></div>
+    </div>
     <script>var ytInitialPlayerResponse = ${JSON.stringify(playerResponse)};</script>
   </body>
 </html>`
@@ -255,9 +259,10 @@ test.describe('Video Dubber Extension Fixture E2E', () => {
       // 1. Load captioned fixture video
       await page.goto('https://www.youtube.com/watch?v=fixtureCap01')
 
-      // Bilingual overlay renders
+      // Bilingual overlay renders and native YouTube captions are hidden
       await expect(page.locator('.vd-line-translated')).toHaveText('[VI] Hello from fixture video.')
       await expect(page.locator('.vd-line-source')).toHaveText('Hello from fixture video.')
+      await expect(page.locator('.ytp-caption-window-container')).toBeHidden()
       expect(mockServer.dubBatchRequests.length).toBeGreaterThanOrEqual(1)
 
       // Play video to trigger DubbedAudioPlayer + GainNode ducking
@@ -306,6 +311,13 @@ test.describe('Video Dubber Extension Fixture E2E', () => {
       })
       await expect(page.locator('.vd-line-translated')).toHaveText('[VI] Hello from fixture video.')
       expect(mockServer.dubBatchRequests.length).toBe(batchesBeforeSeek)
+
+      // Toggle dubbing off -> restores native captions, then toggle back on -> hides them
+      const toggleBtn = page.locator('.vd-ytp-dub-btn')
+      await toggleBtn.click()
+      await expect(page.locator('.ytp-caption-window-container')).toBeVisible()
+      await toggleBtn.click()
+      await expect(page.locator('.ytp-caption-window-container')).toBeHidden()
 
       // 2. Load captionless fixture video -> triggers /api/transcribe-url fallback
       await page.goto('https://www.youtube.com/watch?v=fixtureNoCap02')

@@ -9,6 +9,7 @@ import {
   segmentCaptionsIntoSentences,
   type SubtitleCue
 } from '../lib/sentenceSegmenter'
+import {logEvent} from '../lib/logger'
 
 export function extractVideoId(urlString: string = location.href): string | null {
   try {
@@ -175,6 +176,11 @@ export async function fetchSegmentedCuesForVideo(
 
   const videoId = new URLSearchParams(location.search).get('v') ?? ''
   const potUrl = await resolvePotTimedTextUrl(videoId)
+  if (potUrl) {
+    logEvent('info', 'youtubeExtractor', `timedtext pot= hit for video ${videoId || 'unknown'}`)
+  } else {
+    logEvent('debug', 'youtubeExtractor', `timedtext pot= miss for video ${videoId || 'unknown'}, using track.baseUrl`)
+  }
   const candidateBase = potUrl ?? (
     track.baseUrl.startsWith('http')
       ? track.baseUrl
@@ -184,9 +190,13 @@ export async function fetchSegmentedCuesForVideo(
   let rawText = ''
   try {
     const response = await fetch(json3Url, {credentials: 'include'})
-    if (!response.ok) return null
+    if (!response.ok) {
+      logEvent('warn', 'youtubeExtractor', `timedtext fetch failed (${response.status})`)
+      return null
+    }
     rawText = await response.text()
-  } catch {
+  } catch (err) {
+    logEvent('error', 'youtubeExtractor', `timedtext fetch error: ${String(err)}`)
     return null
   }
   if (!rawText.trim()) {

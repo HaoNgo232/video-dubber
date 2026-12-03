@@ -1,6 +1,6 @@
 import {describe, expect, it, vi} from 'vitest'
 import type {DubBatchRequest, DubBatchResponse} from './companionClient'
-import {DubbingScheduler} from './dubbingScheduler'
+import {DEFAULT_MAX_BATCH_SIZE, DubbingScheduler} from './dubbingScheduler'
 import {
   OpfsAudioCache,
   computeAudioCacheKey,
@@ -55,6 +55,10 @@ function makeFakeResponse(req: DubBatchRequest): DubBatchResponse {
 }
 
 describe('DubbingScheduler', () => {
+  it('keeps DEFAULT_MAX_BATCH_SIZE <= 3', () => {
+    expect(DEFAULT_MAX_BATCH_SIZE).toBeLessThanOrEqual(3)
+  })
+
   it('pre-fetches synthesis-ahead and translate-ahead within lookahead windows', async () => {
     const requests: DubBatchRequest[] = []
     const dubBatch = vi.fn(async (req: DubBatchRequest) => {

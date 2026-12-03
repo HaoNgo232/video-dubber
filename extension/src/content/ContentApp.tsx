@@ -3,6 +3,7 @@ import {createVideoAudioDucker} from '../lib/audioDucker'
 import {DubbedAudioPlayer} from '../lib/dubbedAudioPlayer'
 import {DubbingScheduler, type ScheduledCue} from '../lib/dubbingScheduler'
 import {createBrowserAudioCache, type OpfsAudioCache} from '../lib/opfsAudioCache'
+import {logEvent} from '../lib/logger'
 import {findActiveCue, type OverlayMode} from '../lib/subtitleSync'
 import type {DubBatchResult, TranscribeUrlResult} from '../shared/messages'
 import {
@@ -77,12 +78,14 @@ export default function ContentApp() {
         if (!video.paused) {
           pausedForBufferingRef.current = true
           video.pause()
+          logEvent('info', 'ContentApp', `paused for buffering at cue ${active.id}`)
         }
         const readyCount = cuesList.filter((c) => Boolean(c.translated_text)).length
         setStatusText(`Đang dịch & tạo giọng (${readyCount}/${cuesList.length} câu)…`)
       } else if (dubbingEnabled && (!active || active.translated_text)) {
         if (pausedForBufferingRef.current) {
           pausedForBufferingRef.current = false
+          logEvent('info', 'ContentApp', `resumed from buffering at cue ${active?.id ?? 'none'}`)
           void video.play().catch(() => undefined)
         }
         if (cuesList.length > 0) {
@@ -127,6 +130,7 @@ export default function ContentApp() {
 
         let sourceCues = extracted?.cues ?? []
         if (sourceCues.length === 0) {
+          logEvent('info', 'ContentApp', `no captions found for ${videoId}, falling back to transcribe-url`)
           setStatusText('No captions — transcribing audio…')
           const transcribeResult = (await chrome.runtime.sendMessage({
             type: 'TRANSCRIBE_URL',

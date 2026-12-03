@@ -299,6 +299,10 @@ pub trait AudioProcessor: Sync {
 
 /// Seam 4: Speech-to-text subtitle generator.
 pub trait Transcriber: Sync {
+    fn is_available(&self, _cfg: &AppConfig) -> bool {
+        true
+    }
+
     fn transcribe(
         &self,
         cfg: &AppConfig,
@@ -310,6 +314,10 @@ pub trait Transcriber: Sync {
 pub struct NoopTranscriber;
 
 impl Transcriber for NoopTranscriber {
+    fn is_available(&self, _cfg: &AppConfig) -> bool {
+        false
+    }
+
     fn transcribe(
         &self,
         _cfg: &AppConfig,
@@ -318,6 +326,17 @@ impl Transcriber for NoopTranscriber {
     ) -> Result<Vec<SrtEntry>, String> {
         Err("Không có bộ tạo phụ đề (Transcriber) được cấu hình".to_string())
     }
+}
+
+/// Seam 5: Media audio downloader (e.g. yt-dlp).
+pub trait MediaAudioDownloader: Sync {
+    fn is_available(&self) -> bool;
+    fn download_audio(
+        &self,
+        url: &str,
+        out_dir: &Path,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<PathBuf, String>;
 }
 
 /// Fail-fast pre-flight check: blocks execution if any queued lesson needs LLM translation

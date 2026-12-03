@@ -3,12 +3,15 @@ use reqwest::blocking::Client;
 use serde_json::Value;
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use video_dubber::cli::{apply_cli_overrides, CliArgs};
 use video_dubber::engine::FALLBACK_TTS_MODEL;
-use video_dubber::seams::{AppConfig, HttpError, Translator, TtsEngine};
+use video_dubber::seams::{
+    AppConfig, HttpError, MediaAudioDownloader, Transcriber, Translator, TtsEngine,
+};
 use video_dubber::server::{CompanionServer, DEFAULT_COMPANION_PORT};
 use video_dubber::srt::SrtEntry;
 
@@ -458,4 +461,322 @@ fn cli_parses_serve_and_port_flags_and_overrides_config() {
     assert_eq!(cfg.companion_port, DEFAULT_COMPANION_PORT);
     apply_cli_overrides(&mut cfg, &args);
     assert_eq!(cfg.companion_port, 18123);
+}
+
+struct MockDownloader {
+    available: bool,
+    calls: AtomicUsize,
+    delay: Duration,
+}
+
+impl MockDownloader {
+    fn new(available: bool) -> Self {
+        Self {
+            available,
+            calls: AtomicUsize::new(0),
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn with_delay(available: bool, delay: Duration) -> Self {
+        Self {
+            available,
+            calls: AtomicUsize::new(0),
+            delay,
+        }
+    }
+}
+
+impl MediaAudioDownloader for MockDownloader {
+    fn is_available(&self) -> bool {
+        self.available
+    }
+
+    fn download_audio(
+        &self,
+        _url: &str,
+        out_dir: &Path,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<PathBuf, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < self.delay {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Cancelled".to_string());
+            }
+            let step = Duration::from_millis(15).min(self.delay - elapsed);
+            std::thread::sleep(step);
+            elapsed += step;
+        }
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_string());
+        }
+        let audio_file = out_dir.join("audio.m4a");
+        std::fs::write(&audio_file, b"FAKE_M4A_AUDIO").map_err(|e| e.to_string())?;
+        Ok(audio_file)
+    }
+}
+
+struct MockTranscriber {
+    available: bool,
+    calls: AtomicUsize,
+}
+
+impl MockTranscriber {
+    fn new(available: bool) -> Self {
+        Self {
+            available,
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Transcriber for MockTranscriber {
+    fn is_available(&self, _cfg: &AppConfig) -> bool {
+        self.available
+    }
+
+    fn transcribe(
+        &self,
+        _cfg: &AppConfig,
+        video_path: &Path,
+        _cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            video_path.exists(),
+            "downloaded audio file should exist when transcriber runs"
+        );
+        Ok(vec![
+            SrtEntry {
+                index: 1,
+                start_ms: 0,
+                end_ms: 2100,
+                text: "First spoken sentence.".to_string(),
+            },
+            SrtEntry {
+                index: 2,
+                start_ms: 2100,
+                end_ms: 4800,
+                text: "Second spoken sentence.".to_string(),
+            },
+        ])
+    }
+}
+
+#[test]
+fn health_endpoint_reports_yt_dlp_and_transcriber_capability_flags() {
+    let server_both = CompanionServer::bind_with_deps(
+        "127.0.0.1:0",
+        test_config(),
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+        Arc::new(MockDownloader::new(true)),
+        Arc::new(MockTranscriber::new(true)),
+    )
+    .expect("server bind");
+
+    let client = Client::new();
+    let body_both: Value = client
+        .get(format!("http://{}/health", server_both.addr()))
+        .send()
+        .expect("GET /health")
+        .json()
+        .expect("JSON");
+    assert_eq!(body_both["capabilities"]["yt_dlp_available"], true);
+    assert_eq!(body_both["capabilities"]["transcriber_available"], true);
+    server_both.shutdown();
+
+    let server_none = CompanionServer::bind_with_deps(
+        "127.0.0.1:0",
+        test_config(),
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+        Arc::new(MockDownloader::new(false)),
+        Arc::new(MockTranscriber::new(false)),
+    )
+    .expect("server bind");
+
+    let body_none: Value = client
+        .get(format!("http://{}/health", server_none.addr()))
+        .send()
+        .expect("GET /health")
+        .json()
+        .expect("JSON");
+    assert_eq!(body_none["capabilities"]["yt_dlp_available"], false);
+    assert_eq!(body_none["capabilities"]["transcriber_available"], false);
+    server_none.shutdown();
+}
+
+#[test]
+fn transcribe_url_downloads_audio_and_returns_cues() {
+    let downloader = Arc::new(MockDownloader::new(true));
+    let transcriber = Arc::new(MockTranscriber::new(true));
+    let server = CompanionServer::bind_with_deps(
+        "127.0.0.1:0",
+        test_config(),
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+        downloader.clone(),
+        transcriber.clone(),
+    )
+    .expect("server bind");
+
+    let client = Client::new();
+    let resp = client
+        .post(format!("http://{}/api/transcribe-url", server.addr()))
+        .json(&serde_json::json!({
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "video_id": "dQw4w9WgXcQ",
+            "language": "en"
+        }))
+        .send()
+        .expect("POST /api/transcribe-url");
+
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().expect("JSON response");
+    assert_eq!(body["video_id"], "dQw4w9WgXcQ");
+    assert_eq!(body["language"], "en");
+    assert_eq!(body["cancelled"], false);
+    assert_eq!(body["cues"].as_array().map(|a| a.len()), Some(2));
+    assert_eq!(body["cues"][0]["id"], "1");
+    assert_eq!(body["cues"][0]["start_ms"], 0);
+    assert_eq!(body["cues"][0]["end_ms"], 2100);
+    assert_eq!(body["cues"][0]["text"], "First spoken sentence.");
+    assert_eq!(body["cues"][1]["id"], "2");
+    assert_eq!(body["cues"][1]["text"], "Second spoken sentence.");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(transcriber.calls.load(Ordering::SeqCst), 1);
+
+    server.shutdown();
+}
+
+#[test]
+fn transcribe_url_returns_actionable_503_when_yt_dlp_or_transcriber_missing() {
+    let client = Client::new();
+
+    // Missing yt-dlp
+    let downloader_missing = Arc::new(MockDownloader::new(false));
+    let transcriber_ok = Arc::new(MockTranscriber::new(true));
+    let server_no_ytdlp = CompanionServer::bind_with_deps(
+        "127.0.0.1:0",
+        test_config(),
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+        downloader_missing.clone(),
+        transcriber_ok.clone(),
+    )
+    .expect("server bind");
+
+    let resp_no_ytdlp = client
+        .post(format!(
+            "http://{}/api/transcribe-url",
+            server_no_ytdlp.addr()
+        ))
+        .json(&serde_json::json!({
+            "url": "https://www.youtube.com/watch?v=abc",
+            "video_id": "abc"
+        }))
+        .send()
+        .expect("request");
+    assert_eq!(resp_no_ytdlp.status().as_u16(), 503);
+    let body_no_ytdlp: Value = resp_no_ytdlp.json().expect("JSON");
+    let err_msg = body_no_ytdlp["error"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("yt-dlp"),
+        "expected error mentioning yt-dlp, got: {}",
+        err_msg
+    );
+    assert_eq!(downloader_missing.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(transcriber_ok.calls.load(Ordering::SeqCst), 0);
+    server_no_ytdlp.shutdown();
+
+    // Missing Transcriber
+    let downloader_ok = Arc::new(MockDownloader::new(true));
+    let transcriber_missing = Arc::new(MockTranscriber::new(false));
+    let server_no_stt = CompanionServer::bind_with_deps(
+        "127.0.0.1:0",
+        test_config(),
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+        downloader_ok.clone(),
+        transcriber_missing.clone(),
+    )
+    .expect("server bind");
+
+    let resp_no_stt = client
+        .post(format!(
+            "http://{}/api/transcribe-url",
+            server_no_stt.addr()
+        ))
+        .json(&serde_json::json!({
+            "url": "https://www.youtube.com/watch?v=abc",
+            "video_id": "abc"
+        }))
+        .send()
+        .expect("request");
+    assert_eq!(resp_no_stt.status().as_u16(), 503);
+    let body_no_stt: Value = resp_no_stt.json().expect("JSON");
+    let stt_err = body_no_stt["error"].as_str().unwrap_or("");
+    assert!(
+        stt_err.to_lowercase().contains("transcriber"),
+        "expected error mentioning transcriber, got: {}",
+        stt_err
+    );
+    assert_eq!(downloader_ok.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(transcriber_missing.calls.load(Ordering::SeqCst), 0);
+    server_no_stt.shutdown();
+}
+
+#[test]
+fn transcribe_url_cancels_in_flight_download_via_cancel_endpoint() {
+    let downloader = Arc::new(MockDownloader::with_delay(true, Duration::from_millis(400)));
+    let transcriber = Arc::new(MockTranscriber::new(true));
+    let server = CompanionServer::bind_with_deps(
+        "127.0.0.1:0",
+        test_config(),
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+        downloader.clone(),
+        transcriber.clone(),
+    )
+    .expect("server bind");
+    let base_url = format!("http://{}", server.addr());
+
+    let url_clone = base_url.clone();
+    let handle = std::thread::spawn(move || {
+        Client::new()
+            .post(format!("{}/api/transcribe-url", url_clone))
+            .json(&serde_json::json!({
+                "url": "https://www.youtube.com/watch?v=cancel123",
+                "video_id": "cancel123",
+                "request_id": "req_transcribe_cancel_1"
+            }))
+            .send()
+            .expect("transcribe-url request should return")
+    });
+
+    for _ in 0..40 {
+        if downloader.calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(downloader.calls.load(Ordering::SeqCst) >= 1);
+
+    let cancel_resp = Client::new()
+        .post(format!("{}/api/cancel", base_url))
+        .json(&serde_json::json!({ "request_id": "req_transcribe_cancel_1" }))
+        .send()
+        .expect("cancel request should succeed");
+    assert_eq!(cancel_resp.status().as_u16(), 200);
+
+    let resp = handle.join().expect("transcribe-url thread");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().expect("JSON");
+    assert_eq!(body["cancelled"], true);
+    assert_eq!(body["cues"].as_array().map(|a| a.len()), Some(0));
+    assert_eq!(transcriber.calls.load(Ordering::SeqCst), 0);
+
+    server.shutdown();
 }

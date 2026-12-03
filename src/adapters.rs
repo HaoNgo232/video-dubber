@@ -1,6 +1,6 @@
 use crate::seams::{
-    AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, Transcriber, Translator,
-    TtsEngine, TtsProviderMode,
+    AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, MediaAudioDownloader,
+    Transcriber, Translator, TtsEngine, TtsProviderMode,
 };
 use crate::srt::{is_valid_audio_artifact, is_valid_srt_artifact, parse_srt_str, SrtEntry};
 use reqwest::blocking::Client;
@@ -1283,6 +1283,10 @@ impl HybridTranscriber {
 }
 
 impl Transcriber for HybridTranscriber {
+    fn is_available(&self, cfg: &AppConfig) -> bool {
+        transcriber_available(cfg)
+    }
+
     fn transcribe(
         &self,
         cfg: &AppConfig,
@@ -1334,6 +1338,125 @@ impl Transcriber for HybridTranscriber {
         }
 
         self.transcribe_via_api(cfg, &wav_path, cancel_flag)
+    }
+}
+
+fn has_stt_api_config(cfg: &AppConfig) -> bool {
+    let base_url = if cfg.stt_api_url.trim().is_empty() {
+        cfg.ninerouter_url.trim()
+    } else {
+        cfg.stt_api_url.trim()
+    };
+    if base_url.is_empty() {
+        return false;
+    }
+    let lower = base_url.to_ascii_lowercase();
+    let is_localhost = lower.contains("localhost") || lower.contains("127.0.0.1");
+    let api_key = if cfg.stt_api_key.trim().is_empty() {
+        cfg.ninerouter_key.trim()
+    } else {
+        cfg.stt_api_key.trim()
+    };
+    is_localhost || !api_key.is_empty()
+}
+
+pub fn transcriber_available(cfg: &AppConfig) -> bool {
+    let provider = cfg.stt_provider.trim().to_ascii_lowercase();
+    if provider == "local" {
+        return find_local_whisper().is_some();
+    }
+    if provider == "api" {
+        return has_stt_api_config(cfg);
+    }
+    find_local_whisper().is_some() || has_stt_api_config(cfg)
+}
+
+pub fn yt_dlp_available() -> bool {
+    check_cmd_ok("yt-dlp", "--version")
+}
+
+pub struct YtDlpDownloader;
+
+impl MediaAudioDownloader for YtDlpDownloader {
+    fn is_available(&self) -> bool {
+        yt_dlp_available()
+    }
+
+    fn download_audio(
+        &self,
+        url: &str,
+        out_dir: &Path,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<PathBuf, String> {
+        let trimmed_url = url.trim();
+        if trimmed_url.is_empty() {
+            return Err("URL must not be empty".to_string());
+        }
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_string());
+        }
+        fs::create_dir_all(out_dir)
+            .map_err(|e| format!("Failed to create yt-dlp temp dir: {}", e))?;
+
+        let out_template = out_dir.join("audio.%(ext)s");
+        let stderr_path = out_dir.join("yt-dlp.stderr.log");
+        let stderr_file = fs::File::create(&stderr_path)
+            .map_err(|e| format!("Failed to create yt-dlp stderr log: {}", e))?;
+
+        let mut cmd = Command::new("yt-dlp");
+        apply_no_window(&mut cmd);
+        cmd.args(["-f", "bestaudio/best", "--no-playlist", "--no-warnings", "-o"])
+            .arg(&out_template)
+            .arg(trimmed_url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file));
+
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "yt-dlp is not installed or not found in PATH. Install yt-dlp to transcribe videos without captions.".to_string()
+            } else {
+                format!("Failed to start yt-dlp: {}", e)
+            }
+        })?;
+
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Cancelled".to_string());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();
+                        let detail = stderr_msg.trim();
+                        if detail.is_empty() {
+                            return Err(format!("yt-dlp exited with status {}", status));
+                        }
+                        return Err(format!("yt-dlp failed: {}", detail));
+                    }
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(e) => return Err(format!("Failed waiting for yt-dlp: {}", e)),
+            }
+        }
+
+        let entries = fs::read_dir(out_dir)
+            .map_err(|e| format!("Failed to read yt-dlp output dir: {}", e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name == "yt-dlp.stderr.log" || name.ends_with(".part") || name.ends_with(".ytdl")
+                {
+                    continue;
+                }
+                return Ok(path);
+            }
+        }
+
+        Err("yt-dlp completed but no audio file was produced".to_string())
     }
 }
 

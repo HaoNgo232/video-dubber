@@ -1,11 +1,17 @@
+use crate::adapters::{HybridTranscriber, YtDlpDownloader};
 use crate::engine::{sanitize_tts_text, synthesize_tts_with_fallback, translate_batch_with_retry};
-use crate::seams::{AppConfig, Translator, TtsEngine, TtsProviderMode};
+use crate::seams::{
+    AppConfig, MediaAudioDownloader, NoopTranscriber, Transcriber, Translator, TtsEngine,
+    TtsProviderMode,
+};
 use crate::srt::SrtEntry;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -78,6 +84,32 @@ pub struct DubBatchResponse {
     pub cues: Vec<DubBatchCueResult>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct TranscribeUrlRequest {
+    pub url: String,
+    pub video_id: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TranscribeCueOutput {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TranscribeUrlResponse {
+    pub video_id: String,
+    pub language: Option<String>,
+    pub cancelled: bool,
+    pub cues: Vec<TranscribeCueOutput>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CompanionCapabilities {
     pub translate: bool,
@@ -100,6 +132,8 @@ struct ServerState {
     cfg: AppConfig,
     translator: Arc<dyn Translator + Send + Sync>,
     tts: Arc<dyn TtsEngine + Send + Sync>,
+    downloader: Arc<dyn MediaAudioDownloader + Send + Sync>,
+    transcriber: Arc<dyn Transcriber + Send + Sync>,
     shutdown: Arc<AtomicBool>,
     active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
@@ -117,6 +151,22 @@ impl CompanionServer {
         translator: Arc<dyn Translator + Send + Sync>,
         tts: Arc<dyn TtsEngine + Send + Sync>,
     ) -> Result<Self, String> {
+        let downloader: Arc<dyn MediaAudioDownloader + Send + Sync> = Arc::new(YtDlpDownloader);
+        let transcriber: Arc<dyn Transcriber + Send + Sync> = match HybridTranscriber::new() {
+            Ok(t) => Arc::new(t),
+            Err(_) => Arc::new(NoopTranscriber),
+        };
+        Self::bind_with_deps(bind_addr, cfg, translator, tts, downloader, transcriber)
+    }
+
+    pub fn bind_with_deps(
+        bind_addr: &str,
+        cfg: AppConfig,
+        translator: Arc<dyn Translator + Send + Sync>,
+        tts: Arc<dyn TtsEngine + Send + Sync>,
+        downloader: Arc<dyn MediaAudioDownloader + Send + Sync>,
+        transcriber: Arc<dyn Transcriber + Send + Sync>,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind(bind_addr)
             .map_err(|e| format!("Failed to bind Companion Server on {}: {}", bind_addr, e))?;
         listener
@@ -131,6 +181,8 @@ impl CompanionServer {
             cfg,
             translator,
             tts,
+            downloader,
+            transcriber,
             shutdown: shutdown.clone(),
             active_requests: Mutex::new(HashMap::new()),
         });
@@ -244,14 +296,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                 capabilities: CompanionCapabilities {
                     translate: true,
                     tts: true,
-                    yt_dlp_available: false,
-                    transcriber_available: false,
+                    yt_dlp_available: state.downloader.is_available(),
+                    transcriber_available: state.transcriber.is_available(&state.cfg),
                 },
             };
             let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
             write_json_response(&mut stream, 200, "OK", &json);
         }
         ("POST", "/api/dub-batch") => handle_dub_batch(&mut stream, &body_bytes, &state),
+        ("POST", "/api/transcribe-url") => handle_transcribe_url(&mut stream, &body_bytes, &state),
         ("POST", "/api/cancel") => handle_cancel(&mut stream, &body_bytes, &state),
         _ => write_json_response(&mut stream, 404, "Not Found", r#"{"error":"Not found"}"#),
     }
@@ -492,6 +545,186 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         target_lang: req.target_lang,
         active_tts_model,
         cancelled,
+        cues,
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+    write_json_response(stream, 200, "OK", &json);
+}
+
+fn write_transcribe_cancelled(
+    stream: &mut TcpStream,
+    video_id: String,
+    language: Option<String>,
+) {
+    let resp = TranscribeUrlResponse {
+        video_id,
+        language,
+        cancelled: true,
+        cues: Vec::new(),
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+    write_json_response(stream, 200, "OK", &json);
+}
+
+fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState) {
+    let req: TranscribeUrlRequest = match serde_json::from_slice(body_bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            let err_json = serde_json::json!({ "error": format!("Invalid JSON: {}", e) }).to_string();
+            write_json_response(stream, 400, "Bad Request", &err_json);
+            return;
+        }
+    };
+
+    if req.url.trim().is_empty() || req.video_id.trim().is_empty() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":"url and video_id must not be empty"}"#,
+        );
+        return;
+    }
+
+    if !state.downloader.is_available() {
+        write_json_response(
+            stream,
+            503,
+            "Service Unavailable",
+            r#"{"error":"yt-dlp is not available. Install yt-dlp and ensure it is in PATH to transcribe videos without captions."}"#,
+        );
+        return;
+    }
+
+    if !state.transcriber.is_available(&state.cfg) {
+        write_json_response(
+            stream,
+            503,
+            "Service Unavailable",
+            r#"{"error":"No transcriber is available. Install Local Whisper or configure an STT API endpoint and key in Settings."}"#,
+        );
+        return;
+    }
+
+    let cancel_key = req
+        .request_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| req.video_id.clone());
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.active_requests.lock() {
+        map.insert(cancel_key.clone(), cancel_flag.clone());
+    }
+    let _guard = ActiveRequestGuard {
+        state,
+        key: cancel_key,
+    };
+
+    let (watcher_done, watcher_handle) =
+        spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());
+
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let work_dir = std::env::temp_dir().join(format!(
+        "video_dubber_transcribe_url_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    if let Err(e) = fs::create_dir_all(&work_dir) {
+        watcher_done.store(true, Ordering::Relaxed);
+        if let Some(h) = watcher_handle {
+            let _ = h.join();
+        }
+        let err_json = serde_json::json!({ "error": format!("Failed to create temp dir: {}", e) }).to_string();
+        write_json_response(stream, 500, "Internal Server Error", &err_json);
+        return;
+    }
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = TempDirCleanup(work_dir.clone());
+
+    let audio_path = match state
+        .downloader
+        .download_audio(req.url.trim(), &work_dir, &cancel_flag)
+    {
+        Ok(p) => p,
+        Err(err) => {
+            watcher_done.store(true, Ordering::Relaxed);
+            if let Some(h) = watcher_handle {
+                let _ = h.join();
+            }
+            if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+                write_transcribe_cancelled(stream, req.video_id, req.language);
+                return;
+            }
+            let err_json = serde_json::json!({ "error": err }).to_string();
+            write_json_response(stream, 502, "Bad Gateway", &err_json);
+            return;
+        }
+    };
+
+    if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+        watcher_done.store(true, Ordering::Relaxed);
+        if let Some(h) = watcher_handle {
+            let _ = h.join();
+        }
+        write_transcribe_cancelled(stream, req.video_id, req.language);
+        return;
+    }
+
+    let entries = match state
+        .transcriber
+        .transcribe(&state.cfg, &audio_path, &cancel_flag)
+    {
+        Ok(e) => e,
+        Err(err) => {
+            watcher_done.store(true, Ordering::Relaxed);
+            if let Some(h) = watcher_handle {
+                let _ = h.join();
+            }
+            if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+                write_transcribe_cancelled(stream, req.video_id, req.language);
+                return;
+            }
+            let err_json = serde_json::json!({ "error": err }).to_string();
+            write_json_response(stream, 502, "Bad Gateway", &err_json);
+            return;
+        }
+    };
+
+    watcher_done.store(true, Ordering::Relaxed);
+    if let Some(h) = watcher_handle {
+        let _ = h.join();
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+        write_transcribe_cancelled(stream, req.video_id, req.language);
+        return;
+    }
+
+    let cues = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| TranscribeCueOutput {
+            id: if e.index > 0 {
+                e.index.to_string()
+            } else {
+                (i + 1).to_string()
+            },
+            start_ms: e.start_ms,
+            end_ms: e.end_ms,
+            text: e.text,
+        })
+        .collect();
+
+    let resp = TranscribeUrlResponse {
+        video_id: req.video_id,
+        language: req.language,
+        cancelled: false,
         cues,
     };
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());

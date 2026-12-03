@@ -52,7 +52,7 @@
 .vd-status-toast {
   position: absolute;
   left: 50%;
-  bottom: 72px;
+  top: 16px;
   transform: translateX(-50%);
   background: rgba(0, 0, 0, 0.78);
   color: #f4f6fb;

@@ -28,6 +28,7 @@ function getYouTubeVideoElement(): HTMLVideoElement | null {
 
 export default function ContentApp() {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS)
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(() => getYouTubeVideoElement())
   const [cues, setCues] = useState<ScheduledCue[]>([])
   const [activeCue, setActiveCue] = useState<ScheduledCue | null>(null)
   const [statusText, setStatusText] = useState<string | null>(null)
@@ -258,6 +259,9 @@ export default function ContentApp() {
     if (!settings.dubbingEnabled) {
       runIdRef.current++
       disposeScheduler()
+      pausedForBufferingRef.current = false
+      setCues([])
+      setActiveCue(null)
       setStatusText('Paused')
       return
     }
@@ -274,7 +278,21 @@ export default function ContentApp() {
   ])
 
   useEffect(() => {
-    const video = getYouTubeVideoElement()
+    const syncVideoElement = () => {
+      const found = getYouTubeVideoElement()
+      setVideoEl((prev) => (prev === found ? prev : found))
+    }
+    syncVideoElement()
+    const timer = window.setInterval(syncVideoElement, 500)
+    window.addEventListener('yt-navigate-finish', syncVideoElement)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('yt-navigate-finish', syncVideoElement)
+    }
+  }, [])
+
+  useEffect(() => {
+    const video = videoEl
     if (!video) {
       setActiveCue(null)
       return
@@ -319,7 +337,7 @@ export default function ContentApp() {
         playerRef.current = null
       }
     }
-  }, [settings.dubbingEnabled, syncPlaybackState])
+  }, [videoEl, settings.dubbingEnabled, syncPlaybackState])
 
   useEffect(() => {
     const STYLE_ID = 'vd-hide-yt-captions-style'

@@ -1505,6 +1505,11 @@ impl MediaAudioDownloader for YtDlpDownloader {
                 {
                     continue;
                 }
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if !stem.starts_with("audio") || ext.eq_ignore_ascii_case("srt") {
+                    continue;
+                }
                 return Ok(path);
             }
         }

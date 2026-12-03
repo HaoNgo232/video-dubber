@@ -32,16 +32,14 @@ export function SubtitleOverlay({
   )
 
   useEffect(() => {
-    if (ytControls && ytControls.isConnected) return
-    const timer = window.setInterval(() => {
+    const syncControls = () => {
       const found = document.querySelector<HTMLElement>('.ytp-right-controls')
-      if (found) {
-        setYtControls(found)
-        window.clearInterval(timer)
-      }
-    }, 500)
+      setYtControls((prev) => (prev === found ? prev : found))
+    }
+    syncControls()
+    const timer = window.setInterval(syncControls, 500)
     return () => window.clearInterval(timer)
-  }, [ytControls])
+  }, [])
 
   const playerButton =
     ytControls && onToggleDubbing

@@ -42,15 +42,21 @@ export async function getSettings(): Promise<ExtensionSettings> {
   }
 }
 
-export async function saveSettings(
+let saveQueue: Promise<unknown> = Promise.resolve()
+
+export function saveSettings(
   partial: Partial<ExtensionSettings>
 ): Promise<ExtensionSettings> {
-  const current = await getSettings()
-  const next: ExtensionSettings = {...current, ...partial}
-  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-    await chrome.storage.local.set(next)
-  }
-  return next
+  const run = saveQueue.then(async () => {
+    const current = await getSettings()
+    const next: ExtensionSettings = {...current, ...partial}
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      await chrome.storage.local.set(next)
+    }
+    return next
+  })
+  saveQueue = run.catch(() => undefined)
+  return run
 }
 
 export function subscribeSettings(

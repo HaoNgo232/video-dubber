@@ -78,13 +78,20 @@ function findPlayerResponseInText(text: string): unknown | null {
 }
 
 export async function extractCaptionTracksForCurrentPage(): Promise<CaptionTrack[]> {
+  const currentVideoId = extractVideoId(location.href)
   // 1. Scan inline <script> tags in the current DOM (works in MV3 isolated world).
   const scripts = Array.from(document.scripts)
   for (const script of scripts) {
     const text = script.textContent
     if (!text || !text.includes('captionTracks')) continue
-    const playerResponse = findPlayerResponseInText(text)
+    const playerResponse = findPlayerResponseInText(text) as
+      | {videoDetails?: {videoId?: string}}
+      | null
     if (playerResponse) {
+      const scriptVideoId = playerResponse.videoDetails?.videoId
+      if (currentVideoId && scriptVideoId && scriptVideoId !== currentVideoId) {
+        continue
+      }
       const tracks = extractCaptionTracksFromPlayerResponse(playerResponse)
       if (tracks.length > 0) return tracks
     }

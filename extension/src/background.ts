@@ -13,7 +13,6 @@ if (typeof chrome !== 'undefined' && chrome.webRequest?.onBeforeRequest) {
         if (!parsed.searchParams.get('pot')) return
         const videoId = parsed.searchParams.get('v') ?? ''
         timedTextUrlByTab.set(`${details.tabId}:${videoId}`, details.url)
-        timedTextUrlByTab.set(`${details.tabId}:`, details.url)
       } catch {
         // Ignore malformed URLs.
       }
@@ -67,9 +66,7 @@ chrome.runtime.onMessage.addListener(
         const tabId = _sender.tab?.id
         const url =
           tabId != null
-            ? (timedTextUrlByTab.get(`${tabId}:${message.videoId}`) ??
-              timedTextUrlByTab.get(`${tabId}:`) ??
-              null)
+            ? (timedTextUrlByTab.get(`${tabId}:${message.videoId}`) ?? null)
             : null
         sendResponse({ok: true, data: url})
         return false

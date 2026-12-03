@@ -64,6 +64,8 @@ pub struct DubBatchCueInput {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    #[serde(default)]
+    pub translated_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -162,7 +164,7 @@ struct ServerState {
     downloader: Arc<dyn MediaAudioDownloader + Send + Sync>,
     transcriber: Arc<dyn Transcriber + Send + Sync>,
     shutdown: Arc<AtomicBool>,
-    active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_requests: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
 }
 
 pub struct CompanionServer {
@@ -341,12 +343,18 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 struct ActiveRequestGuard<'a> {
     state: &'a ServerState,
     key: String,
+    flag: Arc<AtomicBool>,
 }
 
 impl Drop for ActiveRequestGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut map) = self.state.active_requests.lock() {
-            map.remove(&self.key);
+            if let Some(flags) = map.get_mut(&self.key) {
+                flags.retain(|existing| !Arc::ptr_eq(existing, &self.flag));
+                if flags.is_empty() {
+                    map.remove(&self.key);
+                }
+            }
         }
     }
 }
@@ -373,9 +381,11 @@ fn handle_cancel(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState)
     }
 
     let cancelled = if let Ok(map) = state.active_requests.lock() {
-        if let Some(flag) = map.get(&key) {
-            flag.store(true, Ordering::Relaxed);
-            true
+        if let Some(flags) = map.get(&key) {
+            for flag in flags {
+                flag.store(true, Ordering::Relaxed);
+            }
+            !flags.is_empty()
         } else {
             false
         }
@@ -473,42 +483,66 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         .unwrap_or_else(|| req.video_id.clone());
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = state.active_requests.lock() {
-        map.insert(cancel_key.clone(), cancel_flag.clone());
+        map.entry(cancel_key.clone())
+            .or_default()
+            .push(cancel_flag.clone());
     }
     let _guard = ActiveRequestGuard {
         state,
         key: cancel_key,
+        flag: cancel_flag.clone(),
     };
 
     let _watcher = spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());
 
-    let srt_entries: Vec<SrtEntry> = req
+    let mut translated_texts: Vec<Option<String>> = req
         .cues
         .iter()
-        .enumerate()
-        .map(|(i, c)| SrtEntry {
-            index: i + 1,
-            start_ms: c.start_ms,
-            end_ms: c.end_ms,
-            text: c.text.clone(),
+        .map(|c| {
+            c.translated_text
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
         })
         .collect();
 
-    let mut translated = Vec::with_capacity(srt_entries.len());
+    let to_translate: Vec<(usize, SrtEntry)> = req
+        .cues
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| translated_texts[*i].is_none())
+        .map(|(i, c)| {
+            (
+                i,
+                SrtEntry {
+                    index: i + 1,
+                    start_ms: c.start_ms,
+                    end_ms: c.end_ms,
+                    text: c.text.clone(),
+                },
+            )
+        })
+        .collect();
+
     let mut cancelled = false;
-    for chunk in srt_entries.chunks(30) {
+    for chunk in to_translate.chunks(30) {
         if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
+        let entries: Vec<SrtEntry> = chunk.iter().map(|(_, e)| e.clone()).collect();
         match translate_batch_with_retry(
             state.translator.as_ref(),
             &state.cfg,
-            chunk,
+            &entries,
             200,
             &cancel_flag,
         ) {
-            Ok(out) => translated.extend(out),
+            Ok(out) => {
+                for ((idx, _), tr) in chunk.iter().zip(out) {
+                    translated_texts[*idx] = Some(tr.text);
+                }
+            }
             Err((status, err)) => {
                 if status == "cancelled" {
                     log_companion_event("INFO", "/api/dub-batch", 200, started.elapsed().as_millis(), "cancelled=true");
@@ -532,9 +566,10 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
     }
 
     let mut active_tts_model = state.cfg.tts_model.clone();
-    let mut cues = Vec::with_capacity(translated.len());
+    let mut cues = Vec::with_capacity(translated_texts.len());
     if !cancelled {
-        for (input, tr) in req.cues.into_iter().zip(translated) {
+        for (input, tr_text) in req.cues.into_iter().zip(translated_texts) {
+            let tr_text = tr_text.unwrap_or_default();
             if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
@@ -544,7 +579,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
             let mut cue_error = None;
 
             if req.synthesize {
-                let clean_text = sanitize_tts_text(&tr.text);
+                let clean_text = sanitize_tts_text(&tr_text);
                 if !clean_text.is_empty() {
                     match synthesize_tts_with_fallback(
                         state.tts.as_ref(),
@@ -575,7 +610,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                 start_ms: input.start_ms,
                 end_ms: input.end_ms,
                 source_text: input.text,
-                translated_text: tr.text,
+                translated_text: tr_text,
                 audio_base64,
                 audio_mime,
                 error: cue_error,
@@ -619,6 +654,24 @@ fn write_transcribe_cancelled(
     write_json_response(stream, 200, "OK", &json);
 }
 
+fn is_valid_youtube_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    host == "youtube.com"
+        || (host.ends_with(".youtube.com") && !host.starts_with('.'))
+        || host == "youtu.be"
+}
+
 fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState) {
     let started = Instant::now();
     let req: TranscribeUrlRequest = match serde_json::from_slice(body_bytes) {
@@ -638,6 +691,17 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
             400,
             "Bad Request",
             r#"{"error":"url and video_id must not be empty"}"#,
+        );
+        return;
+    }
+
+    if !is_valid_youtube_url(&req.url) {
+        log_companion_event("ERROR", "/api/transcribe-url", 400, started.elapsed().as_millis(), "invalid_youtube_url");
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":"url must be a valid http(s) YouTube URL"}"#,
         );
         return;
     }
@@ -671,11 +735,14 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         .unwrap_or_else(|| req.video_id.clone());
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = state.active_requests.lock() {
-        map.insert(cancel_key.clone(), cancel_flag.clone());
+        map.entry(cancel_key.clone())
+            .or_default()
+            .push(cancel_flag.clone());
     }
     let _guard = ActiveRequestGuard {
         state,
         key: cancel_key,
+        flag: cancel_flag.clone(),
     };
 
     let _watcher = spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());

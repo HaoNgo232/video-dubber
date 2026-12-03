@@ -120,15 +120,61 @@ export function createVideoAudioDucker(
     mediaGraphCache.set(video, graph)
   }
 
-  const backend: AudioGainBackend = {
-    getCurrentTime: () => graph.ctx.currentTime,
-    setTargetAtTime: (target, startTime, timeConstant) => {
-      graph.gain.gain.setTargetAtTime(target, startTime, timeConstant)
-    },
-    resume: () => (graph.ctx.state === 'suspended' ? graph.ctx.resume() : Promise.resolve())
+  const {ctx, gain} = graph
+  let disposed = false
+
+  const cleanupActivationListeners = () => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', onUserActivation, true)
+      window.removeEventListener('keydown', onUserActivation, true)
+      window.removeEventListener('click', onUserActivation, true)
+    }
+    video.removeEventListener('play', onUserActivation)
   }
 
-  return new AudioDucker(backend, options)
+  const tryResume = (): Promise<void> => {
+    if (disposed || ctx.state !== 'suspended') {
+      if (ctx.state === 'running') cleanupActivationListeners()
+      return Promise.resolve()
+    }
+    return ctx
+      .resume()
+      .then(() => {
+        if (ctx.state === 'running') cleanupActivationListeners()
+      })
+      .catch(() => undefined)
+  }
+
+  const onUserActivation = () => {
+    void tryResume()
+  }
+
+  if (ctx.state === 'suspended') {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', onUserActivation, {capture: true, passive: true})
+      window.addEventListener('keydown', onUserActivation, {capture: true, passive: true})
+      window.addEventListener('click', onUserActivation, {capture: true, passive: true})
+    }
+    video.addEventListener('play', onUserActivation, {passive: true})
+    void tryResume()
+  }
+
+  const backend: AudioGainBackend = {
+    getCurrentTime: () => ctx.currentTime,
+    setTargetAtTime: (target, startTime, timeConstant) => {
+      gain.gain.setTargetAtTime(target, startTime, timeConstant)
+    },
+    resume: tryResume
+  }
+
+  const ducker = new AudioDucker(backend, options)
+  const originalDispose = ducker.dispose.bind(ducker)
+  ducker.dispose = () => {
+    disposed = true
+    cleanupActivationListeners()
+    originalDispose()
+  }
+  return ducker
 }
 
 export class AudioDucker {

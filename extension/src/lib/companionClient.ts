@@ -18,11 +18,15 @@ export interface HealthResponse {
   capabilities: CompanionCapabilities
 }
 
+export interface DubBatchCueInput extends SubtitleCue {
+  translated_text?: string
+}
+
 export interface DubBatchRequest {
   video_id: string
   request_id?: string
   target_lang: string
-  cues: SubtitleCue[]
+  cues: DubBatchCueInput[]
   synthesize: boolean
 }
 

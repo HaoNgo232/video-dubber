@@ -1,4 +1,9 @@
-import type {CancelRequest, DubBatchRequest, DubBatchResponse} from './companionClient'
+import type {
+  CancelRequest,
+  DubBatchCueInput,
+  DubBatchRequest,
+  DubBatchResponse
+} from './companionClient'
 import {computeAudioCacheKey, type OpfsAudioCache} from './opfsAudioCache'
 import type {SubtitleCue} from './sentenceSegmenter'
 import type {DisplayCue} from './subtitleSync'
@@ -57,8 +62,11 @@ export class DubbingScheduler {
   private readonly onCuesUpdated?: DubbingSchedulerOptions['onCuesUpdated']
   private readonly onError?: DubbingSchedulerOptions['onError']
 
+  private readonly instanceId = Math.random().toString(36).slice(2, 10)
   private epoch = 0
   private reqCounter = 0
+  private consecutiveErrors = 0
+  private nextRetryAtMs = 0
   private disposed = false
   private readonly inFlightTranslate = new Set<string>()
   private readonly inFlightSynth = new Set<string>()
@@ -150,14 +158,16 @@ export class DubbingScheduler {
 
     const tasks: Array<Promise<void>> = []
 
-    for (let i = 0; i < synthCandidates.length; i += this.maxBatchSize) {
-      const batch = synthCandidates.slice(i, i + this.maxBatchSize)
-      tasks.push(this.dispatchBatch(batch, true, runEpoch))
-    }
+    if (Date.now() >= this.nextRetryAtMs) {
+      for (let i = 0; i < synthCandidates.length; i += this.maxBatchSize) {
+        const batch = synthCandidates.slice(i, i + this.maxBatchSize)
+        tasks.push(this.dispatchBatch(batch, true, runEpoch))
+      }
 
-    for (let i = 0; i < translateCandidates.length; i += this.maxBatchSize) {
-      const batch = translateCandidates.slice(i, i + this.maxBatchSize)
-      tasks.push(this.dispatchBatch(batch, false, runEpoch))
+      for (let i = 0; i < translateCandidates.length; i += this.maxBatchSize) {
+        const batch = translateCandidates.slice(i, i + this.maxBatchSize)
+        tasks.push(this.dispatchBatch(batch, false, runEpoch))
+      }
     }
 
     if (tasks.length > 0) {
@@ -199,7 +209,7 @@ export class DubbingScheduler {
   ): Promise<void> {
     if (this.disposed || this.epoch !== runEpoch || batch.length === 0) return
 
-    const requestId = `${this.videoId}-${runEpoch}-${++this.reqCounter}`
+    const requestId = `${this.instanceId}-${this.videoId}-${runEpoch}-${++this.reqCounter}`
     const controller = new AbortController()
     this.activeRequests.set(requestId, controller)
 
@@ -208,13 +218,22 @@ export class DubbingScheduler {
       trackSet.add(cue.id)
     }
 
+    const requestCues: DubBatchCueInput[] = batch.map((cue) => {
+      if (!synthesize) return cue
+      const idx = this.cueIndexById.get(cue.id)
+      const state = idx !== undefined ? this.cueStates[idx] : undefined
+      return state?.translated_text
+        ? {...cue, translated_text: state.translated_text}
+        : cue
+    })
+
     try {
       const response = await this.dubBatch(
         {
           video_id: this.videoId,
           request_id: requestId,
           target_lang: this.targetLang,
-          cues: batch,
+          cues: requestCues,
           synthesize
         },
         controller.signal
@@ -223,6 +242,9 @@ export class DubbingScheduler {
       if (this.disposed || this.epoch !== runEpoch || response.cancelled) {
         return
       }
+
+      this.consecutiveErrors = 0
+      this.nextRetryAtMs = 0
 
       if (response.active_tts_model) {
         this.activeTtsModel = response.active_tts_model
@@ -253,7 +275,11 @@ export class DubbingScheduler {
           if (this.cache && state.translated_text && state.ttsModel) {
             const key = await computeAudioCacheKey(state.translated_text, state.ttsModel)
             if (this.disposed || this.epoch !== runEpoch) return
-            await this.cache.set(key, bytes, mime)
+            try {
+              await this.cache.set(key, bytes, mime)
+            } catch {
+              // Ignore OPFS write failures so audio playback and onCuesUpdated are not blocked.
+            }
           }
         }
       }
@@ -265,6 +291,9 @@ export class DubbingScheduler {
       if (this.disposed || this.epoch !== runEpoch || controller.signal.aborted) {
         return
       }
+      this.consecutiveErrors++
+      const backoffMs = Math.min(30_000, 1_000 * Math.pow(2, this.consecutiveErrors - 1))
+      this.nextRetryAtMs = Date.now() + backoffMs
       this.onError?.(err)
     } finally {
       this.activeRequests.delete(requestId)

@@ -10,6 +10,7 @@ interface SubtitleOverlayProps {
   dubbingEnabled?: boolean
   onCycleMode: () => void
   onToggleDubbing?: () => void
+  onRetry?: () => void
 }
 
 const MODE_LABELS: Record<OverlayMode, string> = {
@@ -25,7 +26,8 @@ export function SubtitleOverlay({
   ducked = false,
   dubbingEnabled = true,
   onCycleMode,
-  onToggleDubbing
+  onToggleDubbing,
+  onRetry
 }: SubtitleOverlayProps) {
   const [ytControls, setYtControls] = useState<HTMLElement | null>(() =>
     document.querySelector<HTMLElement>('.ytp-right-controls')
@@ -110,9 +112,21 @@ export function SubtitleOverlay({
             {MODE_LABELS[mode]}
           </button>
           {statusText ? <span className="vd-status-pill">{statusText}</span> : null}
+          {onRetry ? (
+            <button type="button" className="vd-mode-pill" onClick={onRetry} title="Retry connection">
+              Retry
+            </button>
+          ) : null}
         </div>
       ) : statusText && dubbingEnabled ? (
-        <div className="vd-status-toast">{statusText}</div>
+        <div className="vd-status-toast">
+          {statusText}
+          {onRetry ? (
+            <button type="button" className="vd-mode-pill" onClick={onRetry} title="Retry connection">
+              Retry
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       {dubbingEnabled && mode !== 'hidden' && cue ? (

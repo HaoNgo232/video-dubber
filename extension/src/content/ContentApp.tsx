@@ -32,6 +32,7 @@ export default function ContentApp() {
   const [cues, setCues] = useState<ScheduledCue[]>([])
   const [activeCue, setActiveCue] = useState<ScheduledCue | null>(null)
   const [statusText, setStatusText] = useState<string | null>(null)
+  const [isOffline, setIsOffline] = useState(false)
   const [isDucked, setIsDucked] = useState(false)
 
   const loadedVideoIdRef = useRef<string | null>(null)
@@ -125,6 +126,7 @@ export default function ContentApp() {
       }
 
       setStatusText('Loading captions…')
+      setIsOffline(false)
       try {
         const extracted = await fetchSegmentedCuesForVideo('en')
         if (runIdRef.current !== currentRun) return
@@ -147,6 +149,7 @@ export default function ContentApp() {
 
           if (!transcribeResult || !transcribeResult.ok) {
             setStatusText(transcribeResult?.error ?? 'Transcription failed: Companion offline')
+            setIsOffline(true)
             return
           }
 
@@ -201,6 +204,7 @@ export default function ContentApp() {
           onError: () => {
             if (runIdRef.current === currentRun) {
               setStatusText('Companion offline')
+              setIsOffline(true)
             }
           }
         })
@@ -371,6 +375,13 @@ export default function ContentApp() {
     void saveSettings({dubbingEnabled: updated})
   }
 
+  const handleRetry = () => {
+    const videoId = loadedVideoIdRef.current ?? extractVideoId(location.href)
+    if (videoId) {
+      void loadVideoCaptions(videoId, settingsRef.current)
+    }
+  }
+
   if (!extractVideoId(location.href)) {
     return null
   }
@@ -384,6 +395,7 @@ export default function ContentApp() {
       dubbingEnabled={settings.dubbingEnabled}
       onCycleMode={handleCycleMode}
       onToggleDubbing={handleToggleDubbing}
+      onRetry={isOffline ? handleRetry : undefined}
     />
   )
 }

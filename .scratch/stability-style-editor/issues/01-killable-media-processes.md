@@ -4,8 +4,8 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done (`feat/t01-killable-media`)
 
-- [ ] FFmpeg, Whisper (`whisper-cli` / `faster-whisper`), and yt-dlp invocations each enforce the spec deadline (30 min) and kill the child on expiry
-- [ ] Kill path verified by a regression test that spawns a hanging child and asserts the call returns with an error
-- [ ] `cargo clippy --all-targets -- -D warnings && cargo test` green
+- [x] FFmpeg, Whisper (`whisper-cli` / `faster-whisper`), and yt-dlp invocations each enforce the spec deadline (30 min) and kill the child on expiry
+- [x] Kill path verified by a regression test that spawns a hanging child and asserts the call returns with an error
+- [x] `cargo clippy --all-targets -- -D warnings && cargo test` green

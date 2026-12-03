@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-03T04:50:58.497Z",
+  "timestamp": "2026-12-03T04:59:49.056Z",
   "videoUrl": "https://www.youtube.com/watch?v=UF8uR6Z6KLc",
   "captionSource": "transcribe-url-fallback",
   "extractedCuesCount": 1,
@@ -8,13 +8,13 @@
     "text": "Live YouTube smoke fallback cue."
   },
   "telemetry": {
-    "videoCurrentTimeSec": 3.566686,
+    "videoCurrentTimeSec": 2.201851,
     "videoPaused": false,
     "videoPlaybackRate": 1,
     "duckedAttr": "true",
     "modeAttr": "bilingual",
-    "translatedText": null,
-    "sourceText": null
+    "translatedText": "[VI] Live YouTube smoke fallback cue.",
+    "sourceText": "Live YouTube smoke fallback cue."
   },
   "screenshots": {
     "overlay": "D:\\Projects\\video-dubber\\extension\\e2e\\artifacts\\youtube-overlay.png",

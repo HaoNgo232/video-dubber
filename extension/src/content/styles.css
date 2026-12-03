@@ -26,6 +26,7 @@
   opacity: 1;
 }
 
+.vd-dub-pill,
 .vd-mode-pill,
 .vd-status-pill {
   border: 1px solid rgba(255, 255, 255, 0.22);
@@ -38,12 +39,18 @@
   backdrop-filter: blur(6px);
 }
 
+.vd-dub-pill,
 .vd-mode-pill {
   cursor: pointer;
 }
 
+.vd-dub-pill:hover,
 .vd-mode-pill:hover {
   background: rgba(34, 42, 56, 0.92);
+}
+
+.vd-dub-pill.is-active {
+  border-color: rgba(88, 196, 132, 0.55);
 }
 
 .vd-subtitle-box {

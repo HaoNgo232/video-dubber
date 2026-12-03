@@ -253,6 +253,8 @@ test.describe('Real YouTube Smoke Test', () => {
 
       const extractedCuesCount = smokeServer.batches.reduce((acc, b) => acc + b.cues.length, 0)
       expect(extractedCuesCount).toBeGreaterThan(0)
+      expect(telemetry.translatedText).toBeTruthy()
+      expect(telemetry.sourceText).toBeTruthy()
       expect(uncaughtErrors).toEqual([])
 
       const telemetryReport = {

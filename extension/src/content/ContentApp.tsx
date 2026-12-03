@@ -38,8 +38,10 @@ export default function ContentApp() {
   const schedulerRef = useRef<DubbingScheduler | null>(null)
   const playerRef = useRef<DubbedAudioPlayer | null>(null)
   const cuesRef = useRef<ScheduledCue[]>([])
+  const settingsRef = useRef<ExtensionSettings>(settings)
 
   cuesRef.current = cues
+  settingsRef.current = settings
 
   useEffect(() => {
     cacheRef.current = createBrowserAudioCache()
@@ -53,6 +55,32 @@ export default function ContentApp() {
     schedulerRef.current = null
     playerRef.current?.handleSeek()
   }, [])
+
+  const syncPlaybackState = useCallback(
+    (
+      video: HTMLVideoElement | null,
+      cuesList: ScheduledCue[],
+      currentMs: number,
+      dubbingEnabled: boolean
+    ): ScheduledCue | null => {
+      if (!video) {
+        setActiveCue(null)
+        return null
+      }
+      const active = findActiveCue(cuesList, currentMs)
+      setActiveCue(active)
+      playerRef.current?.sync({
+        cue: active,
+        videoTimeMs: currentMs,
+        videoPaused: video.paused,
+        videoPlaybackRate: video.playbackRate,
+        enabled: dubbingEnabled
+      })
+      setIsDucked(playerRef.current?.isDucked() ?? false)
+      return active
+    },
+    []
+  )
 
   const loadVideoCaptions = useCallback(
     async (videoId: string, activeSettings: ExtensionSettings) => {
@@ -136,16 +164,7 @@ export default function ContentApp() {
             const video = getYouTubeVideoElement()
             if (video) {
               const currentMs = Math.round(video.currentTime * 1000)
-              const active = findActiveCue(updated, currentMs)
-              setActiveCue(active)
-              playerRef.current?.sync({
-                cue: active,
-                videoTimeMs: currentMs,
-                videoPaused: video.paused,
-                videoPlaybackRate: video.playbackRate,
-                enabled: activeSettings.dubbingEnabled
-              })
-              setIsDucked(playerRef.current?.isDucked() ?? false)
+              syncPlaybackState(video, updated, currentMs, activeSettings.dubbingEnabled)
             }
           },
           onError: () => {
@@ -168,7 +187,7 @@ export default function ContentApp() {
         }
       }
     },
-    [disposeScheduler]
+    [disposeScheduler, syncPlaybackState]
   )
 
   useEffect(() => {
@@ -184,7 +203,7 @@ export default function ContentApp() {
       }
       if (loadedVideoIdRef.current !== videoId) {
         loadedVideoIdRef.current = videoId
-        void loadVideoCaptions(videoId, settings)
+        void loadVideoCaptions(videoId, settingsRef.current)
       }
     }
 
@@ -201,7 +220,7 @@ export default function ContentApp() {
       window.removeEventListener('yt-navigate-finish', onNavigate)
       window.removeEventListener('popstate', onNavigate)
     }
-  }, [disposeScheduler, loadVideoCaptions, settings])
+  }, [disposeScheduler, loadVideoCaptions])
 
   useEffect(() => {
     const videoId = extractVideoId(location.href)
@@ -213,7 +232,7 @@ export default function ContentApp() {
       return
     }
     if (loadedVideoIdRef.current === videoId && cues.length === 0) {
-      void loadVideoCaptions(videoId, settings)
+      void loadVideoCaptions(videoId, settingsRef.current)
     }
   }, [
     settings.dubbingEnabled,
@@ -221,8 +240,7 @@ export default function ContentApp() {
     settings.targetLang,
     cues.length,
     disposeScheduler,
-    loadVideoCaptions,
-    settings
+    loadVideoCaptions
   ])
 
   useEffect(() => {
@@ -238,16 +256,7 @@ export default function ContentApp() {
 
     const syncToVideo = () => {
       const currentMs = Math.round(video.currentTime * 1000)
-      const active = findActiveCue(cuesRef.current, currentMs)
-      setActiveCue(active)
-      player.sync({
-        cue: active,
-        videoTimeMs: currentMs,
-        videoPaused: video.paused,
-        videoPlaybackRate: video.playbackRate,
-        enabled: settings.dubbingEnabled
-      })
-      setIsDucked(player.isDucked())
+      syncPlaybackState(video, cuesRef.current, currentMs, settings.dubbingEnabled)
       if (settings.dubbingEnabled) {
         void schedulerRef.current?.updatePlayhead(currentMs)
       }
@@ -256,19 +265,10 @@ export default function ContentApp() {
     const onSeeked = () => {
       const currentMs = Math.round(video.currentTime * 1000)
       player.handleSeek()
-      const active = findActiveCue(cuesRef.current, currentMs)
-      setActiveCue(active)
       if (settings.dubbingEnabled) {
         void schedulerRef.current?.seek(currentMs)
       }
-      player.sync({
-        cue: active,
-        videoTimeMs: currentMs,
-        videoPaused: video.paused,
-        videoPlaybackRate: video.playbackRate,
-        enabled: settings.dubbingEnabled
-      })
-      setIsDucked(player.isDucked())
+      syncPlaybackState(video, cuesRef.current, currentMs, settings.dubbingEnabled)
     }
 
     syncToVideo()
@@ -289,7 +289,7 @@ export default function ContentApp() {
         playerRef.current = null
       }
     }
-  }, [settings.dubbingEnabled])
+  }, [settings.dubbingEnabled, syncPlaybackState])
 
   const handleCycleMode = () => {
     const updated = nextMode(settings.overlayMode)
@@ -297,17 +297,25 @@ export default function ContentApp() {
     void saveSettings({overlayMode: updated})
   }
 
-  if (!extractVideoId(location.href) || !settings.dubbingEnabled) {
+  const handleToggleDubbing = () => {
+    const updated = !settings.dubbingEnabled
+    setSettings((prev) => ({...prev, dubbingEnabled: updated}))
+    void saveSettings({dubbingEnabled: updated})
+  }
+
+  if (!extractVideoId(location.href)) {
     return null
   }
 
   return (
     <SubtitleOverlay
-      cue={activeCue}
+      cue={settings.dubbingEnabled ? activeCue : null}
       mode={settings.overlayMode}
       statusText={statusText}
       ducked={isDucked}
+      dubbingEnabled={settings.dubbingEnabled}
       onCycleMode={handleCycleMode}
+      onToggleDubbing={handleToggleDubbing}
     />
   )
 }

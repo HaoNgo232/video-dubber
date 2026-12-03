@@ -102,6 +102,19 @@ try {
         throw "GET $HealthUrl did not return status=ok within 10s"
     }
     Add-Result "Tier 3" "Binary --serve /health" $true "Port $TestPort responded ok (v$($Health.version))"
+
+    $DubBatchUrl = "http://127.0.0.1:$TestPort/api/dub-batch"
+    $DubBatchBody = '{"video_id":"verify-all","target_lang":"vi","synthesize":false,"cues":[]}'
+    try {
+        Invoke-RestMethod -Uri $DubBatchUrl -Method Post -ContentType "application/json" -Body $DubBatchBody -TimeoutSec 5 | Out-Null
+        throw "Expected 400 Bad Request for empty cues"
+    } catch {
+        $Resp = $_.Exception.Response
+        if (-not $Resp -or [int]$Resp.StatusCode -ne 400) {
+            throw "POST $DubBatchUrl returned unexpected error: $($_.Exception.Message)"
+        }
+    }
+    Add-Result "Tier 3" "Binary --serve /api/dub-batch" $true "Validated JSON error handling (400 on empty cues)"
 } finally {
     if ($Proc -and -not $Proc.HasExited) {
         Stop-Process -Id $Proc.Id -Force

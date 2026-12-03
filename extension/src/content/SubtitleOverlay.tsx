@@ -5,7 +5,9 @@ interface SubtitleOverlayProps {
   mode: OverlayMode
   statusText: string | null
   ducked?: boolean
+  dubbingEnabled?: boolean
   onCycleMode: () => void
+  onToggleDubbing?: () => void
 }
 
 const MODE_LABELS: Record<OverlayMode, string> = {
@@ -19,15 +21,29 @@ export function SubtitleOverlay({
   mode,
   statusText,
   ducked = false,
-  onCycleMode
+  dubbingEnabled = true,
+  onCycleMode,
+  onToggleDubbing
 }: SubtitleOverlayProps) {
   return (
     <div
       className="vd-overlay-root"
       data-vd-mode={mode}
       data-vd-ducked={ducked ? 'true' : 'false'}
+      data-vd-enabled={dubbingEnabled ? 'true' : 'false'}
     >
       <div className="vd-toolbar">
+        {onToggleDubbing ? (
+          <button
+            type="button"
+            className={`vd-dub-pill${dubbingEnabled ? ' is-active' : ''}`}
+            onClick={onToggleDubbing}
+            aria-pressed={dubbingEnabled}
+            title="Toggle Vietnamese dubbing"
+          >
+            {dubbingEnabled ? 'Dubbing: On' : 'Dubbing: Off'}
+          </button>
+        ) : null}
         <button
           type="button"
           className="vd-mode-pill"
@@ -39,7 +55,7 @@ export function SubtitleOverlay({
         {statusText ? <span className="vd-status-pill">{statusText}</span> : null}
       </div>
 
-      {mode !== 'hidden' && cue ? (
+      {dubbingEnabled && mode !== 'hidden' && cue ? (
         <div className="vd-subtitle-box" role="region" aria-label="Dubbed subtitles">
           {cue.translated_text ? (
             <div className="vd-line-translated">{cue.translated_text}</div>

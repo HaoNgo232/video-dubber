@@ -42,6 +42,21 @@ fn serve_flag_starts_companion_server_and_responds_to_health() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    let mut dub_batch_response = String::new();
+    if let Ok(mut stream) = TcpStream::connect(&addr) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let body = r#"{"video_id":"lifecycle-test","target_lang":"vi","synthesize":false,"cues":[]}"#;
+        let req = format!(
+            "POST /api/dub-batch HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr,
+            body.len(),
+            body
+        );
+        if stream.write_all(req.as_bytes()).is_ok() {
+            let _ = stream.read_to_string(&mut dub_batch_response);
+        }
+    }
+
     let _ = child.kill();
     let _ = child.wait();
 
@@ -54,5 +69,11 @@ fn serve_flag_starts_companion_server_and_responds_to_health() {
         response_body.contains("capabilities"),
         "Expected /health payload to include capabilities, got: {}",
         response_body
+    );
+    assert!(
+        dub_batch_response.contains("400 Bad Request")
+            && dub_batch_response.contains(r#""error":"cues must not be empty""#),
+        "Expected /api/dub-batch empty-cues validation JSON response, got: {}",
+        dub_batch_response
     );
 }

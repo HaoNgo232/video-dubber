@@ -214,6 +214,10 @@ impl CompanionServer {
     }
 
     pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
@@ -223,10 +227,7 @@ impl CompanionServer {
 
 impl Drop for CompanionServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.accept_thread.take() {
-            let _ = handle.join();
-        }
+        self.shutdown_inner();
     }
 }
 
@@ -359,14 +360,31 @@ fn handle_cancel(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState)
     write_json_response(stream, 200, "OK", &json);
 }
 
+struct WatcherGuard {
+    done: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn spawn_disconnect_watcher(
     stream: &TcpStream,
     cancel_flag: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
-) -> (Arc<AtomicBool>, Option<JoinHandle<()>>) {
+) -> WatcherGuard {
     let watcher_done = Arc::new(AtomicBool::new(false));
     let Ok(peer_stream) = stream.try_clone() else {
-        return (watcher_done, None);
+        return WatcherGuard {
+            done: watcher_done,
+            handle: None,
+        };
     };
     let _ = peer_stream.set_read_timeout(Some(Duration::from_millis(25)));
     let done_clone = watcher_done.clone();
@@ -397,7 +415,10 @@ fn spawn_disconnect_watcher(
             }
         }
     });
-    (watcher_done, Some(handle))
+    WatcherGuard {
+        done: watcher_done,
+        handle: Some(handle),
+    }
 }
 
 fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState) {
@@ -429,8 +450,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         key: cancel_key,
     };
 
-    let (watcher_done, watcher_handle) =
-        spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());
+    let _watcher = spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());
 
     let srt_entries: Vec<SrtEntry> = req
         .cues
@@ -460,10 +480,6 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         ) {
             Ok(out) => translated.extend(out),
             Err((status, err)) => {
-                watcher_done.store(true, Ordering::Relaxed);
-                if let Some(h) = watcher_handle {
-                    let _ = h.join();
-                }
                 if status == "cancelled" {
                     let resp = DubBatchResponse {
                         video_id: req.video_id,
@@ -535,10 +551,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         }
     }
 
-    watcher_done.store(true, Ordering::Relaxed);
-    if let Some(h) = watcher_handle {
-        let _ = h.join();
-    }
+    drop(_watcher);
 
     let resp = DubBatchResponse {
         video_id: req.video_id,
@@ -620,8 +633,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         key: cancel_key,
     };
 
-    let (watcher_done, watcher_handle) =
-        spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());
+    let _watcher = spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());
 
     static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -631,10 +643,6 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         seq
     ));
     if let Err(e) = fs::create_dir_all(&work_dir) {
-        watcher_done.store(true, Ordering::Relaxed);
-        if let Some(h) = watcher_handle {
-            let _ = h.join();
-        }
         let err_json = serde_json::json!({ "error": format!("Failed to create temp dir: {}", e) }).to_string();
         write_json_response(stream, 500, "Internal Server Error", &err_json);
         return;
@@ -653,10 +661,6 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
     {
         Ok(p) => p,
         Err(err) => {
-            watcher_done.store(true, Ordering::Relaxed);
-            if let Some(h) = watcher_handle {
-                let _ = h.join();
-            }
             if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
                 write_transcribe_cancelled(stream, req.video_id, req.language);
                 return;
@@ -668,10 +672,6 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
     };
 
     if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
-        watcher_done.store(true, Ordering::Relaxed);
-        if let Some(h) = watcher_handle {
-            let _ = h.join();
-        }
         write_transcribe_cancelled(stream, req.video_id, req.language);
         return;
     }
@@ -682,10 +682,6 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
     {
         Ok(e) => e,
         Err(err) => {
-            watcher_done.store(true, Ordering::Relaxed);
-            if let Some(h) = watcher_handle {
-                let _ = h.join();
-            }
             if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
                 write_transcribe_cancelled(stream, req.video_id, req.language);
                 return;
@@ -696,10 +692,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         }
     };
 
-    watcher_done.store(true, Ordering::Relaxed);
-    if let Some(h) = watcher_handle {
-        let _ = h.join();
-    }
+    drop(_watcher);
 
     if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
         write_transcribe_cancelled(stream, req.video_id, req.language);
@@ -766,37 +759,47 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-fn write_empty_response(stream: &mut TcpStream, status: u16, reason: &str) {
+const CORS_HEADERS: &str = "\
+Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+Access-Control-Max-Age: 86400\r\n";
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) {
+    let ct_header = content_type
+        .map(|ct| format!("Content-Type: {}\r\n", ct))
+        .unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 {} {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
-         Access-Control-Max-Age: 86400\r\n\
-         Content-Length: 0\r\n\
-         Connection: close\r\n\r\n",
-        status, reason
+        "HTTP/1.1 {} {}\r\n{}{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        reason,
+        ct_header,
+        CORS_HEADERS,
+        body.len()
     );
     let _ = stream.write_all(header.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
     let _ = stream.flush();
 }
 
+fn write_empty_response(stream: &mut TcpStream, status: u16, reason: &str) {
+    write_http_response(stream, status, reason, None, &[]);
+}
+
 fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, json_body: &str) {
-    let bytes = json_body.as_bytes();
-    let header = format!(
-        "HTTP/1.1 {} {}\r\n\
-         Content-Type: application/json; charset=utf-8\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
-         Access-Control-Max-Age: 86400\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+    write_http_response(
+        stream,
         status,
         reason,
-        bytes.len()
+        Some("application/json; charset=utf-8"),
+        json_body.as_bytes(),
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(bytes);
-    let _ = stream.flush();
 }

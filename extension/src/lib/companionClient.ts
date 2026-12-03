@@ -1,6 +1,12 @@
 import type {SubtitleCue} from './sentenceSegmenter'
 
 export const DEFAULT_COMPANION_PORT = 17890
+export const HEALTH_TIMEOUT_MS = 10_000
+export const LONG_REQUEST_TIMEOUT_MS = 10 * 60_000
+
+export interface RequestDeadline {
+  timeoutMs?: number
+}
 
 export interface CompanionCapabilities {
   translate: boolean
@@ -77,11 +83,34 @@ export class CompanionClient {
     this.fetchImpl = fetchImpl ?? ((...args) => globalThis.fetch(...args))
   }
 
-  async health(signal?: AbortSignal): Promise<HealthResponse> {
-    const res = await this.fetchImpl(`${this.baseUrl}/health`, {
-      method: 'GET',
-      signal
-    })
+  // Every fetch gets its own AbortController deadline so a dead server fails
+  // fast instead of hanging. A caller signal still aborts early and wins.
+  private async fetchWithDeadline(
+    path: string,
+    init: RequestInit,
+    callerSignal: AbortSignal | undefined,
+    timeoutMs: number
+  ): Promise<Response> {
+    callerSignal?.throwIfAborted()
+    const controller = new AbortController()
+    const onCallerAbort = () => controller.abort(callerSignal?.reason)
+    callerSignal?.addEventListener('abort', onCallerAbort, {once: true})
+    const timer = setTimeout(() => controller.abort(new Error('Request timed out')), timeoutMs)
+    try {
+      return await this.fetchImpl(`${this.baseUrl}${path}`, {...init, signal: controller.signal})
+    } finally {
+      clearTimeout(timer)
+      callerSignal?.removeEventListener('abort', onCallerAbort)
+    }
+  }
+
+  async health(signal?: AbortSignal, deadline?: RequestDeadline): Promise<HealthResponse> {
+    const res = await this.fetchWithDeadline(
+      '/health',
+      {method: 'GET'},
+      signal,
+      deadline?.timeoutMs ?? HEALTH_TIMEOUT_MS
+    )
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       throw new Error(`Companion /health failed (${res.status}): ${body}`)
@@ -91,14 +120,19 @@ export class CompanionClient {
 
   async dubBatch(
     request: DubBatchRequest,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    deadline?: RequestDeadline
   ): Promise<DubBatchResponse> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/dub-batch`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(request),
-      signal
-    })
+    const res = await this.fetchWithDeadline(
+      '/api/dub-batch',
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(request)
+      },
+      signal,
+      deadline?.timeoutMs ?? LONG_REQUEST_TIMEOUT_MS
+    )
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       throw new Error(`Companion /api/dub-batch failed (${res.status}): ${body}`)
@@ -107,23 +141,33 @@ export class CompanionClient {
   }
 
   async cancel(request: CancelRequest): Promise<void> {
-    await this.fetchImpl(`${this.baseUrl}/api/cancel`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(request)
-    }).catch(() => undefined)
+    await this.fetchWithDeadline(
+      '/api/cancel',
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(request)
+      },
+      undefined,
+      HEALTH_TIMEOUT_MS
+    ).catch(() => undefined)
   }
 
   async transcribeUrl(
     request: TranscribeUrlRequest,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    deadline?: RequestDeadline
   ): Promise<TranscribeUrlResponse> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/transcribe-url`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(request),
-      signal
-    })
+    const res = await this.fetchWithDeadline(
+      '/api/transcribe-url',
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(request)
+      },
+      signal,
+      deadline?.timeoutMs ?? LONG_REQUEST_TIMEOUT_MS
+    )
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       let detail = body

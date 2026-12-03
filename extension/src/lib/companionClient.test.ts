@@ -74,6 +74,38 @@ describe('CompanionClient', () => {
     expect(res.cues[0].translated_text).toBe('Xin chào thế giới.')
   })
 
+  it('rejects on deadline when fetch never resolves', async () => {
+    const mockFetch = vi.fn(
+      (_url: string, init?: {signal?: AbortSignal}) =>
+        new Promise((_, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        })
+    )
+
+    const client = new CompanionClient(17890, mockFetch as unknown as typeof fetch)
+    await expect(client.health(undefined, {timeoutMs: 20})).rejects.toThrow()
+    expect(mockFetch).toHaveBeenCalledOnce()
+  })
+
+  it('propagates caller abort without waiting for the deadline', async () => {
+    const controller = new AbortController()
+    const mockFetch = vi.fn(
+      (_url: string, init?: {signal?: AbortSignal}) =>
+        new Promise((_, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(controller.signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          })
+        })
+    )
+
+    const client = new CompanionClient(17890, mockFetch as unknown as typeof fetch)
+    const pending = client.health(controller.signal, {timeoutMs: 60_000})
+    controller.abort(new Error('user cancel'))
+    await expect(pending).rejects.toThrow('user cancel')
+  })
+
   it('throws descriptive error when server returns non-OK status', async () => {
     const mockFetch = vi.fn().mockResolvedValue({
       ok: false,

@@ -4,9 +4,9 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done (branch `feat/t05-fetch-deadlines`, commit d76b6a3)
 
-- [ ] Every Companion fetch has an AbortController deadline (health 10s, dub-batch/transcribe 10 min)
-- [ ] Timeout surfaces as offline status in popup and overlay with retry affordance
-- [ ] Unit test with a never-resolving fetch asserts the call rejects on deadline
-- [ ] `npm test` green in `extension/`
+- [x] Every Companion fetch has an AbortController deadline (health 10s, dub-batch/transcribe 10 min)
+- [x] Timeout surfaces as offline status in popup and overlay with retry affordance
+- [x] Unit test with a never-resolving fetch asserts the call rejects on deadline
+- [x] `npm test` green in `extension/`

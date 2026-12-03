@@ -58,6 +58,11 @@ chrome.runtime.onMessage.addListener(
           await client.cancel(message.payload)
           return null
         })
+      case 'PUSH_STYLE':
+        return handleCompanionMessage(message.port, sendResponse, async (client) => {
+          await client.pushStyle(message.payload)
+          return null
+        })
       case 'TRANSCRIBE_URL':
         return handleCompanionMessage(message.port, sendResponse, (client) =>
           client.transcribeUrl(message.payload)

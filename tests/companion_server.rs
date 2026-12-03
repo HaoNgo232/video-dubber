@@ -14,6 +14,7 @@ use video_dubber::seams::{
 };
 use video_dubber::server::{CompanionServer, DEFAULT_COMPANION_PORT};
 use video_dubber::srt::SrtEntry;
+use video_dubber::store::SettingsStore;
 
 struct MockTranslator {
     calls: AtomicUsize,
@@ -847,6 +848,86 @@ fn transcribe_url_cancels_in_flight_download_via_cancel_endpoint() {
     assert_eq!(transcriber.calls.load(Ordering::SeqCst), 0);
 
     server.shutdown();
+}
+
+#[test]
+fn style_endpoint_round_trips_and_persists_to_settings_store() {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let db = std::env::temp_dir().join(format!(
+        "video_dubber_style_{}_{}.db",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
+    }
+
+    let server = CompanionServer::bind_with_deps_and_db(
+        "127.0.0.1:0",
+        test_config(),
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+        Arc::new(MockDownloader::new(true)),
+        Arc::new(MockTranscriber::new(true)),
+        db.clone(),
+    )
+    .expect("server bind");
+    let base_url = format!("http://{}", server.addr());
+    let client = Client::new();
+
+    let defaults: Value = client
+        .get(format!("{}/api/style", base_url))
+        .send()
+        .expect("GET /api/style")
+        .json()
+        .expect("JSON");
+    assert_eq!(defaults["fontSizePx"], 18);
+    assert_eq!(defaults["maxCharsPerCue"], 42);
+    assert_eq!(defaults["maxLines"], 2);
+    assert_eq!(defaults["textColor"], "#ffffff");
+    assert_eq!(defaults["backgroundColor"], "#000000");
+    assert_eq!(defaults["position"], "bottom");
+
+    let posted = serde_json::json!({
+        "fontSizePx": 24,
+        "maxCharsPerCue": 30,
+        "maxLines": 3,
+        "textColor": "#112233",
+        "backgroundColor": "#445566",
+        "position": "top"
+    });
+    let resp = client
+        .post(format!("{}/api/style", base_url))
+        .json(&posted)
+        .send()
+        .expect("POST /api/style");
+    assert_eq!(resp.status().as_u16(), 200);
+    let echoed: Value = resp.json().expect("JSON");
+    assert_eq!(echoed, posted);
+
+    let reloaded: Value = client
+        .get(format!("{}/api/style", base_url))
+        .send()
+        .expect("GET /api/style after POST")
+        .json()
+        .expect("JSON");
+    assert_eq!(reloaded, posted);
+
+    let saved = SettingsStore::open(&db)
+        .expect("reopen settings store")
+        .load_style()
+        .expect("load persisted style");
+    assert_eq!(saved.font_size_px, 24);
+    assert_eq!(saved.max_chars_per_cue, 30);
+    assert_eq!(saved.max_lines, 3);
+    assert_eq!(saved.text_color, "#112233");
+    assert_eq!(saved.background_color, "#445566");
+    assert_eq!(saved.position, "top");
+
+    server.shutdown();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
+    }
 }
 
 #[test]

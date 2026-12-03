@@ -11,7 +11,7 @@ use video_dubber::seams::{
     check_preflight_api_key, AppConfig, CourseEvent, LessonItem, LessonStage,
 };
 use video_dubber::server::CompanionServer;
-use video_dubber::store::{default_db_path, SettingsStore};
+use video_dubber::store::{default_db_path, load_style_or_default, SettingsStore};
 use video_dubber::whisper_installer::install_local_whisper;
 use slint::{CloseRequestResponse, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -360,7 +360,9 @@ fn main() {
         let tts = HttpTtsEngine::new().expect("HTTP TTS init");
         let audio = FfmpegAudioProcessor;
         let transcriber = HybridTranscriber::new().expect("HTTP transcriber init");
-        let engine = DubEngine::new(&translator, &tts, &audio).with_transcriber(&transcriber);
+        let engine = DubEngine::new(&translator, &tts, &audio)
+            .with_transcriber(&transcriber)
+            .with_subtitle_style(load_style_or_default());
         let code = run_cli_with_engine(&args, &engine);
         std::process::exit(code);
     }
@@ -982,7 +984,9 @@ fn main() {
                     let tts = HttpTtsEngine::new().expect("HTTP TTS init");
                     let audio = FfmpegAudioProcessor;
                     let transcriber = HybridTranscriber::new().expect("HTTP transcriber init");
-                    let engine = DubEngine::new(&translator, &tts, &audio).with_transcriber(&transcriber);
+                    let engine = DubEngine::new(&translator, &tts, &audio)
+                        .with_transcriber(&transcriber)
+                        .with_subtitle_style(load_style_or_default());
 
                     let selected: Vec<(usize, LessonItem)> = {
                         let ls = lessons_state_bg.lock().unwrap();

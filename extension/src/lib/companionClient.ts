@@ -1,4 +1,5 @@
 import type {SubtitleCue} from './sentenceSegmenter'
+import type {SubtitleStyle} from './subtitleStyle'
 
 export const DEFAULT_COMPANION_PORT = 17890
 export const HEALTH_TIMEOUT_MS = 10_000
@@ -147,6 +148,20 @@ export class CompanionClient {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(request)
+      },
+      undefined,
+      HEALTH_TIMEOUT_MS
+    ).catch(() => undefined)
+  }
+
+  // Best-effort: desktop may be offline; the extension style stays authoritative.
+  async pushStyle(style: SubtitleStyle): Promise<void> {
+    await this.fetchWithDeadline(
+      '/api/style',
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(style)
       },
       undefined,
       HEALTH_TIMEOUT_MS

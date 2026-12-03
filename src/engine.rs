@@ -2,7 +2,10 @@ use crate::seams::{
     AppConfig, AudioProcessor, CourseEvent, LessonItem, LessonResult, LessonStage,
     NoopTranscriber, Transcriber, Translator, TtsEngine,
 };
-use crate::srt::{is_valid_srt_artifact, parse_srt_file, write_srt_file, SrtEntry};
+use crate::srt::{
+    is_valid_srt_artifact, parse_srt_file, wrap_entries_with_style, write_srt_file, SrtEntry,
+    SubtitleStyle,
+};
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,6 +25,7 @@ pub struct DubEngine<'a> {
     pub audio: &'a dyn AudioProcessor,
     pub transcriber: &'a dyn Transcriber,
     pub retry_delay_ms: u64,
+    pub subtitle_style: SubtitleStyle,
 }
 
 impl<'a> DubEngine<'a> {
@@ -36,11 +40,17 @@ impl<'a> DubEngine<'a> {
             audio,
             transcriber: &NOOP_TRANSCRIBER,
             retry_delay_ms: 1000,
+            subtitle_style: SubtitleStyle::default(),
         }
     }
 
     pub fn with_transcriber(mut self, transcriber: &'a dyn Transcriber) -> Self {
         self.transcriber = transcriber;
+        self
+    }
+
+    pub fn with_subtitle_style(mut self, style: SubtitleStyle) -> Self {
+        self.subtitle_style = style.normalized();
         self
     }
 
@@ -431,7 +441,8 @@ impl<'a> DubEngine<'a> {
             ));
         }
 
-        write_srt_file(&lesson.out_srt_path, &translated)
+        let export_entries = wrap_entries_with_style(&translated, &self.subtitle_style);
+        write_srt_file(&lesson.out_srt_path, &export_entries)
             .map_err(|err| ("error".to_string(), translated.len(), err))?;
         Ok(translated)
     }

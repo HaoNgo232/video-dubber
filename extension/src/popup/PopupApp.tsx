@@ -95,6 +95,15 @@ export default function PopupApp() {
   const handleStyleApply = () => {
     setSettings((prev) => ({...prev, style: draft}))
     void saveSettings({style: draft})
+    if (conn.status === 'connected') {
+      void chrome.runtime
+        .sendMessage({
+          type: 'PUSH_STYLE',
+          port: settings.companionPort,
+          payload: draft
+        })
+        .catch(() => undefined)
+    }
     setStyleOpen(false)
   }
 

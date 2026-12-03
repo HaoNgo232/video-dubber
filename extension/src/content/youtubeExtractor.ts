@@ -107,6 +107,61 @@ export async function extractCaptionTracksForCurrentPage(): Promise<CaptionTrack
   return []
 }
 
+async function queryCapturedTimedTextUrl(videoId: string): Promise<string | null> {
+  if (typeof performance !== 'undefined' && performance.getEntriesByType) {
+    const entries = performance.getEntriesByType('resource')
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const name = entries[i].name
+      if (
+        name.includes('/api/timedtext') &&
+        name.includes('pot=') &&
+        (!videoId || name.includes(`v=${videoId}`))
+      ) {
+        return name
+      }
+    }
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'GET_TIMEDTEXT_URL',
+        videoId
+      })) as {ok?: boolean; data?: string | null} | undefined
+      if (res?.ok && res.data) return res.data
+    } catch {
+      // Ignore messaging errors.
+    }
+  }
+  return null
+}
+
+async function resolvePotTimedTextUrl(videoId: string): Promise<string | null> {
+  const existing = await queryCapturedTimedTextUrl(videoId)
+  if (existing) return existing
+
+  const ccBtn = document.querySelector<HTMLButtonElement>('.ytp-subtitles-button')
+  if (!ccBtn) return null
+
+  const wasPressed = ccBtn.getAttribute('aria-pressed') === 'true'
+  if (!wasPressed) {
+    ccBtn.click()
+  }
+
+  const deadline = Date.now() + 1800
+  let captured: string | null = null
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 120))
+    captured = await queryCapturedTimedTextUrl(videoId)
+    if (captured) break
+  }
+
+  if (!wasPressed && ccBtn.getAttribute('aria-pressed') === 'true') {
+    ccBtn.click()
+  }
+  return captured
+}
+
 export async function fetchSegmentedCuesForVideo(
   preferredLang = 'en'
 ): Promise<{track: CaptionTrack; cues: SubtitleCue[]} | null> {
@@ -114,13 +169,22 @@ export async function fetchSegmentedCuesForVideo(
   const track = selectBestCaptionTrack(tracks, preferredLang)
   if (!track) return null
 
-  const json3Url = buildJson3Url(track.baseUrl)
-  const response = await fetch(json3Url, {credentials: 'include'})
-  if (!response.ok) {
-    throw new Error(`Failed to fetch timedtext json3 (${response.status})`)
+  const videoId = new URLSearchParams(location.search).get('v') ?? ''
+  const potUrl = await resolvePotTimedTextUrl(videoId)
+  const candidateBase = potUrl ?? (
+    track.baseUrl.startsWith('http')
+      ? track.baseUrl
+      : new URL(track.baseUrl, location.origin).toString()
+  )
+  const json3Url = buildJson3Url(candidateBase)
+  let rawText = ''
+  try {
+    const response = await fetch(json3Url, {credentials: 'include'})
+    if (!response.ok) return null
+    rawText = await response.text()
+  } catch {
+    return null
   }
-
-  const rawText = await response.text()
   if (!rawText.trim()) {
     return null
   }

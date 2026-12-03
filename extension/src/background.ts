@@ -2,6 +2,26 @@ import {CompanionClient} from './lib/companionClient'
 import type {BackgroundMessage} from './shared/messages'
 import {getSettings} from './shared/storage'
 
+const timedTextUrlByTab = new Map<string, string>()
+
+if (typeof chrome !== 'undefined' && chrome.webRequest?.onBeforeRequest) {
+  chrome.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      if (details.tabId < 0 || !details.url.includes('/api/timedtext')) return
+      try {
+        const parsed = new URL(details.url)
+        if (!parsed.searchParams.get('pot')) return
+        const videoId = parsed.searchParams.get('v') ?? ''
+        timedTextUrlByTab.set(`${details.tabId}:${videoId}`, details.url)
+        timedTextUrlByTab.set(`${details.tabId}:`, details.url)
+      } catch {
+        // Ignore malformed URLs.
+      }
+    },
+    {urls: ['https://www.youtube.com/api/timedtext*']}
+  )
+}
+
 function handleCompanionMessage<T>(
   portOverride: number | undefined,
   sendResponse: (response: unknown) => void,
@@ -43,6 +63,17 @@ chrome.runtime.onMessage.addListener(
         return handleCompanionMessage(message.port, sendResponse, (client) =>
           client.transcribeUrl(message.payload)
         )
+      case 'GET_TIMEDTEXT_URL': {
+        const tabId = _sender.tab?.id
+        const url =
+          tabId != null
+            ? (timedTextUrlByTab.get(`${tabId}:${message.videoId}`) ??
+              timedTextUrlByTab.get(`${tabId}:`) ??
+              null)
+            : null
+        sendResponse({ok: true, data: url})
+        return false
+      }
       default:
         return false
     }

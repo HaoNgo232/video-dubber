@@ -1382,6 +1382,59 @@ impl MediaAudioDownloader for YtDlpDownloader {
         yt_dlp_available()
     }
 
+    fn download_subtitles(
+        &self,
+        url: &str,
+        out_dir: &Path,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Option<PathBuf> {
+        let trimmed_url = url.trim();
+        if trimmed_url.is_empty() || cancel_flag.load(Ordering::Relaxed) {
+            return None;
+        }
+        if fs::create_dir_all(out_dir).is_err() {
+            return None;
+        }
+        let out_template = out_dir.join("subs.%(ext)s");
+        let mut cmd = Command::new("yt-dlp");
+        apply_no_window(&mut cmd);
+        cmd.args([
+            "--skip-download",
+            "--write-subs",
+            "--write-auto-subs",
+            "--sub-format",
+            "srt",
+            "--convert-subs",
+            "srt",
+            "--no-playlist",
+            "--no-warnings",
+            "-o",
+        ])
+        .arg(&out_template)
+        .arg(trimmed_url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().ok()?;
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+                Err(_) => return None,
+            }
+        }
+        fs::read_dir(out_dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("srt"))
+    }
+
     fn download_audio(
         &self,
         url: &str,

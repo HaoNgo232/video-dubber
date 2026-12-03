@@ -1,3 +1,5 @@
+import {useEffect, useState} from 'react'
+import {createPortal} from 'react-dom'
 import type {DisplayCue, OverlayMode} from '../lib/subtitleSync'
 
 interface SubtitleOverlayProps {
@@ -25,6 +27,56 @@ export function SubtitleOverlay({
   onCycleMode,
   onToggleDubbing
 }: SubtitleOverlayProps) {
+  const [ytControls, setYtControls] = useState<HTMLElement | null>(() =>
+    document.querySelector<HTMLElement>('.ytp-right-controls')
+  )
+
+  useEffect(() => {
+    if (ytControls && ytControls.isConnected) return
+    const timer = window.setInterval(() => {
+      const found = document.querySelector<HTMLElement>('.ytp-right-controls')
+      if (found) {
+        setYtControls(found)
+        window.clearInterval(timer)
+      }
+    }, 500)
+    return () => window.clearInterval(timer)
+  }, [ytControls])
+
+  const playerButton =
+    ytControls && onToggleDubbing
+      ? createPortal(
+          <button
+            type="button"
+            className="ytp-button vd-ytp-dub-btn"
+            onClick={onToggleDubbing}
+            aria-pressed={dubbingEnabled}
+            title={dubbingEnabled ? 'Video Dubber: On (click to turn off)' : 'Video Dubber: Off (click to dub)'}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              verticalAlign: 'top',
+              padding: 0,
+              margin: '0 2px'
+            }}
+          >
+            <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+              <rect
+                x="2"
+                y="2"
+                width="20"
+                height="20"
+                rx="5"
+                fill={dubbingEnabled ? '#7c3aed' : 'rgba(255,255,255,0.22)'}
+              />
+              <path d="M9.5 7.5v9l7-4.5-7-4.5z" fill="#ffffff" />
+            </svg>
+          </button>,
+          ytControls
+        )
+      : null
+
   return (
     <div
       className="vd-overlay-root"
@@ -32,28 +84,33 @@ export function SubtitleOverlay({
       data-vd-ducked={ducked ? 'true' : 'false'}
       data-vd-enabled={dubbingEnabled ? 'true' : 'false'}
     >
-      <div className="vd-toolbar">
-        {onToggleDubbing ? (
+      {playerButton}
+      {!ytControls ? (
+        <div className="vd-toolbar">
+          {onToggleDubbing ? (
+            <button
+              type="button"
+              className={`vd-dub-pill${dubbingEnabled ? ' is-active' : ''}`}
+              onClick={onToggleDubbing}
+              aria-pressed={dubbingEnabled}
+              title="Toggle Vietnamese dubbing"
+            >
+              {dubbingEnabled ? 'Dubbing: On' : 'Dubbing: Off'}
+            </button>
+          ) : null}
           <button
             type="button"
-            className={`vd-dub-pill${dubbingEnabled ? ' is-active' : ''}`}
-            onClick={onToggleDubbing}
-            aria-pressed={dubbingEnabled}
-            title="Toggle Vietnamese dubbing"
+            className="vd-mode-pill"
+            onClick={onCycleMode}
+            title="Switch subtitle mode (Bilingual / Translated / Hidden)"
           >
-            {dubbingEnabled ? 'Dubbing: On' : 'Dubbing: Off'}
+            {MODE_LABELS[mode]}
           </button>
-        ) : null}
-        <button
-          type="button"
-          className="vd-mode-pill"
-          onClick={onCycleMode}
-          title="Switch subtitle mode (Bilingual / Translated / Hidden)"
-        >
-          {MODE_LABELS[mode]}
-        </button>
-        {statusText ? <span className="vd-status-pill">{statusText}</span> : null}
-      </div>
+          {statusText ? <span className="vd-status-pill">{statusText}</span> : null}
+        </div>
+      ) : statusText && dubbingEnabled ? (
+        <div className="vd-status-toast">{statusText}</div>
+      ) : null}
 
       {dubbingEnabled && mode !== 'hidden' && cue ? (
         <div className="vd-subtitle-box" role="region" aria-label="Dubbed subtitles">

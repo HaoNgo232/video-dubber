@@ -655,6 +655,41 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
     }
     let _cleanup = TempDirCleanup(work_dir.clone());
 
+    if let Some(srt_path) =
+        state
+            .downloader
+            .download_subtitles(req.url.trim(), &work_dir, &cancel_flag)
+    {
+        if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+            write_transcribe_cancelled(stream, req.video_id, req.language);
+            return;
+        }
+        if let Ok(entries) = crate::srt::parse_srt_file(&srt_path) {
+            if !entries.is_empty() {
+                let cues: Vec<TranscribeCueOutput> = entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| TranscribeCueOutput {
+                        id: format!("sub-{}", i + 1),
+                        start_ms: e.start_ms,
+                        end_ms: e.end_ms,
+                        text: e.text,
+                    })
+                    .collect();
+                let resp = TranscribeUrlResponse {
+                    video_id: req.video_id.clone(),
+                    language: req.language.clone(),
+                    cues,
+                    cancelled: false,
+                };
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    write_json_response(stream, 200, "OK", &json);
+                    return;
+                }
+            }
+        }
+    }
+
     let audio_path = match state
         .downloader
         .download_audio(req.url.trim(), &work_dir, &cancel_flag)

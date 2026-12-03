@@ -331,6 +331,14 @@ impl Transcriber for NoopTranscriber {
 /// Seam 5: Media audio downloader (e.g. yt-dlp).
 pub trait MediaAudioDownloader: Sync {
     fn is_available(&self) -> bool;
+    fn download_subtitles(
+        &self,
+        _url: &str,
+        _out_dir: &Path,
+        _cancel_flag: &Arc<AtomicBool>,
+    ) -> Option<PathBuf> {
+        None
+    }
     fn download_audio(
         &self,
         url: &str,

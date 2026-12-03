@@ -12,6 +12,7 @@ export type BackgroundMessage =
   | {type: 'DUB_BATCH'; port?: number; payload: DubBatchRequest}
   | {type: 'CANCEL_DUB'; port?: number; payload: CancelRequest}
   | {type: 'TRANSCRIBE_URL'; port?: number; payload: TranscribeUrlRequest}
+  | {type: 'GET_TIMEDTEXT_URL'; videoId: string}
 
 export type MessageResult<T> =
   | {ok: true; data: T}

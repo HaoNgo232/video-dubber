@@ -49,6 +49,19 @@
   border-color: rgba(88, 196, 132, 0.55);
 }
 
+.vd-status-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 72px;
+  transform: translateX(-50%);
+  background: rgba(0, 0, 0, 0.78);
+  color: #f4f6fb;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 14px;
+  border-radius: 6px;
+}
+
 .vd-subtitle-box {
   position: absolute;
   left: 50%;

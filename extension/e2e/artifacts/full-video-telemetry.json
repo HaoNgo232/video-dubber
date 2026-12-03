@@ -1,0 +1,70 @@
+{
+  "videoId": "fullVideo01",
+  "totalCues": 6,
+  "dubBatchRequestsCount": 1,
+  "backwardSeekCacheHit": true,
+  "silenceDuckingRestored": true,
+  "pageErrors": [],
+  "cues": [
+    {
+      "id": "1",
+      "startMs": 0,
+      "endMs": 1800,
+      "displayedText": null,
+      "duckedDuringPlayback": false,
+      "videoPlaybackRateObserved": 1,
+      "startedAtPerfMs": 1930.5,
+      "endedAtPerfMs": 1930.5
+    },
+    {
+      "id": "2",
+      "startMs": 2600,
+      "endMs": 4200,
+      "displayedText": null,
+      "duckedDuringPlayback": false,
+      "videoPlaybackRateObserved": 1,
+      "startedAtPerfMs": 2029.4000000022352,
+      "endedAtPerfMs": 2029.4000000022352
+    },
+    {
+      "id": "3",
+      "startMs": 4800,
+      "endMs": 6800,
+      "displayedText": null,
+      "duckedDuringPlayback": false,
+      "videoPlaybackRateObserved": 1,
+      "startedAtPerfMs": 2151.60000000149,
+      "endedAtPerfMs": 2151.60000000149
+    },
+    {
+      "id": "4",
+      "startMs": 7400,
+      "endMs": 9000,
+      "displayedText": null,
+      "duckedDuringPlayback": false,
+      "videoPlaybackRateObserved": 1,
+      "startedAtPerfMs": 2253.400000002235,
+      "endedAtPerfMs": 2253.400000002235
+    },
+    {
+      "id": "5",
+      "startMs": 9600,
+      "endMs": 11200,
+      "displayedText": null,
+      "duckedDuringPlayback": false,
+      "videoPlaybackRateObserved": 1,
+      "startedAtPerfMs": 2332.10000000149,
+      "endedAtPerfMs": 2332.10000000149
+    },
+    {
+      "id": "6",
+      "startMs": 11800,
+      "endMs": 13400,
+      "displayedText": null,
+      "duckedDuringPlayback": false,
+      "videoPlaybackRateObserved": 1,
+      "startedAtPerfMs": 2437.199999999255,
+      "endedAtPerfMs": 2437.199999999255
+    }
+  ]
+}

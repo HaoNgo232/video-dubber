@@ -12,10 +12,10 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use tungstenite::client::IntoClientRequest;
@@ -524,36 +524,86 @@ impl TtsEngine for HttpTtsEngine {
     }
 }
 
-fn run_ffmpeg_with_stdin(
-    mut child: std::process::Child,
-    input: &[u8],
+/// Spec deadline: FFmpeg / Whisper / yt-dlp children die after 30 minutes.
+pub const MEDIA_CHILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Wait for a spawned media child, killing it on deadline or cancel.
+/// A hung child returns Err instead of blocking the worker forever.
+pub fn output_media_child(
+    mut child: Child,
+    stdin_bytes: Option<&[u8]>,
     op_name: &str,
-) -> Result<std::process::Output, String> {
+    deadline: Duration,
+    cancel_flag: &AtomicBool,
+) -> Result<Output, String> {
+    let start = Instant::now();
     let stdin = child.stdin.take();
-    let (write_res, output) = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         let writer = s.spawn(move || -> std::io::Result<()> {
-            if let Some(mut stdin) = stdin {
-                stdin.write_all(input)?;
+            if let (Some(mut stdin), Some(bytes)) = (stdin, stdin_bytes) {
+                stdin.write_all(bytes)?;
             }
             Ok(())
         });
-        let output = child.wait_with_output();
-        let write_res = match writer.join() {
-            Ok(r) => r,
-            Err(_) => Err(std::io::Error::other("stdin writer thread panicked")),
-        };
-        (write_res, output)
-    });
-    let output = output.map_err(|e| format!("Failed waiting for {}: {}", op_name, e))?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = writer.join();
+                    return Err(format!("Failed waiting for {}: {}", op_name, e));
+                }
+            }
+            if cancel_flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = writer.join();
+                return Err("Đã dừng theo yêu cầu".to_string());
+            }
+            if start.elapsed() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = writer.join();
+                return Err(format!(
+                    "{} timed out after {}s, child killed",
+                    op_name,
+                    deadline.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed waiting for {}: {}", op_name, e))?;
+        match writer.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(format!("Failed to write stdin for {}: {}", op_name, e));
+            }
+            Err(_) => {
+                return Err(format!("stdin writer thread panicked for {}", op_name));
+            }
+        }
+        Ok(output)
+    })
+}
+
+fn run_ffmpeg_with_stdin(
+    child: std::process::Child,
+    input: &[u8],
+    op_name: &str,
+) -> Result<std::process::Output, String> {
+    // shortcut: no cancel flag threads through AudioProcessor seam (ticket 02 wires cancel end-to-end).
+    let idle = AtomicBool::new(false);
+    let output = output_media_child(child, Some(input), op_name, MEDIA_CHILD_TIMEOUT, &idle)?;
     if !output.status.success() {
         return Err(format!(
             "{} failed: {}",
             op_name,
             String::from_utf8_lossy(&output.stderr)
         ));
-    }
-    if let Err(e) = write_res {
-        return Err(format!("Failed to write stdin for {}: {}", op_name, e));
     }
     Ok(output)
 }
@@ -652,22 +702,28 @@ impl AudioProcessor for FfmpegAudioProcessor {
         if let Some(vp) = video_path {
             let mut cmd = Command::new("ffprobe");
             apply_no_window(&mut cmd);
-            if let Ok(out) = cmd
-                .args([
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                ])
-                .arg(vp)
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(s) = String::from_utf8(out.stdout) {
-                        if let Ok(secs) = s.trim().parse::<f64>() {
-                            return (secs * 1000.0) as u64;
+            cmd.args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(vp)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            // shortcut: probe has no cancel flag in seam; short deadline keeps UI responsive.
+            let idle = AtomicBool::new(false);
+            if let Ok(child) = cmd.spawn() {
+                if let Ok(out) =
+                    output_media_child(child, None, "ffprobe", Duration::from_secs(30), &idle)
+                {
+                    if out.status.success() {
+                        if let Ok(s) = String::from_utf8(out.stdout) {
+                            if let Ok(secs) = s.trim().parse::<f64>() {
+                                return (secs * 1000.0) as u64;
+                            }
                         }
                     }
                 }
@@ -1111,16 +1167,29 @@ impl HybridTranscriber {
         Ok(Self { client })
     }
 
-    fn extract_wav_16k_mono(video_path: &Path, wav_path: &Path) -> Result<(), String> {
+    fn extract_wav_16k_mono(
+        video_path: &Path,
+        wav_path: &Path,
+        cancel_flag: &AtomicBool,
+    ) -> Result<(), String> {
         let mut cmd = Command::new("ffmpeg");
         apply_no_window(&mut cmd);
-        let out = cmd
+        let child = cmd
             .args(["-y", "-loglevel", "error", "-i"])
             .arg(video_path)
             .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav"])
             .arg(wav_path)
-            .output()
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("Failed to spawn ffmpeg for STT audio extraction: {}", e))?;
+        let out = output_media_child(
+            child,
+            None,
+            "ffmpeg STT audio extraction",
+            MEDIA_CHILD_TIMEOUT,
+            cancel_flag,
+        )?;
         if !out.status.success() {
             return Err(format!(
                 "ffmpeg STT audio extraction failed: {}",
@@ -1169,7 +1238,18 @@ impl HybridTranscriber {
                 }
             };
             apply_no_window(&mut cmd);
-            match cmd.output() {
+            let spawned = cmd
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed to run {}: {}", bin_label, e))?;
+            match output_media_child(
+                spawned,
+                None,
+                bin_label,
+                MEDIA_CHILD_TIMEOUT,
+                cancel_flag,
+            ) {
                 Ok(out) if out.status.success() => {
                     let srt_candidate = if expected_srt.exists() {
                         expected_srt.clone()
@@ -1307,7 +1387,7 @@ impl Transcriber for HybridTranscriber {
         let _cleanup = TempDirCleanup(work_dir.clone());
 
         let wav_path = work_dir.join("audio_16k.wav");
-        Self::extract_wav_16k_mono(video_path, &wav_path)?;
+        Self::extract_wav_16k_mono(video_path, &wav_path, cancel_flag)?;
 
         let provider = cfg.stt_provider.trim().to_ascii_lowercase();
         if provider == "api" {
@@ -1415,18 +1495,17 @@ impl MediaAudioDownloader for YtDlpDownloader {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-        let mut child = cmd.spawn().ok()?;
-        loop {
-            if cancel_flag.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => std::thread::sleep(Duration::from_millis(80)),
-                Err(_) => return None,
-            }
+        let child = cmd.spawn().ok()?;
+        let out = output_media_child(
+            child,
+            None,
+            "yt-dlp subtitles",
+            MEDIA_CHILD_TIMEOUT,
+            cancel_flag,
+        )
+        .ok()?;
+        if !out.status.success() {
+            return None;
         }
         fs::read_dir(out_dir)
             .ok()?
@@ -1464,7 +1543,7 @@ impl MediaAudioDownloader for YtDlpDownloader {
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file));
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 "yt-dlp is not installed or not found in PATH. Install yt-dlp to transcribe videos without captions.".to_string()
             } else {
@@ -1472,27 +1551,20 @@ impl MediaAudioDownloader for YtDlpDownloader {
             }
         })?;
 
-        loop {
-            if cancel_flag.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Cancelled".to_string());
+        let out = output_media_child(
+            child,
+            None,
+            "yt-dlp audio",
+            MEDIA_CHILD_TIMEOUT,
+            cancel_flag,
+        )?;
+        if !out.status.success() {
+            let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();
+            let detail = stderr_msg.trim();
+            if detail.is_empty() {
+                return Err(format!("yt-dlp exited with status {}", out.status));
             }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();
-                        let detail = stderr_msg.trim();
-                        if detail.is_empty() {
-                            return Err(format!("yt-dlp exited with status {}", status));
-                        }
-                        return Err(format!("yt-dlp failed: {}", detail));
-                    }
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                Err(e) => return Err(format!("Failed waiting for yt-dlp: {}", e)),
-            }
+            return Err(format!("yt-dlp failed: {}", detail));
         }
 
         let entries = fs::read_dir(out_dir)

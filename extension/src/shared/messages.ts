@@ -2,13 +2,16 @@ import type {
   CancelRequest,
   DubBatchRequest,
   DubBatchResponse,
-  HealthResponse
+  HealthResponse,
+  TranscribeUrlRequest,
+  TranscribeUrlResponse
 } from '../lib/companionClient'
 
 export type BackgroundMessage =
   | {type: 'HEALTH_CHECK'; port?: number}
   | {type: 'DUB_BATCH'; port?: number; payload: DubBatchRequest}
   | {type: 'CANCEL_DUB'; port?: number; payload: CancelRequest}
+  | {type: 'TRANSCRIBE_URL'; port?: number; payload: TranscribeUrlRequest}
 
 export type MessageResult<T> =
   | {ok: true; data: T}
@@ -16,3 +19,4 @@ export type MessageResult<T> =
 
 export type HealthCheckResult = MessageResult<HealthResponse>
 export type DubBatchResult = MessageResult<DubBatchResponse>
+export type TranscribeUrlResult = MessageResult<TranscribeUrlResponse>

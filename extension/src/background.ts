@@ -57,6 +57,23 @@ chrome.runtime.onMessage.addListener(
       return true
     }
 
+    if (message.type === 'TRANSCRIBE_URL') {
+      void (async () => {
+        try {
+          const settings = await getSettings()
+          const client = new CompanionClient(message.port ?? settings.companionPort)
+          const data = await client.transcribeUrl(message.payload)
+          sendResponse({ok: true, data})
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          })
+        }
+      })()
+      return true
+    }
+
     return false
   }
 )

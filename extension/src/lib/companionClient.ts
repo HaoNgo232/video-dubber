@@ -50,13 +50,27 @@ export interface CancelRequest {
   video_id?: string
 }
 
+export interface TranscribeUrlRequest {
+  url: string
+  video_id: string
+  request_id?: string
+  language?: string
+}
+
+export interface TranscribeUrlResponse {
+  video_id: string
+  language: string | null
+  cancelled: boolean
+  cues: SubtitleCue[]
+}
+
 export class CompanionClient {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
 
-  constructor(port: number = DEFAULT_COMPANION_PORT, fetchImpl: typeof fetch = fetch) {
+  constructor(port: number = DEFAULT_COMPANION_PORT, fetchImpl?: typeof fetch) {
     this.baseUrl = `http://127.0.0.1:${port}`
-    this.fetchImpl = fetchImpl
+    this.fetchImpl = fetchImpl ?? ((...args) => globalThis.fetch(...args))
   }
 
   async health(signal?: AbortSignal): Promise<HealthResponse> {
@@ -94,5 +108,29 @@ export class CompanionClient {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(request)
     }).catch(() => undefined)
+  }
+
+  async transcribeUrl(
+    request: TranscribeUrlRequest,
+    signal?: AbortSignal
+  ): Promise<TranscribeUrlResponse> {
+    const res = await this.fetchImpl(`${this.baseUrl}/api/transcribe-url`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(request),
+      signal
+    })
+    if (!res.ok) {
+      const body = await res.text().catch(() => '')
+      let detail = body
+      try {
+        const parsed = JSON.parse(body) as {error?: string}
+        if (parsed.error) detail = parsed.error
+      } catch {
+        // Keep raw body text when response is not JSON.
+      }
+      throw new Error(`Companion /api/transcribe-url failed (${res.status}): ${detail}`)
+    }
+    return (await res.json()) as TranscribeUrlResponse
   }
 }

@@ -4,7 +4,7 @@ import {DubbedAudioPlayer} from '../lib/dubbedAudioPlayer'
 import {DubbingScheduler, type ScheduledCue} from '../lib/dubbingScheduler'
 import {createBrowserAudioCache, type OpfsAudioCache} from '../lib/opfsAudioCache'
 import {findActiveCue, type OverlayMode} from '../lib/subtitleSync'
-import type {DubBatchResult} from '../shared/messages'
+import type {DubBatchResult, TranscribeUrlResult} from '../shared/messages'
 import {
   DEFAULT_SETTINGS,
   getSettings,
@@ -30,6 +30,7 @@ export default function ContentApp() {
   const [cues, setCues] = useState<ScheduledCue[]>([])
   const [activeCue, setActiveCue] = useState<ScheduledCue | null>(null)
   const [statusText, setStatusText] = useState<string | null>(null)
+  const [isDucked, setIsDucked] = useState(false)
 
   const loadedVideoIdRef = useRef<string | null>(null)
   const runIdRef = useRef(0)
@@ -70,15 +71,38 @@ export default function ContentApp() {
         const extracted = await fetchSegmentedCuesForVideo('en')
         if (runIdRef.current !== currentRun) return
 
-        if (!extracted || extracted.cues.length === 0) {
-          setStatusText('No captions')
-          return
+        let sourceCues = extracted?.cues ?? []
+        if (sourceCues.length === 0) {
+          setStatusText('No captions — transcribing audio…')
+          const transcribeResult = (await chrome.runtime.sendMessage({
+            type: 'TRANSCRIBE_URL',
+            port: activeSettings.companionPort,
+            payload: {
+              url: location.href,
+              video_id: videoId,
+              request_id: `transcribe-${videoId}-${currentRun}`
+            }
+          })) as TranscribeUrlResult | undefined
+
+          if (runIdRef.current !== currentRun) return
+
+          if (!transcribeResult || !transcribeResult.ok) {
+            setStatusText(transcribeResult?.error ?? 'Transcription failed: Companion offline')
+            return
+          }
+
+          if (transcribeResult.data.cancelled || transcribeResult.data.cues.length === 0) {
+            setStatusText('No captions')
+            return
+          }
+
+          sourceCues = transcribeResult.data.cues
         }
 
         const scheduler = new DubbingScheduler({
           videoId,
           targetLang: activeSettings.targetLang,
-          cues: extracted.cues,
+          cues: sourceCues,
           cache: cacheRef.current,
           dubBatch: async (payload, signal) => {
             if (signal.aborted) {
@@ -121,6 +145,7 @@ export default function ContentApp() {
                 videoPlaybackRate: video.playbackRate,
                 enabled: activeSettings.dubbingEnabled
               })
+              setIsDucked(playerRef.current?.isDucked() ?? false)
             }
           },
           onError: () => {
@@ -222,6 +247,7 @@ export default function ContentApp() {
         videoPlaybackRate: video.playbackRate,
         enabled: settings.dubbingEnabled
       })
+      setIsDucked(player.isDucked())
       if (settings.dubbingEnabled) {
         void schedulerRef.current?.updatePlayhead(currentMs)
       }
@@ -242,6 +268,7 @@ export default function ContentApp() {
         videoPlaybackRate: video.playbackRate,
         enabled: settings.dubbingEnabled
       })
+      setIsDucked(player.isDucked())
     }
 
     syncToVideo()
@@ -279,6 +306,7 @@ export default function ContentApp() {
       cue={activeCue}
       mode={settings.overlayMode}
       statusText={statusText}
+      ducked={isDucked}
       onCycleMode={handleCycleMode}
     />
   )

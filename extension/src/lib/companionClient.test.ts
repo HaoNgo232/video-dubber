@@ -91,4 +91,58 @@ describe('CompanionClient', () => {
       })
     ).rejects.toThrow(/400/)
   })
+
+  it('posts POST /api/transcribe-url and surfaces server error messages', async () => {
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        video_id: 'noCap123',
+        language: 'en',
+        cancelled: false,
+        cues: [
+          {
+            id: '1',
+            start_ms: 0,
+            end_ms: 2000,
+            text: 'Transcribed from audio.'
+          }
+        ]
+      })
+    })
+
+    const client = new CompanionClient(17890, mockFetch as unknown as typeof fetch)
+    const res = await client.transcribeUrl({
+      url: 'https://www.youtube.com/watch?v=noCap123',
+      video_id: 'noCap123',
+      request_id: 'req-1'
+    })
+
+    expect(mockFetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:17890/api/transcribe-url',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'}
+      })
+    )
+    expect(res.cues).toHaveLength(1)
+    expect(res.cues[0].text).toBe('Transcribed from audio.')
+
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      text: async () =>
+        JSON.stringify({
+          error:
+            'yt-dlp is not available. Install yt-dlp and ensure it is in PATH to transcribe videos without captions.'
+        })
+    })
+
+    await expect(
+      client.transcribeUrl({
+        url: 'https://www.youtube.com/watch?v=noCap123',
+        video_id: 'noCap123'
+      })
+    ).rejects.toThrow(/yt-dlp is not available/)
+  })
 })

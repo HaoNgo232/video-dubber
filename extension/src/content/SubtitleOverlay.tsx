@@ -4,6 +4,7 @@ interface SubtitleOverlayProps {
   cue: DisplayCue | null
   mode: OverlayMode
   statusText: string | null
+  ducked?: boolean
   onCycleMode: () => void
 }
 
@@ -17,10 +18,15 @@ export function SubtitleOverlay({
   cue,
   mode,
   statusText,
+  ducked = false,
   onCycleMode
 }: SubtitleOverlayProps) {
   return (
-    <div className="vd-overlay-root" data-vd-mode={mode}>
+    <div
+      className="vd-overlay-root"
+      data-vd-mode={mode}
+      data-vd-ducked={ducked ? 'true' : 'false'}
+    >
       <div className="vd-toolbar">
         <button
           type="button"

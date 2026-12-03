@@ -77,6 +77,10 @@ export class DubbedAudioPlayer {
     this.ducker?.setDucked(false)
   }
 
+  isDucked(): boolean {
+    return this.ducker?.isDucked() ?? false
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.disposed = true

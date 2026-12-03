@@ -10,6 +10,7 @@
     "react-dom": "18.3.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@types/react": "18.3.27",
     "@types/react-dom": "18.3.7",
     "extension": "^4.4.2",
@@ -21,7 +22,9 @@
     "start": "extension start",
     "build": "extension build",
     "preview": "extension preview",
-    "test": "vitest run",
+    "test": "vitest run src",
+    "test:e2e": "playwright test e2e/fixture.spec.ts",
+    "test:smoke": "playwright test e2e/youtube-smoke.spec.ts",
     "build:chrome": "extension build --browser chrome",
     "build:firefox": "extension build --browser firefox",
     "build:edge": "extension build --browser edge"

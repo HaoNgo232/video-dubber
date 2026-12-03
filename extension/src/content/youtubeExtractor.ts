@@ -120,7 +120,12 @@ export async function fetchSegmentedCuesForVideo(
     throw new Error(`Failed to fetch timedtext json3 (${response.status})`)
   }
 
-  const payload: unknown = await response.json()
+  const rawText = await response.text()
+  if (!rawText.trim()) {
+    return null
+  }
+
+  const payload: unknown = JSON.parse(rawText)
   const events = parseJson3Events(payload)
   const cues = segmentCaptionsIntoSentences(events)
   return {track, cues}

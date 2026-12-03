@@ -68,13 +68,22 @@ export default function ContentApp() {
         return null
       }
       const active = findActiveCue(cuesList, currentMs)
+      const activeIndex = active ? cuesList.findIndex((c) => c.id === active.id) : -1
+      const nextCue =
+        activeIndex >= 0 && activeIndex + 1 < cuesList.length ? cuesList[activeIndex + 1] : null
       setActiveCue(active)
       playerRef.current?.sync({
         cue: active,
+        nextCue,
         videoTimeMs: currentMs,
         videoPaused: video.paused,
         videoPlaybackRate: video.playbackRate,
-        enabled: dubbingEnabled
+        enabled: dubbingEnabled,
+        setVideoPlaybackRate: (rate) => {
+          if (Math.abs(video.playbackRate - rate) >= 0.001) {
+            video.playbackRate = rate
+          }
+        }
       })
       setIsDucked(playerRef.current?.isDucked() ?? false)
       return active

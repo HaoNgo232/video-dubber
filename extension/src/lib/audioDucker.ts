@@ -18,6 +18,62 @@ export interface SyncedPlaybackRateInput {
   maxCorrectionRatio?: number
 }
 
+export interface AdaptiveRatesInput {
+  ttsDurationMs: number
+  allowedWindowMs: number
+  baseVideoRate: number
+  maxTtsSpeedupRatio?: number
+  minVideoSlowdownRatio?: number
+}
+
+export interface AdaptiveRatesResult {
+  ttsRate: number
+  videoRate: number
+}
+
+export function computeAllowedWindowMs(
+  cue: {start_ms: number; end_ms: number},
+  nextCue: {start_ms: number} | null | undefined,
+  safetyMarginMs = 80
+): number {
+  const cueDuration = cue.end_ms - cue.start_ms
+  if (!nextCue) return cueDuration
+  return Math.max(cueDuration, nextCue.start_ms - cue.start_ms - safetyMarginMs)
+}
+
+export function computeAdaptiveRates({
+  ttsDurationMs,
+  allowedWindowMs,
+  baseVideoRate,
+  maxTtsSpeedupRatio = 1.35,
+  minVideoSlowdownRatio = 0.85
+}: AdaptiveRatesInput): AdaptiveRatesResult {
+  const safeBase = Number.isFinite(baseVideoRate) && baseVideoRate > 0 ? baseVideoRate : 1.0
+  if (
+    !Number.isFinite(ttsDurationMs) ||
+    ttsDurationMs <= 0 ||
+    !Number.isFinite(allowedWindowMs) ||
+    allowedWindowMs <= 0 ||
+    ttsDurationMs <= allowedWindowMs
+  ) {
+    return {ttsRate: safeBase, videoRate: safeBase}
+  }
+
+  const neededRatio = ttsDurationMs / allowedWindowMs
+  if (neededRatio <= maxTtsSpeedupRatio) {
+    return {
+      ttsRate: safeBase * neededRatio,
+      videoRate: safeBase
+    }
+  }
+
+  const videoSlowRatio = Math.max(minVideoSlowdownRatio, maxTtsSpeedupRatio / neededRatio)
+  return {
+    ttsRate: safeBase * maxTtsSpeedupRatio,
+    videoRate: safeBase * videoSlowRatio
+  }
+}
+
 export function computeSyncedPlaybackRate({
   videoPlaybackRate,
   driftMs,

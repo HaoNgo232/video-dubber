@@ -10,6 +10,16 @@
 - CI & Release workflow: `.github/workflows/ci-release.yml`
 - Skill package: `skills/video-dubber/SKILL.md`
 
+## Agent skills
+
+### Issue tracker
+
+Local markdown under `.scratch/<feature-slug>/issues/`. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context (`GLOSSARY.md` + `docs/adr/`). See `docs/agents/domain.md`.
+
 ## Rules
 
 - Keep AI provider defaults, UI copy, CLI help, and public docs OpenAI-compatible generic; never hardcode a single vendor URL, port, or model prefix.

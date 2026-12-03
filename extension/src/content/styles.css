@@ -75,6 +75,11 @@
   text-align: center;
 }
 
+.vd-subtitle-box[data-vd-position='top'] {
+  top: 68px;
+  bottom: auto;
+}
+
 .vd-line-translated {
   color: #ffffff;
   font-size: 18px;

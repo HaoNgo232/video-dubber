@@ -4,9 +4,11 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done (branch `feat/t07-style-editor`, commit `1fde6cb`)
 
-- [ ] Modal edits font size, max-chars-per-Cue, max lines, text/background color, and position
-- [ ] Live preview renders a sample bilingual Cue in the chosen style
-- [ ] Apply persists to `chrome.storage.local` and the overlay reflects it immediately
-- [ ] Utility-tool layout: content first, one primary CTA, segmented controls for mode/position choices
+- [x] Modal edits font size, max-chars-per-Cue, max lines, text/background color, and position
+- [x] Live preview renders a sample bilingual Cue in the chosen style
+- [x] Apply persists to `chrome.storage.local` and the overlay reflects it immediately
+- [x] Utility-tool layout: content first, one primary CTA, segmented controls for mode/position choices
+
+Proof: `npm test` → 10 files / 49 tests passed; `npm run build:chrome` → dist/chrome OK (343 KB).

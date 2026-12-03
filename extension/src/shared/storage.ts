@@ -1,4 +1,9 @@
 import {DEFAULT_COMPANION_PORT} from '../lib/companionClient'
+import {
+  coerceSubtitleStyle,
+  DEFAULT_SUBTITLE_STYLE,
+  type SubtitleStyle
+} from '../lib/subtitleStyle'
 import type {OverlayMode} from '../lib/subtitleSync'
 
 export interface ExtensionSettings {
@@ -6,13 +11,15 @@ export interface ExtensionSettings {
   dubbingEnabled: boolean
   overlayMode: OverlayMode
   targetLang: string
+  style: SubtitleStyle
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   companionPort: DEFAULT_COMPANION_PORT,
   dubbingEnabled: true,
   overlayMode: 'bilingual',
-  targetLang: 'vi'
+  targetLang: 'vi',
+  style: {...DEFAULT_SUBTITLE_STYLE}
 }
 
 export async function getSettings(): Promise<ExtensionSettings> {
@@ -38,7 +45,8 @@ export async function getSettings(): Promise<ExtensionSettings> {
     targetLang:
       typeof stored.targetLang === 'string' && stored.targetLang.length > 0
         ? stored.targetLang
-        : DEFAULT_SETTINGS.targetLang
+        : DEFAULT_SETTINGS.targetLang,
+    style: coerceSubtitleStyle(stored.style)
   }
 }
 
@@ -66,7 +74,7 @@ export function subscribeSettings(
     return () => undefined
   }
   const listener = (
-    changes: Record<string, chrome.storage.StorageChange>,
+    changes: Record<string, {newValue?: unknown; oldValue?: unknown}>,
     areaName: string
   ) => {
     if (areaName !== 'local') return
@@ -74,7 +82,8 @@ export function subscribeSettings(
       changes.companionPort ||
       changes.dubbingEnabled ||
       changes.overlayMode ||
-      changes.targetLang
+      changes.targetLang ||
+      changes.style
     ) {
       void getSettings().then(onChange)
     }

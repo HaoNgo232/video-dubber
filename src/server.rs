@@ -114,6 +114,11 @@ pub struct DubBatchResponse {
     pub cues: Vec<DubBatchCueResult>,
 }
 
+/// Upper bound on cues accepted per dub-batch request.
+pub const MAX_DUB_BATCH_CUES: usize = 200;
+/// Upper bound on the serialized dub-batch response, including base64 audio.
+pub const MAX_DUB_BATCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TranscribeUrlRequest {
     pub url: String,
@@ -577,6 +582,21 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         return;
     }
 
+    if req.cues.len() > MAX_DUB_BATCH_CUES {
+        let detail = format!("too_many_cues: {} > {}", req.cues.len(), MAX_DUB_BATCH_CUES);
+        log_companion_event("ERROR", "/api/dub-batch", 400, started.elapsed().as_millis(), &detail);
+        let err_json = serde_json::json!({
+            "error": format!(
+                "too many cues: {} (max {}); split the transcript into smaller batches",
+                req.cues.len(),
+                MAX_DUB_BATCH_CUES
+            )
+        })
+        .to_string();
+        write_json_response(stream, 400, "Bad Request", &err_json);
+        return;
+    }
+
     let cancel_key = req
         .request_id
         .clone()
@@ -737,6 +757,24 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         &format!("cues={} cancelled={}", cue_count, cancelled),
     );
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+    if json.len() > MAX_DUB_BATCH_RESPONSE_BYTES {
+        let detail = format!(
+            "response_too_large: {} > {}",
+            json.len(),
+            MAX_DUB_BATCH_RESPONSE_BYTES
+        );
+        log_companion_event("ERROR", "/api/dub-batch", 400, started.elapsed().as_millis(), &detail);
+        let err_json = serde_json::json!({
+            "error": format!(
+                "dub-batch response is {} bytes (max {}); reduce cue count or disable synthesize",
+                json.len(),
+                MAX_DUB_BATCH_RESPONSE_BYTES
+            )
+        })
+        .to_string();
+        write_json_response(stream, 400, "Bad Request", &err_json);
+        return;
+    }
     write_json_response(stream, 200, "OK", &json);
 }
 

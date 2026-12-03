@@ -4,9 +4,9 @@
 
 **Blocked by:** 01 (long encodes must remain killable while streaming).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] No single allocation sized by total video duration on the dub path
-- [ ] Dub-batch response size is capped (cue/response count limit) with a clear error when exceeded
-- [ ] Existing engine regression tests still pass; add a test asserting bounded memory behavior or chunked output on a synthetic long timeline
-- [ ] `cargo clippy --all-targets -- -D warnings && cargo test` green
+- [x] No single allocation sized by total video duration on the dub path
+- [x] Dub-batch response size is capped (cue/response count limit) with a clear error when exceeded
+- [x] Existing engine regression tests still pass; add a test asserting bounded memory behavior or chunked output on a synthetic long timeline
+- [x] `cargo clippy --all-targets -- -D warnings && cargo test` green

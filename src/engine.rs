@@ -1,6 +1,6 @@
 use crate::seams::{
     AppConfig, AudioProcessor, CourseEvent, LessonItem, LessonResult, LessonStage,
-    NoopTranscriber, Transcriber, Translator, TtsEngine,
+    NoopTranscriber, PcmSink, Transcriber, Translator, TtsEngine,
 };
 use crate::srt::{
     is_valid_srt_artifact, parse_srt_file, wrap_entries_with_style, write_srt_file, SrtEntry,
@@ -16,6 +16,111 @@ use std::time::Duration;
 pub const SAMPLE_RATE: usize = 48_000;
 pub const FALLBACK_TTS_MODEL: &str = "edge-tts/vi-VN-NamMinhNeural";
 pub const FADE_SAMPLES: usize = 144; // 3ms at 48kHz
+/// Upper bound on PCM held in memory while streaming a timeline: 30s mono.
+pub const TIMELINE_CHUNK_SAMPLES: usize = SAMPLE_RATE * 30;
+
+/// Streams a sparse spoken timeline to a [`PcmSink`] in fixed-size chunks.
+/// Memory is bounded by [`TIMELINE_CHUNK_SAMPLES`], not by video duration.
+pub struct TimelineChunker {
+    buffer: Vec<i16>,
+    base: usize,
+    zeros: Vec<i16>,
+}
+
+impl Default for TimelineChunker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimelineChunker {
+    pub fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            base: 0,
+            zeros: vec![0; TIMELINE_CHUNK_SAMPLES],
+        }
+    }
+
+    fn buffered_until(&self) -> usize {
+        self.base + self.buffer.len()
+    }
+
+    fn flush(&mut self, sink: &mut dyn PcmSink) -> Result<(), String> {
+        if !self.buffer.is_empty() {
+            sink.write(&self.buffer)?;
+            self.base += self.buffer.len();
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    /// Writes silence up to `pos`, keeping at most one chunk buffered.
+    fn advance_to(
+        &mut self,
+        pos: usize,
+        sink: &mut dyn PcmSink,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        while self.buffered_until() < pos {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Đã dừng theo yêu cầu".to_string());
+            }
+            self.flush(sink)?;
+            let n = (pos - self.base).min(TIMELINE_CHUNK_SAMPLES);
+            sink.write(&self.zeros[..n])?;
+            self.base += n;
+        }
+        Ok(())
+    }
+
+    /// Overlap-adds `samples` at absolute sample index `pos`.
+    pub fn mix_at(
+        &mut self,
+        pos: usize,
+        samples: &[i16],
+        sink: &mut dyn PcmSink,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let pos = pos.max(self.base);
+        self.advance_to(pos, sink, cancel)?;
+
+        if pos == self.base && self.buffer.is_empty() {
+            for chunk in samples.chunks(TIMELINE_CHUNK_SAMPLES) {
+                sink.write(chunk)?;
+                self.base += chunk.len();
+            }
+            return Ok(());
+        }
+
+        let offset = pos - self.base;
+        if offset + samples.len() > self.buffer.len() {
+            self.buffer.resize(offset + samples.len(), 0);
+        }
+        for (dst, src) in self.buffer[offset..offset + samples.len()]
+            .iter_mut()
+            .zip(samples)
+        {
+            let mixed = *dst as i32 + *src as i32;
+            *dst = mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        if self.buffer.len() >= TIMELINE_CHUNK_SAMPLES {
+            self.flush(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Pads with silence through `total` samples, then flushes the tail.
+    pub fn finish(
+        mut self,
+        total: usize,
+        sink: &mut dyn PcmSink,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.advance_to(total, sink, cancel)?;
+        self.flush(sink)
+    }
+}
 
 static NOOP_TRANSCRIBER: NoopTranscriber = NoopTranscriber;
 
@@ -488,8 +593,25 @@ impl<'a> DubEngine<'a> {
             .probe_duration_ms(lesson.video_path.as_deref(), fallback_dur);
         let total_samples =
             ((total_dur_ms as f64 / 1000.0) * SAMPLE_RATE as f64) as usize + SAMPLE_RATE;
-        let mut timeline: Vec<i16> = vec![0; total_samples];
         let max_speed = cfg.max_speed.clamp(1.0, 1.5);
+
+        let tmp_audio_path =
+            std::path::PathBuf::from(format!("{}.tmp", lesson.out_audio_path.display()));
+        let mut sink = match self.audio.open_m4a_encoder(&tmp_audio_path) {
+            Ok(sink) => sink,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_audio_path);
+                return LessonResult {
+                    title: lesson.rel_title.clone(),
+                    status: "error".to_string(),
+                    translated_cues: vi_entries.len(),
+                    synthesized_utterances: 0,
+                    active_tts_model,
+                    error: Some(err),
+                };
+            }
+        };
+        let mut timeline = TimelineChunker::new();
 
         for (i, entry) in utterances.iter().enumerate() {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -585,15 +707,27 @@ impl<'a> DubEngine<'a> {
             let start_sample = ((entry.start_ms as f64 / 1000.0) * SAMPLE_RATE as f64) as usize;
             let write_len = trimmed
                 .len()
-                .min(timeline.len().saturating_sub(start_sample))
+                .min(total_samples.saturating_sub(start_sample))
                 .min(allowed_samples);
 
             if write_len > 0 {
                 apply_edge_fade(&mut trimmed[..write_len], FADE_SAMPLES);
-                for j in 0..write_len {
-                    let mixed = timeline[start_sample + j] as i32 + trimmed[j] as i32;
-                    timeline[start_sample + j] =
-                        mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                if let Err(err) = timeline.mix_at(
+                    start_sample,
+                    &trimmed[..write_len],
+                    sink.as_mut(),
+                    cancel_flag,
+                ) {
+                    let _ = fs::remove_file(&tmp_audio_path);
+                    let is_cancelled = cancel_flag.load(Ordering::Relaxed);
+                    return LessonResult {
+                        title: lesson.rel_title.clone(),
+                        status: if is_cancelled { "cancelled" } else { "error" }.to_string(),
+                        translated_cues: vi_entries.len(),
+                        synthesized_utterances: i,
+                        active_tts_model,
+                        error: Some(err),
+                    };
                 }
             }
 
@@ -602,13 +736,24 @@ impl<'a> DubEngine<'a> {
             }
         }
 
-        let tmp_audio_path =
-            std::path::PathBuf::from(format!("{}.tmp", lesson.out_audio_path.display()));
-        if let Err(err) = self.audio.encode_m4a(&timeline, &tmp_audio_path) {
+        if let Err(err) = timeline.finish(total_samples, sink.as_mut(), cancel_flag) {
             let _ = fs::remove_file(&tmp_audio_path);
+            let is_cancelled = cancel_flag.load(Ordering::Relaxed);
             return LessonResult {
                 title: lesson.rel_title.clone(),
-                status: "error".to_string(),
+                status: if is_cancelled { "cancelled" } else { "error" }.to_string(),
+                translated_cues: vi_entries.len(),
+                synthesized_utterances: utterances.len(),
+                active_tts_model,
+                error: Some(err),
+            };
+        }
+        if let Err(err) = sink.finish() {
+            let _ = fs::remove_file(&tmp_audio_path);
+            let is_cancelled = cancel_flag.load(Ordering::Relaxed);
+            return LessonResult {
+                title: lesson.rel_title.clone(),
+                status: if is_cancelled { "cancelled" } else { "error" }.to_string(),
                 translated_cues: vi_entries.len(),
                 synthesized_utterances: utterances.len(),
                 active_tts_model,

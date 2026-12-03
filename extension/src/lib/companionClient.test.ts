@@ -1,5 +1,6 @@
 import {describe, expect, it, vi} from 'vitest'
 import {CompanionClient, DEFAULT_COMPANION_PORT} from './companionClient'
+import {DEFAULT_SUBTITLE_STYLE} from './subtitleStyle'
 
 describe('CompanionClient', () => {
   it('fetches GET /health from 127.0.0.1:<port>', async () => {
@@ -72,6 +73,29 @@ describe('CompanionClient', () => {
       })
     )
     expect(res.cues[0].translated_text).toBe('Xin chào thế giới.')
+  })
+
+  it('fire-and-forget POST /api/style and swallows offline failures', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ok: true, status: 200})
+    const client = new CompanionClient(DEFAULT_COMPANION_PORT, mockFetch as unknown as typeof fetch)
+
+    await client.pushStyle(DEFAULT_SUBTITLE_STYLE)
+
+    expect(mockFetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:17890/api/style',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(DEFAULT_SUBTITLE_STYLE)
+      })
+    )
+
+    const offline = vi.fn().mockRejectedValue(new Error('offline'))
+    const offlineClient = new CompanionClient(
+      DEFAULT_COMPANION_PORT,
+      offline as unknown as typeof fetch
+    )
+    await expect(offlineClient.pushStyle(DEFAULT_SUBTITLE_STYLE)).resolves.toBeUndefined()
   })
 
   it('rejects on deadline when fetch never resolves', async () => {

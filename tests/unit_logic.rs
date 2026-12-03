@@ -4,7 +4,8 @@ use video_dubber::engine::{
     apply_edge_fade, compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence,
 };
 use video_dubber::srt::{
-    format_timestamp_ms, parse_srt_file, parse_timestamp_ms, write_srt_file, SrtEntry,
+    format_timestamp_ms, parse_srt_file, parse_timestamp_ms, wrap_entries_with_style,
+    write_srt_file, SrtEntry,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -642,4 +643,22 @@ fn test_preflight_api_key_guard() {
         ..Default::default()
     };
     assert!(check_preflight_api_key(&cfg_remote_with_key, &[&needs_translate]).is_ok());
+}
+
+#[test]
+fn style_export_wraps_long_cue_at_word_boundaries_and_keeps_timestamps() {
+    let entry = cue(1, 1_000, 2_500, "Xin chào các bạn đây là phụ đề mẫu");
+    let style = video_dubber::srt::SubtitleStyle {
+        max_chars_per_cue: 16,
+        max_lines: 4,
+        ..Default::default()
+    };
+
+    let out = wrap_entries_with_style(&[entry], &style);
+
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].start_ms, 1_000);
+    assert_eq!(out[0].end_ms, 2_500);
+    assert_eq!(out[0].index, 1);
+    assert_eq!(out[0].text, "Xin chào các bạn\nđây là phụ đề\nmẫu");
 }

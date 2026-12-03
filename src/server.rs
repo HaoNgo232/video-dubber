@@ -4,7 +4,8 @@ use crate::seams::{
     AppConfig, MediaAudioDownloader, NoopTranscriber, Transcriber, Translator, TtsEngine,
     TtsProviderMode,
 };
-use crate::srt::SrtEntry;
+use crate::srt::{SubtitleStyle, SrtEntry};
+use crate::store::SettingsStore;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -167,6 +168,7 @@ struct ServerState {
     transcriber_available: bool,
     shutdown: Arc<AtomicBool>,
     active_requests: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
+    style_db_path: PathBuf,
 }
 
 pub struct CompanionServer {
@@ -198,6 +200,26 @@ impl CompanionServer {
         downloader: Arc<dyn MediaAudioDownloader + Send + Sync>,
         transcriber: Arc<dyn Transcriber + Send + Sync>,
     ) -> Result<Self, String> {
+        Self::bind_with_deps_and_db(
+            bind_addr,
+            cfg,
+            translator,
+            tts,
+            downloader,
+            transcriber,
+            crate::store::default_db_path(),
+        )
+    }
+
+    pub fn bind_with_deps_and_db(
+        bind_addr: &str,
+        cfg: AppConfig,
+        translator: Arc<dyn Translator + Send + Sync>,
+        tts: Arc<dyn TtsEngine + Send + Sync>,
+        downloader: Arc<dyn MediaAudioDownloader + Send + Sync>,
+        transcriber: Arc<dyn Transcriber + Send + Sync>,
+        style_db_path: PathBuf,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind(bind_addr)
             .map_err(|e| format!("Failed to bind Companion Server on {}: {}", bind_addr, e))?;
         listener
@@ -220,6 +242,7 @@ impl CompanionServer {
             transcriber_available,
             shutdown: shutdown.clone(),
             active_requests: Mutex::new(HashMap::new()),
+            style_db_path,
         });
 
         let accept_thread = std::thread::spawn(move || {
@@ -339,11 +362,47 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
             write_json_response(&mut stream, 200, "OK", &json);
         }
+        ("GET", "/api/style") => handle_get_style(&mut stream, &state),
+        ("POST", "/api/style") => handle_post_style(&mut stream, &body_bytes, &state),
         ("POST", "/api/dub-batch") => handle_dub_batch(&mut stream, &body_bytes, &state),
         ("POST", "/api/transcribe-url") => handle_transcribe_url(&mut stream, &body_bytes, &state),
         ("POST", "/api/cancel") => handle_cancel(&mut stream, &body_bytes, &state),
         _ => write_json_response(&mut stream, 404, "Not Found", r#"{"error":"Not found"}"#),
     }
+}
+
+fn handle_get_style(stream: &mut TcpStream, state: &ServerState) {
+    let style = SettingsStore::open(&state.style_db_path)
+        .and_then(|store| store.load_style())
+        .unwrap_or_default();
+    let json = serde_json::to_string(&style).unwrap_or_else(|_| "{}".to_string());
+    write_json_response(stream, 200, "OK", &json);
+}
+
+fn handle_post_style(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState) {
+    let style = match serde_json::from_slice::<SubtitleStyle>(body_bytes) {
+        Ok(s) => s.normalized(),
+        Err(e) => {
+            let err_json = serde_json::json!({ "error": format!("Invalid JSON: {}", e) }).to_string();
+            write_json_response(stream, 400, "Bad Request", &err_json);
+            return;
+        }
+    };
+    let store = match SettingsStore::open(&state.style_db_path) {
+        Ok(store) => store,
+        Err(e) => {
+            let err_json = serde_json::json!({ "error": e }).to_string();
+            write_json_response(stream, 500, "Internal Server Error", &err_json);
+            return;
+        }
+    };
+    if let Err(e) = store.save_style(&style) {
+        let err_json = serde_json::json!({ "error": e }).to_string();
+        write_json_response(stream, 500, "Internal Server Error", &err_json);
+        return;
+    }
+    let json = serde_json::to_string(&style).unwrap_or_else(|_| "{}".to_string());
+    write_json_response(stream, 200, "OK", &json);
 }
 
 struct ActiveRequestGuard<'a> {

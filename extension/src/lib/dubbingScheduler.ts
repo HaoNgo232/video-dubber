@@ -189,6 +189,9 @@ export class DubbingScheduler {
 
   private abortInFlight(): void {
     this.epoch++
+    // Cancel clears any error backoff so playback can resume fetching immediately.
+    this.consecutiveErrors = 0
+    this.nextRetryAtMs = 0
     const reqIds = Array.from(this.activeRequests.keys())
     for (const controller of this.activeRequests.values()) {
       controller.abort()

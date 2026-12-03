@@ -2,8 +2,9 @@
 
 use clap::Parser;
 use video_dubber::adapters::{
-    check_environment, fetch_ninerouter_models, launch_vlc, open_folder_in_explorer, scan_course,
-    FfmpegAudioProcessor, HttpTranslator, HttpTtsEngine, HybridTranscriber,
+    check_environment, fetch_ninerouter_models, kill_media_children, launch_vlc,
+    open_folder_in_explorer, scan_course, FfmpegAudioProcessor, HttpTranslator, HttpTtsEngine,
+    HybridTranscriber,
 };
 use video_dubber::cli::{apply_cli_overrides, run_cli_with_engine, CliArgs};
 use video_dubber::engine::DubEngine;
@@ -400,6 +401,9 @@ fn main() {
         ui.set_active_tab(1);
     }
 
+    // Shared across workers; flipped on Stop and on quit.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+
     // System Tray & Companion Server lifecycle
     let tray_menu = Menu::new();
     let tray_status_item = MenuItem::new("Server: Off", false, None);
@@ -485,6 +489,7 @@ fn main() {
     {
         let ui_weak = ui.as_weak();
         let server_slot = companion_server.clone();
+        let quit_cancel = cancel_flag.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == show_hide_id {
                 let ui_w = ui_weak.clone();
@@ -499,10 +504,13 @@ fn main() {
                 });
             } else if event.id == quit_id {
                 let srv_slot = server_slot.clone();
+                let cancel_now = quit_cancel.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(srv) = srv_slot.lock().unwrap().take() {
                         srv.shutdown();
                     }
+                    cancel_now.store(true, Ordering::Relaxed);
+                    kill_media_children();
                     TRAY_ICON_SLOT.with(|slot| {
                         let _ = slot.borrow_mut().take();
                     });
@@ -540,7 +548,6 @@ fn main() {
 
     let lessons_state: Arc<Mutex<Vec<LessonItem>>> = Arc::new(Mutex::new(Vec::new()));
     let stage_map: Arc<Mutex<HashMap<usize, LessonStage>>> = Arc::new(Mutex::new(HashMap::new()));
-    let cancel_flag = Arc::new(AtomicBool::new(false));
 
     let spawn_fetch_models = {
         let ui_weak = ui.as_weak();
@@ -1160,12 +1167,15 @@ fn main() {
     {
         let ui_weak = ui.as_weak();
         let server_slot = companion_server.clone();
+        let quit_cancel = cancel_flag.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let _ = read_cfg_from_ui(&ui);
             }
             let server_active = server_slot.lock().unwrap().is_some();
             if !server_active {
+                quit_cancel.store(true, Ordering::Relaxed);
+                kill_media_children();
                 TRAY_ICON_SLOT.with(|slot| {
                     let _ = slot.borrow_mut().take();
                 });

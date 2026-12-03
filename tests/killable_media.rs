@@ -1,7 +1,15 @@
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use video_dubber::adapters::output_media_child;
+use video_dubber::adapters::{
+    is_media_child_tracked, kill_media_children, output_media_child, FfmpegAudioProcessor,
+};
+use video_dubber::seams::AudioProcessor;
+
+// kill_media_children() kills every tracked pid, so these tests must not run
+// in parallel or one test would reap another test's hanging child.
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
 fn hanging_child() -> std::process::Child {
@@ -21,6 +29,7 @@ fn hanging_child() -> std::process::Child {
 
 #[test]
 fn hanging_child_returns_error_on_deadline_instead_of_blocking_forever() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let child = hanging_child();
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
@@ -36,6 +45,7 @@ fn hanging_child_returns_error_on_deadline_instead_of_blocking_forever() {
 
 #[test]
 fn cancelled_child_returns_error_immediately() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let child = hanging_child();
     let cancel = AtomicBool::new(true);
     let start = Instant::now();
@@ -53,4 +63,65 @@ fn cancelled_child_returns_error_immediately() {
         "cancel must return fast, took {:?}",
         elapsed
     );
+}
+
+#[test]
+fn quitting_kills_tracked_media_children() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let child = hanging_child();
+    let pid = child.id();
+    let handle = std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        output_media_child(child, None, "quit kill", Duration::from_secs(60), &cancel)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !is_media_child_tracked(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        is_media_child_tracked(pid),
+        "running media child must be tracked"
+    );
+
+    kill_media_children();
+    let start = Instant::now();
+    let res = handle.join().expect("worker thread panicked");
+    assert!(
+        res.is_ok(),
+        "killed child should be reaped, got {:?}",
+        res.err()
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "quit kill must return fast, took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn cancelled_encode_leaves_no_partial_tmp_file() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::env::temp_dir().join(format!(
+        "video_dubber_cancel_encode_{}.m4a",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&out);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let out_bg = out.clone();
+
+    // 60s of silence so ffmpeg is mid-write when Stop lands.
+    let handle = std::thread::spawn(move || {
+        let pcm = vec![0i16; 48_000 * 60];
+        FfmpegAudioProcessor.encode_m4a(&pcm, &out_bg, &cancel_bg)
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    cancel.store(true, Ordering::Relaxed);
+    let res = handle.join().expect("encode thread panicked");
+
+    assert!(res.is_err(), "cancelled encode must return Err");
+    assert!(!out.exists(), "cancelled encode left {}", out.display());
+    let tmp = std::path::PathBuf::from(format!("{}.tmp", out.display()));
+    assert!(!tmp.exists(), "cancelled encode left {}", tmp.display());
 }

@@ -249,7 +249,12 @@ impl FakeAudioProcessor {
 }
 
 impl AudioProcessor for FakeAudioProcessor {
-    fn decode_pcm_s16le(&self, _raw_bytes: &[u8], atempo: Option<f32>) -> Result<Vec<i16>, String> {
+    fn decode_pcm_s16le(
+        &self,
+        _raw_bytes: &[u8],
+        atempo: Option<f32>,
+        _cancel_flag: &AtomicBool,
+    ) -> Result<Vec<i16>, String> {
         self.decode_calls.lock().unwrap().push(atempo);
         if atempo.is_none() {
             if let Some(pcm) = &self.custom_pcm {
@@ -265,7 +270,12 @@ impl AudioProcessor for FakeAudioProcessor {
         Ok(vec![1000i16; len])
     }
 
-    fn encode_m4a(&self, pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
+    fn encode_m4a(
+        &self,
+        pcm_samples: &[i16],
+        out_path: &Path,
+        _cancel_flag: &AtomicBool,
+    ) -> Result<(), String> {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -277,8 +287,56 @@ impl AudioProcessor for FakeAudioProcessor {
         Ok(())
     }
 
-    fn probe_duration_ms(&self, _video_path: Option<&Path>, fallback_ms: u64) -> u64 {
+    fn probe_duration_ms(
+        &self,
+        _video_path: Option<&Path>,
+        fallback_ms: u64,
+        _cancel_flag: &AtomicBool,
+    ) -> u64 {
         self.probe_dur_ms.unwrap_or(fallback_ms)
+    }
+}
+
+/// Blocks in decode until the shared cancel flag flips, then fails like a
+/// killed child would. Proves the live flag reaches the audio seam.
+struct CancelBlockingAudio {
+    entered: Arc<AtomicBool>,
+}
+
+impl AudioProcessor for CancelBlockingAudio {
+    fn decode_pcm_s16le(
+        &self,
+        _raw_bytes: &[u8],
+        _atempo: Option<f32>,
+        cancel_flag: &AtomicBool,
+    ) -> Result<Vec<i16>, String> {
+        self.entered.store(true, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        while !cancel_flag.load(Ordering::Relaxed) {
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                return Err("test timeout waiting for cancel".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err("Đã dừng theo yêu cầu".to_string())
+    }
+
+    fn encode_m4a(
+        &self,
+        _pcm_samples: &[i16],
+        _out_path: &Path,
+        _cancel_flag: &AtomicBool,
+    ) -> Result<(), String> {
+        Err("must not encode after cancel".to_string())
+    }
+
+    fn probe_duration_ms(
+        &self,
+        _video_path: Option<&Path>,
+        fallback_ms: u64,
+        _cancel_flag: &AtomicBool,
+    ) -> u64 {
+        fallback_ms
     }
 }
 
@@ -843,4 +901,46 @@ fn test_two_stage_pipeline_isolates_translation_error_and_cancels_cleanly() {
     let cancelled_res = engine.process_course(&cfg, &lessons, false, &cancel_now, &|_| {});
     assert_eq!(cancelled_res.len(), 3);
     assert!(cancelled_res.iter().all(|r| r.status == "cancelled"));
+}
+
+#[test]
+fn stop_reaches_in_flight_audio_worker_promptly() {
+    let tmp = TempDirGuard::new("cancel_audio");
+    let cfg = test_config(tmp.path());
+    let lesson = make_lesson(tmp.path(), "lesson_cancel", 2);
+    let translator = FakeTranslator::ok();
+    let tts = FakeTtsEngine::ok();
+    let entered = Arc::new(AtomicBool::new(false));
+    let audio = CancelBlockingAudio {
+        entered: entered.clone(),
+    };
+    let mut engine = DubEngine::new(&translator, &tts, &audio);
+    engine.retry_delay_ms = 0;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+
+    let (elapsed, res) = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            engine.process_lesson(&cfg, &lesson, false, &cancel_bg, &mut |_| {})
+        });
+        let wait_start = std::time::Instant::now();
+        while !entered.load(Ordering::SeqCst) {
+            assert!(
+                wait_start.elapsed() < std::time::Duration::from_secs(10),
+                "worker never reached audio decode"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let stop_start = std::time::Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        let res = worker.join().expect("worker panicked");
+        (stop_start.elapsed(), res)
+    });
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "stop took {:?}",
+        elapsed
+    );
+    assert_ne!(res.status, "done");
 }

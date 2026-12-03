@@ -277,18 +277,33 @@ impl Translator for CountingFakeTranslator {
 struct FakeAudioOk;
 
 impl AudioProcessor for FakeAudioOk {
-    fn decode_pcm_s16le(&self, _raw_bytes: &[u8], _atempo: Option<f32>) -> Result<Vec<i16>, String> {
+    fn decode_pcm_s16le(
+        &self,
+        _raw_bytes: &[u8],
+        _atempo: Option<f32>,
+        _cancel_flag: &AtomicBool,
+    ) -> Result<Vec<i16>, String> {
         Ok(vec![500i16; 4800])
     }
 
-    fn encode_m4a(&self, _pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
+    fn encode_m4a(
+        &self,
+        _pcm_samples: &[i16],
+        out_path: &Path,
+        _cancel_flag: &AtomicBool,
+    ) -> Result<(), String> {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         fs::write(out_path, b"fake-m4a").map_err(|e| e.to_string())
     }
 
-    fn probe_duration_ms(&self, _video_path: Option<&Path>, fallback_ms: u64) -> u64 {
+    fn probe_duration_ms(
+        &self,
+        _video_path: Option<&Path>,
+        fallback_ms: u64,
+        _cancel_flag: &AtomicBool,
+    ) -> u64 {
         fallback_ms
     }
 }
@@ -477,11 +492,21 @@ impl TtsEngine for OkTts {
 struct FailingEncodeAudio;
 
 impl AudioProcessor for FailingEncodeAudio {
-    fn decode_pcm_s16le(&self, _raw_bytes: &[u8], _atempo: Option<f32>) -> Result<Vec<i16>, String> {
+    fn decode_pcm_s16le(
+        &self,
+        _raw_bytes: &[u8],
+        _atempo: Option<f32>,
+        _cancel_flag: &AtomicBool,
+    ) -> Result<Vec<i16>, String> {
         Ok(vec![500i16; 4800])
     }
 
-    fn encode_m4a(&self, _pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
+    fn encode_m4a(
+        &self,
+        _pcm_samples: &[i16],
+        out_path: &Path,
+        _cancel_flag: &AtomicBool,
+    ) -> Result<(), String> {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -490,7 +515,12 @@ impl AudioProcessor for FailingEncodeAudio {
         Err("simulated encode failure".to_string())
     }
 
-    fn probe_duration_ms(&self, _video_path: Option<&Path>, fallback_ms: u64) -> u64 {
+    fn probe_duration_ms(
+        &self,
+        _video_path: Option<&Path>,
+        fallback_ms: u64,
+        _cancel_flag: &AtomicBool,
+    ) -> u64 {
         fallback_ms
     }
 }

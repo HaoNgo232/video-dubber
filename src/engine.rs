@@ -485,7 +485,7 @@ impl<'a> DubEngine<'a> {
         let fallback_dur = vi_entries.last().map(|e| e.end_ms + 2000).unwrap_or(5000);
         let total_dur_ms = self
             .audio
-            .probe_duration_ms(lesson.video_path.as_deref(), fallback_dur);
+            .probe_duration_ms(lesson.video_path.as_deref(), fallback_dur, cancel_flag.as_ref());
         let total_samples =
             ((total_dur_ms as f64 / 1000.0) * SAMPLE_RATE as f64) as usize + SAMPLE_RATE;
         let mut timeline: Vec<i16> = vec![0; total_samples];
@@ -529,7 +529,10 @@ impl<'a> DubEngine<'a> {
                 }
             };
 
-            let decoded = match self.audio.decode_pcm_s16le(&raw_bytes, None) {
+            let decoded = match self
+                .audio
+                .decode_pcm_s16le(&raw_bytes, None, cancel_flag.as_ref())
+            {
                 Ok(s) => s,
                 Err(err) => {
                     return LessonResult {
@@ -563,7 +566,10 @@ impl<'a> DubEngine<'a> {
             if dur_ms > allowed_ms {
                 let factor = ((dur_ms / allowed_ms) as f32).min(max_speed);
                 if factor > 1.02 {
-                    match self.audio.decode_pcm_s16le(&raw_bytes, Some(factor)) {
+                    match self
+                        .audio
+                        .decode_pcm_s16le(&raw_bytes, Some(factor), cancel_flag.as_ref())
+                    {
                         Ok(fast_decoded) => {
                             let fast_trimmed = trim_pcm_silence(&fast_decoded);
                             trimmed = compress_internal_silence(fast_trimmed, allowed_samples, SAMPLE_RATE);
@@ -604,7 +610,10 @@ impl<'a> DubEngine<'a> {
 
         let tmp_audio_path =
             std::path::PathBuf::from(format!("{}.tmp", lesson.out_audio_path.display()));
-        if let Err(err) = self.audio.encode_m4a(&timeline, &tmp_audio_path) {
+        if let Err(err) = self
+            .audio
+            .encode_m4a(&timeline, &tmp_audio_path, cancel_flag.as_ref())
+        {
             let _ = fs::remove_file(&tmp_audio_path);
             return LessonResult {
                 title: lesson.rel_title.clone(),

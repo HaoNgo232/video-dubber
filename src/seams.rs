@@ -292,9 +292,24 @@ pub trait TtsEngine: Sync {
 
 /// Seam 3: Audio decoding, time-stretching, probing, and encoding.
 pub trait AudioProcessor: Sync {
-    fn decode_pcm_s16le(&self, raw_bytes: &[u8], atempo: Option<f32>) -> Result<Vec<i16>, String>;
-    fn encode_m4a(&self, pcm_samples: &[i16], out_path: &Path) -> Result<(), String>;
-    fn probe_duration_ms(&self, video_path: Option<&Path>, fallback_ms: u64) -> u64;
+    fn decode_pcm_s16le(
+        &self,
+        raw_bytes: &[u8],
+        atempo: Option<f32>,
+        cancel_flag: &AtomicBool,
+    ) -> Result<Vec<i16>, String>;
+    fn encode_m4a(
+        &self,
+        pcm_samples: &[i16],
+        out_path: &Path,
+        cancel_flag: &AtomicBool,
+    ) -> Result<(), String>;
+    fn probe_duration_ms(
+        &self,
+        video_path: Option<&Path>,
+        fallback_ms: u64,
+        cancel_flag: &AtomicBool,
+    ) -> u64;
 }
 
 /// Seam 4: Speech-to-text subtitle generator.

@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -527,6 +527,73 @@ impl TtsEngine for HttpTtsEngine {
 /// Spec deadline: FFmpeg / Whisper / yt-dlp children die after 30 minutes.
 pub const MEDIA_CHILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// PIDs of media children that are still running, so quitting can kill them.
+static MEDIA_CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+struct MediaChildGuard(u32);
+
+impl MediaChildGuard {
+    fn register(pid: u32) -> Self {
+        MEDIA_CHILDREN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pid);
+        Self(pid)
+    }
+}
+
+impl Drop for MediaChildGuard {
+    fn drop(&mut self) {
+        MEDIA_CHILDREN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&pid| pid != self.0);
+    }
+}
+
+#[doc(hidden)]
+pub fn is_media_child_tracked(pid: u32) -> bool {
+    MEDIA_CHILDREN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&pid)
+}
+
+/// Kill every media child still running. Called on quit so no ffmpeg /
+/// whisper / yt-dlp process outlives the app.
+pub fn kill_media_children() {
+    let pids: Vec<u32> = {
+        let mut guard = MEDIA_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain(..).collect()
+    };
+    for pid in pids {
+        kill_process_tree(pid);
+    }
+}
+
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    let mut cmd = Command::new("taskkill");
+    apply_no_window(&mut cmd);
+    let _ = cmd
+        .arg("/PID")
+        .arg(pid.to_string())
+        .args(["/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(windows))]
+fn kill_process_tree(pid: u32) {
+    let _ = Command::new("kill")
+        .arg("-9")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Wait for a spawned media child, killing it on deadline or cancel.
 /// A hung child returns Err instead of blocking the worker forever.
 pub fn output_media_child(
@@ -537,6 +604,7 @@ pub fn output_media_child(
     cancel_flag: &AtomicBool,
 ) -> Result<Output, String> {
     let start = Instant::now();
+    let _tracked = MediaChildGuard::register(child.id());
     let stdin = child.stdin.take();
     std::thread::scope(|s| {
         let writer = s.spawn(move || -> std::io::Result<()> {
@@ -594,10 +662,10 @@ fn run_ffmpeg_with_stdin(
     child: std::process::Child,
     input: &[u8],
     op_name: &str,
+    cancel_flag: &AtomicBool,
 ) -> Result<std::process::Output, String> {
-    // shortcut: no cancel flag threads through AudioProcessor seam (ticket 02 wires cancel end-to-end).
-    let idle = AtomicBool::new(false);
-    let output = output_media_child(child, Some(input), op_name, MEDIA_CHILD_TIMEOUT, &idle)?;
+    let output =
+        output_media_child(child, Some(input), op_name, MEDIA_CHILD_TIMEOUT, cancel_flag)?;
     if !output.status.success() {
         return Err(format!(
             "{} failed: {}",
@@ -611,7 +679,12 @@ fn run_ffmpeg_with_stdin(
 pub struct FfmpegAudioProcessor;
 
 impl AudioProcessor for FfmpegAudioProcessor {
-    fn decode_pcm_s16le(&self, raw_bytes: &[u8], atempo: Option<f32>) -> Result<Vec<i16>, String> {
+    fn decode_pcm_s16le(
+        &self,
+        raw_bytes: &[u8],
+        atempo: Option<f32>,
+        cancel_flag: &AtomicBool,
+    ) -> Result<Vec<i16>, String> {
         let mut cmd = Command::new("ffmpeg");
         apply_no_window(&mut cmd);
         cmd.args(["-y", "-loglevel", "error", "-i", "pipe:0"]);
@@ -635,7 +708,7 @@ impl AudioProcessor for FfmpegAudioProcessor {
         let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn ffmpeg: {}", e))?;
-        let output = run_ffmpeg_with_stdin(child, raw_bytes, "ffmpeg decode")?;
+        let output = run_ffmpeg_with_stdin(child, raw_bytes, "ffmpeg decode", cancel_flag)?;
 
         let mut samples = Vec::with_capacity(output.stdout.len() / 2);
         for &[b0, b1] in output.stdout.as_chunks::<2>().0 {
@@ -644,8 +717,12 @@ impl AudioProcessor for FfmpegAudioProcessor {
         Ok(samples)
     }
 
-    fn encode_m4a(&self, pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
-        let tmp_path = PathBuf::from(format!("{}.tmp", out_path.display()));
+    fn encode_m4a(
+        &self,
+        pcm_samples: &[i16],
+        out_path: &Path,
+        cancel_flag: &AtomicBool,
+    ) -> Result<(), String> {
         let mut cmd = Command::new("ffmpeg");
         apply_no_window(&mut cmd);
         let child = cmd
@@ -670,7 +747,7 @@ impl AudioProcessor for FfmpegAudioProcessor {
                 "-f",
                 "mp4",
             ])
-            .arg(&tmp_path)
+            .arg(out_path)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -680,25 +757,31 @@ impl AudioProcessor for FfmpegAudioProcessor {
         for s in pcm_samples {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        if let Err(e) = run_ffmpeg_with_stdin(child, &bytes, "ffmpeg m4a encode") {
-            let _ = std::fs::remove_file(&tmp_path);
+        // Engine passes a `.tmp` path here and renames it on success, so a
+        // cancelled encode only has this one partial file to clean up.
+        if let Err(e) = run_ffmpeg_with_stdin(child, &bytes, "ffmpeg m4a encode", cancel_flag) {
+            let _ = std::fs::remove_file(out_path);
             return Err(e);
         }
-        let non_empty = std::fs::metadata(&tmp_path)
+        let non_empty = std::fs::metadata(out_path)
             .map(|m| m.len() > 0)
             .unwrap_or(false);
         if !non_empty {
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::remove_file(out_path);
             return Err("ffmpeg produced empty m4a output".to_string());
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, out_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("Failed to finalize {}: {}", out_path.display(), e));
         }
         Ok(())
     }
 
-    fn probe_duration_ms(&self, video_path: Option<&Path>, fallback_ms: u64) -> u64 {
+    fn probe_duration_ms(
+        &self,
+        video_path: Option<&Path>,
+        fallback_ms: u64,
+        cancel_flag: &AtomicBool,
+    ) -> u64 {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return fallback_ms;
+        }
         if let Some(vp) = video_path {
             let mut cmd = Command::new("ffprobe");
             apply_no_window(&mut cmd);
@@ -713,12 +796,14 @@ impl AudioProcessor for FfmpegAudioProcessor {
             .arg(vp)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-            // shortcut: probe has no cancel flag in seam; short deadline keeps UI responsive.
-            let idle = AtomicBool::new(false);
             if let Ok(child) = cmd.spawn() {
-                if let Ok(out) =
-                    output_media_child(child, None, "ffprobe", Duration::from_secs(30), &idle)
-                {
+                if let Ok(out) = output_media_child(
+                    child,
+                    None,
+                    "ffprobe",
+                    Duration::from_secs(30),
+                    cancel_flag,
+                ) {
                     if out.status.success() {
                         if let Ok(s) = String::from_utf8(out.stdout) {
                             if let Ok(secs) = s.trim().parse::<f64>() {

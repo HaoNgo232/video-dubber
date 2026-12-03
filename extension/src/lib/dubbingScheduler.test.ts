@@ -162,6 +162,38 @@ describe('DubbingScheduler', () => {
     expect(scheduler.getCueById('c6')?.audioData).not.toBeNull()
   })
 
+  it('clears error backoff when cancelling in-flight work on seek', async () => {
+    let attempts = 0
+    const dubBatch = vi.fn(async (req: DubBatchRequest) => {
+      attempts++
+      if (attempts === 1) {
+        throw new Error('companion offline')
+      }
+      return makeFakeResponse(req)
+    })
+
+    const scheduler = new DubbingScheduler({
+      videoId: 'vid-backoff',
+      targetLang: 'vi',
+      cues: makeCues(1, 10_000),
+      synthesisLookaheadMs: 10_000,
+      translateLookaheadMs: 10_000,
+      dubBatch,
+      cancel: vi.fn(async () => undefined)
+    })
+
+    await scheduler.updatePlayhead(0)
+    expect(attempts).toBe(1)
+    expect(scheduler.getCueById('c0')?.translated_text).toBe('')
+
+    // A seek aborts in-flight work; it must also drop the error backoff so
+    // playback can resume fetching immediately instead of waiting it out.
+    await scheduler.seek(0)
+
+    expect(attempts).toBe(2)
+    expect(scheduler.getCueById('c0')?.translated_text).toBe('VI:Sentence 0')
+  })
+
   it('replays audio from OPFS cache without calling server synthesis', async () => {
     const backend = createMemoryBackend()
     const cache = new OpfsAudioCache(backend)

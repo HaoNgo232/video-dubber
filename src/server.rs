@@ -275,6 +275,8 @@ fn tts_mode_label(model: &str) -> &'static str {
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
 
@@ -293,10 +295,21 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     let mut content_length: usize = 0;
+    let mut header_bytes: usize = request_line.len();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             break;
+        }
+        header_bytes += line.len();
+        if header_bytes > MAX_HEADER_BYTES {
+            write_json_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                r#"{"error":"Request headers too large"}"#,
+            );
+            return;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -313,7 +326,26 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 
     let mut body_bytes = Vec::new();
     if content_length > 0 {
-        body_bytes = vec![0u8; content_length.min(16 * 1024 * 1024)];
+        if content_length > MAX_BODY_BYTES {
+            // Drain in bounded chunks so the client receives the 413 instead of an RST.
+            let mut discard = [0u8; 8192];
+            let mut remaining = content_length;
+            while remaining > 0 {
+                let n = remaining.min(discard.len());
+                if reader.read_exact(&mut discard[..n]).is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+            write_json_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                r#"{"error":"Request body too large"}"#,
+            );
+            return;
+        }
+        body_bytes = vec![0u8; content_length];
         if reader.read_exact(&mut body_bytes).is_err() {
             write_json_response(&mut stream, 400, "Bad Request", r#"{"error":"Incomplete request body"}"#);
             return;
@@ -375,7 +407,11 @@ fn handle_cancel(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState)
         }
     };
 
-    let key = req.request_id.or(req.video_id).unwrap_or_default();
+    let key = req
+        .request_id
+        .filter(|s| !s.is_empty())
+        .or(req.video_id)
+        .unwrap_or_default();
     if key.is_empty() {
         write_json_response(
             stream,
@@ -934,6 +970,7 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+// Accepted risk (spec): loopback-only + CORS `*` lets any local web page reach the companion API; kept open for dev convenience, no auth by decision.
 const CORS_HEADERS: &str = "\
 Access-Control-Allow-Origin: *\r\n\
 Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\

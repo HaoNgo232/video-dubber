@@ -413,44 +413,15 @@ impl<'a> DubEngine<'a> {
                     "Đã dừng theo yêu cầu".to_string(),
                 ));
             }
-            let mut batch_out_opt = None;
-            let mut last_err = String::new();
-            for attempt in 0..3 {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return Err((
-                        "cancelled".to_string(),
-                        translated.len(),
-                        "Đã dừng theo yêu cầu".to_string(),
-                    ));
-                }
-                if attempt > 0 && self.retry_delay_ms > 0
-                    && Self::sleep_cancellable(self.retry_delay_ms * attempt as u64, cancel_flag) {
-                        return Err((
-                            "cancelled".to_string(),
-                            translated.len(),
-                            "Đã dừng theo yêu cầu".to_string(),
-                        ));
-                    }
-                match self.translator.translate_batch(cfg, chunk) {
-                    Ok(out) if out.len() == chunk.len() => {
-                        batch_out_opt = Some(out);
-                        break;
-                    }
-                    Ok(out) => {
-                        last_err = format!(
-                            "Số câu dịch trả về ({}) không khớp batch ({})",
-                            out.len(),
-                            chunk.len()
-                        );
-                    }
-                    Err(err) => {
-                        last_err = err;
-                    }
-                }
-            }
-            let batch_out = match batch_out_opt {
-                Some(out) => out,
-                None => return Err(("error".to_string(), translated.len(), last_err)),
+            let batch_out = match translate_batch_with_retry(
+                self.translator,
+                cfg,
+                chunk,
+                self.retry_delay_ms,
+                cancel_flag,
+            ) {
+                Ok(out) => out,
+                Err((status, err)) => return Err((status, translated.len(), err)),
             };
             translated.extend(batch_out);
             log(&format!(
@@ -669,7 +640,7 @@ impl<'a> DubEngine<'a> {
         }
     }
 
-    fn sleep_cancellable(total_ms: u64, cancel_flag: &AtomicBool) -> bool {
+    pub fn sleep_cancellable(total_ms: u64, cancel_flag: &AtomicBool) -> bool {
         let mut remaining = total_ms;
         while remaining > 0 {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -682,7 +653,7 @@ impl<'a> DubEngine<'a> {
         cancel_flag.load(Ordering::Relaxed)
     }
 
-    fn call_tts_with_fallback(
+    pub fn call_tts_with_fallback(
         &self,
         cfg: &AppConfig,
         text: &str,
@@ -690,21 +661,77 @@ impl<'a> DubEngine<'a> {
         cancel_flag: &AtomicBool,
         log: &mut dyn FnMut(&str),
     ) -> Result<Vec<u8>, String> {
-        let mut last_err = String::new();
-        let primary_attempts = if active_tts_model == FALLBACK_TTS_MODEL {
-            3
-        } else {
-            2
-        };
-        for attempt in 0..primary_attempts {
+        synthesize_tts_with_fallback(
+            self.tts,
+            cfg,
+            text,
+            active_tts_model,
+            self.retry_delay_ms,
+            cancel_flag,
+            log,
+        )
+    }
+}
+
+pub fn synthesize_tts_with_fallback(
+    tts: &dyn TtsEngine,
+    cfg: &AppConfig,
+    text: &str,
+    active_tts_model: &mut String,
+    retry_delay_ms: u64,
+    cancel_flag: &AtomicBool,
+    log: &mut dyn FnMut(&str),
+) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    let primary_attempts = if active_tts_model == FALLBACK_TTS_MODEL {
+        3
+    } else {
+        2
+    };
+    for attempt in 0..primary_attempts {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Đã dừng theo yêu cầu".to_string());
+        }
+        if attempt > 0
+            && retry_delay_ms > 0
+            && DubEngine::sleep_cancellable(retry_delay_ms, cancel_flag)
+        {
+            return Err("Đã dừng theo yêu cầu".to_string());
+        }
+        match tts.synthesize(cfg, active_tts_model, text) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                last_err = err.message.clone();
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Đã dừng theo yêu cầu".to_string());
+                }
+                if !err.is_retryable() {
+                    return Err(last_err);
+                }
+            }
+        }
+    }
+
+    if active_tts_model != FALLBACK_TTS_MODEL {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Đã dừng theo yêu cầu".to_string());
+        }
+        log(&format!(
+            "  [Fallback] {} bị lỗi/giới hạn ({}), chuyển sang {}...",
+            active_tts_model, last_err, FALLBACK_TTS_MODEL
+        ));
+        *active_tts_model = FALLBACK_TTS_MODEL.to_string();
+        for attempt in 0..3 {
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err("Đã dừng theo yêu cầu".to_string());
             }
-            if attempt > 0 && self.retry_delay_ms > 0
-                && Self::sleep_cancellable(self.retry_delay_ms, cancel_flag) {
-                    return Err("Đã dừng theo yêu cầu".to_string());
-                }
-            match self.tts.synthesize(cfg, active_tts_model, text) {
+            if attempt > 0
+                && retry_delay_ms > 0
+                && DubEngine::sleep_cancellable(retry_delay_ms * (1 << attempt), cancel_flag)
+            {
+                return Err("Đã dừng theo yêu cầu".to_string());
+            }
+            match tts.synthesize(cfg, active_tts_model, text) {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) => {
                     last_err = err.message.clone();
@@ -717,44 +744,44 @@ impl<'a> DubEngine<'a> {
                 }
             }
         }
+    }
 
-        if active_tts_model != FALLBACK_TTS_MODEL {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err("Đã dừng theo yêu cầu".to_string());
+    Err(last_err)
+}
+
+pub fn translate_batch_with_retry(
+    translator: &dyn Translator,
+    cfg: &AppConfig,
+    chunk: &[SrtEntry],
+    retry_delay_ms: u64,
+    cancel_flag: &AtomicBool,
+) -> Result<Vec<SrtEntry>, (String, String)> {
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(("cancelled".to_string(), "Đã dừng theo yêu cầu".to_string()));
+        }
+        if attempt > 0
+            && retry_delay_ms > 0
+            && DubEngine::sleep_cancellable(retry_delay_ms * attempt as u64, cancel_flag)
+        {
+            return Err(("cancelled".to_string(), "Đã dừng theo yêu cầu".to_string()));
+        }
+        match translator.translate_batch(cfg, chunk) {
+            Ok(out) if out.len() == chunk.len() => return Ok(out),
+            Ok(out) => {
+                last_err = format!(
+                    "Số câu dịch trả về ({}) không khớp batch ({})",
+                    out.len(),
+                    chunk.len()
+                );
             }
-            log(&format!(
-                "  [Fallback] {} bị lỗi/giới hạn ({}), chuyển sang {}...",
-                active_tts_model, last_err, FALLBACK_TTS_MODEL
-            ));
-            *active_tts_model = FALLBACK_TTS_MODEL.to_string();
-            for attempt in 0..3 {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return Err("Đã dừng theo yêu cầu".to_string());
-                }
-                if attempt > 0 && self.retry_delay_ms > 0
-                    && Self::sleep_cancellable(
-                        self.retry_delay_ms * (1 << attempt),
-                        cancel_flag,
-                    ) {
-                        return Err("Đã dừng theo yêu cầu".to_string());
-                    }
-                match self.tts.synthesize(cfg, active_tts_model, text) {
-                    Ok(bytes) => return Ok(bytes),
-                    Err(err) => {
-                        last_err = err.message.clone();
-                        if cancel_flag.load(Ordering::Relaxed) {
-                            return Err("Đã dừng theo yêu cầu".to_string());
-                        }
-                        if !err.is_retryable() {
-                            return Err(last_err);
-                        }
-                    }
-                }
+            Err(err) => {
+                last_err = err;
             }
         }
-
-        Err(last_err)
     }
+    Err(("error".to_string(), last_err))
 }
 
 pub fn compress_internal_silence(samples: &[i16], target_samples: usize, sample_rate: usize) -> Vec<i16> {

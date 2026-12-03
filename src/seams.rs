@@ -290,6 +290,12 @@ pub trait TtsEngine: Sync {
     ) -> Result<Vec<u8>, HttpError>;
 }
 
+/// Streaming PCM sink: keeps encode memory bounded regardless of timeline length.
+pub trait PcmSink {
+    fn write(&mut self, samples: &[i16]) -> Result<(), String>;
+    fn finish(self: Box<Self>) -> Result<(), String>;
+}
+
 /// Seam 3: Audio decoding, time-stretching, probing, and encoding.
 pub trait AudioProcessor: Sync {
     fn decode_pcm_s16le(
@@ -298,12 +304,7 @@ pub trait AudioProcessor: Sync {
         atempo: Option<f32>,
         cancel_flag: &AtomicBool,
     ) -> Result<Vec<i16>, String>;
-    fn encode_m4a(
-        &self,
-        pcm_samples: &[i16],
-        out_path: &Path,
-        cancel_flag: &AtomicBool,
-    ) -> Result<(), String>;
+    fn open_m4a_encoder(&self, out_path: &Path) -> Result<Box<dyn PcmSink>, String>;
     fn probe_duration_ms(
         &self,
         video_path: Option<&Path>,

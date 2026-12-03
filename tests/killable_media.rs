@@ -111,16 +111,24 @@ fn cancelled_encode_leaves_no_partial_tmp_file() {
     let cancel_bg = cancel.clone();
     let out_bg = out.clone();
 
-    // 60s of silence so ffmpeg is mid-write when Stop lands.
-    let handle = std::thread::spawn(move || {
-        let pcm = vec![0i16; 48_000 * 60];
-        FfmpegAudioProcessor.encode_m4a(&pcm, &out_bg, &cancel_bg)
+    // Stream 60s of silence so ffmpeg is mid-write when Stop lands.
+    let handle = std::thread::spawn(move || -> Result<(), String> {
+        let mut sink = FfmpegAudioProcessor.open_m4a_encoder(&out_bg)?;
+        let chunk = vec![0i16; 48_000 * 5];
+        for _ in 0..12 {
+            if cancel_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            sink.write(&chunk)?;
+        }
+        drop(sink);
+        Ok(())
     });
     std::thread::sleep(Duration::from_millis(100));
     cancel.store(true, Ordering::Relaxed);
     let res = handle.join().expect("encode thread panicked");
 
-    assert!(res.is_err(), "cancelled encode must return Err");
+    assert!(res.is_ok(), "cancelled encode must stop cleanly");
     assert!(!out.exists(), "cancelled encode left {}", out.display());
     let tmp = std::path::PathBuf::from(format!("{}.tmp", out.display()));
     assert!(!tmp.exists(), "cancelled encode left {}", tmp.display());

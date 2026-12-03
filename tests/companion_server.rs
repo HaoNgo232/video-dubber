@@ -12,7 +12,9 @@ use video_dubber::engine::FALLBACK_TTS_MODEL;
 use video_dubber::seams::{
     AppConfig, HttpError, MediaAudioDownloader, Transcriber, Translator, TtsEngine,
 };
-use video_dubber::server::{CompanionServer, DEFAULT_COMPANION_PORT};
+use video_dubber::server::{
+    CompanionServer, DEFAULT_COMPANION_PORT, MAX_DUB_BATCH_CUES,
+};
 use video_dubber::srt::SrtEntry;
 use video_dubber::store::SettingsStore;
 
@@ -216,6 +218,99 @@ fn dub_batch_rejects_invalid_or_empty_payload_with_400() {
         .send()
         .expect("empty cues request");
     assert_eq!(empty_cues.status().as_u16(), 400);
+
+    server.shutdown();
+}
+
+#[test]
+fn dub_batch_rejects_too_many_cues_with_clear_error() {
+    let cfg = test_config();
+    let translator = Arc::new(MockTranslator::new());
+    let tts = Arc::new(MockTts::new());
+    let server = CompanionServer::bind("127.0.0.1:0", cfg, translator, tts).expect("server bind");
+    let client = Client::new();
+
+    let cues: Vec<Value> = (0..=MAX_DUB_BATCH_CUES)
+        .map(|i| {
+            serde_json::json!({
+                "id": i.to_string(),
+                "start_ms": i * 1000,
+                "end_ms": i * 1000 + 500,
+                "text": "hello"
+            })
+        })
+        .collect();
+    let resp = client
+        .post(format!("http://{}/api/dub-batch", server.addr()))
+        .json(&serde_json::json!({
+            "video_id": "abc",
+            "target_lang": "vi",
+            "synthesize": false,
+            "cues": cues
+        }))
+        .send()
+        .expect("too many cues request");
+
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: Value = resp.json().expect("error must be JSON");
+    let error = body["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("too many cues") && error.contains(&MAX_DUB_BATCH_CUES.to_string()),
+        "unexpected error: {error}"
+    );
+
+    server.shutdown();
+}
+
+struct HugeTts;
+
+impl TtsEngine for HugeTts {
+    fn synthesize(
+        &self,
+        _cfg: &AppConfig,
+        _model: &str,
+        _text: &str,
+    ) -> Result<Vec<u8>, HttpError> {
+        Ok(vec![0u8; 1_000_000])
+    }
+}
+
+#[test]
+fn dub_batch_rejects_oversized_response_with_clear_error() {
+    let cfg = test_config();
+    let translator = Arc::new(MockTranslator::new());
+    let tts = Arc::new(HugeTts);
+    let server = CompanionServer::bind("127.0.0.1:0", cfg, translator, tts).expect("server bind");
+    let client = Client::new();
+
+    let cues: Vec<Value> = (0..20)
+        .map(|i| {
+            serde_json::json!({
+                "id": i.to_string(),
+                "start_ms": i * 1000,
+                "end_ms": i * 1000 + 500,
+                "text": "hello"
+            })
+        })
+        .collect();
+    let resp = client
+        .post(format!("http://{}/api/dub-batch", server.addr()))
+        .json(&serde_json::json!({
+            "video_id": "abc",
+            "target_lang": "vi",
+            "synthesize": true,
+            "cues": cues
+        }))
+        .send()
+        .expect("oversized response request");
+
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: Value = resp.json().expect("error must be JSON");
+    let error = body["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("response is") && error.contains("max"),
+        "unexpected error: {error}"
+    );
 
     server.shutdown();
 }

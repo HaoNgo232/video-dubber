@@ -1,6 +1,6 @@
 use crate::seams::{
     AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, MediaAudioDownloader,
-    Transcriber, Translator, TtsEngine, TtsProviderMode,
+    PcmSink, Transcriber, Translator, TtsEngine, TtsProviderMode,
 };
 use crate::srt::{is_valid_audio_artifact, is_valid_srt_artifact, parse_srt_str, SrtEntry};
 use reqwest::blocking::Client;
@@ -676,6 +676,93 @@ fn run_ffmpeg_with_stdin(
     Ok(output)
 }
 
+/// Streaming ffmpeg AAC sink. Holds the child process open so the timeline can be
+/// piped in chunks instead of materialised as one full-length PCM buffer.
+pub struct FfmpegM4aEncoder {
+    child: Arc<Mutex<Option<Child>>>,
+    stdin: Option<std::process::ChildStdin>,
+    out_path: PathBuf,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+    done: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl PcmSink for FfmpegM4aEncoder {
+    fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "ffmpeg encoder already finalized".to_string())?;
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        stdin
+            .write_all(&bytes)
+            .map_err(|e| format!("ffmpeg encoder write failed: {}", e))
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<(), String> {
+        self.stop_watchdog();
+        drop(self.stdin.take());
+        let child = self.child.lock().unwrap().take();
+        let Some(child) = child else {
+            self.finished = true;
+            let _ = fs::remove_file(&self.out_path);
+            return Err("ffmpeg encoder was killed before finishing".to_string());
+        };
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed waiting for ffmpeg m4a encode: {}", e))?;
+        self.finished = true;
+        let timed_out = self.timed_out.load(Ordering::Relaxed);
+        if !output.status.success() || timed_out {
+            let _ = fs::remove_file(&self.out_path);
+            let detail = String::from_utf8_lossy(&output.stderr);
+            return Err(if timed_out {
+                format!(
+                    "ffmpeg m4a encode timed out after {}s, child killed",
+                    MEDIA_CHILD_TIMEOUT.as_secs()
+                )
+            } else {
+                format!("ffmpeg m4a encode failed: {}", detail.trim())
+            });
+        }
+        let non_empty = fs::metadata(&self.out_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        if !non_empty {
+            let _ = fs::remove_file(&self.out_path);
+            return Err("ffmpeg produced empty m4a output".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl FfmpegM4aEncoder {
+    fn stop_watchdog(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.watchdog.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for FfmpegM4aEncoder {
+    fn drop(&mut self) {
+        self.stop_watchdog();
+        if self.finished {
+            return;
+        }
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_file(&self.out_path);
+    }
+}
+
 pub struct FfmpegAudioProcessor;
 
 impl AudioProcessor for FfmpegAudioProcessor {
@@ -717,15 +804,10 @@ impl AudioProcessor for FfmpegAudioProcessor {
         Ok(samples)
     }
 
-    fn encode_m4a(
-        &self,
-        pcm_samples: &[i16],
-        out_path: &Path,
-        cancel_flag: &AtomicBool,
-    ) -> Result<(), String> {
+    fn open_m4a_encoder(&self, out_path: &Path) -> Result<Box<dyn PcmSink>, String> {
         let mut cmd = Command::new("ffmpeg");
         apply_no_window(&mut cmd);
-        let child = cmd
+        let mut child = cmd
             .args([
                 "-y",
                 "-loglevel",
@@ -749,28 +831,52 @@ impl AudioProcessor for FfmpegAudioProcessor {
             ])
             .arg(out_path)
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Failed to spawn ffmpeg encoder: {}", e))?;
 
-        let mut bytes = Vec::with_capacity(pcm_samples.len() * 2);
-        for s in pcm_samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        // Engine passes a `.tmp` path here and renames it on success, so a
-        // cancelled encode only has this one partial file to clean up.
-        if let Err(e) = run_ffmpeg_with_stdin(child, &bytes, "ffmpeg m4a encode", cancel_flag) {
-            let _ = std::fs::remove_file(out_path);
-            return Err(e);
-        }
-        let non_empty = std::fs::metadata(out_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
-        if !non_empty {
-            let _ = std::fs::remove_file(out_path);
-            return Err("ffmpeg produced empty m4a output".to_string());
-        }
-        Ok(())
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open ffmpeg encoder stdin".to_string())?;
+        let child = Arc::new(Mutex::new(Some(child)));
+        let done = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let watchdog = {
+            let child = Arc::clone(&child);
+            let done = Arc::clone(&done);
+            let timed_out = Arc::clone(&timed_out);
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                loop {
+                    if done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    if done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if start.elapsed() >= MEDIA_CHILD_TIMEOUT {
+                        timed_out.store(true, Ordering::Relaxed);
+                        if let Some(child) = child.lock().unwrap().as_mut() {
+                            let _ = child.kill();
+                        }
+                        return;
+                    }
+                }
+            })
+        };
+
+        Ok(Box::new(FfmpegM4aEncoder {
+            child,
+            stdin: Some(stdin),
+            out_path: out_path.to_path_buf(),
+            watchdog: Some(watchdog),
+            done,
+            timed_out,
+            finished: false,
+        }))
     }
 
     fn probe_duration_ms(

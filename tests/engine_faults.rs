@@ -1,7 +1,7 @@
 use video_dubber::cli::{run_cli_with_engine, CliArgs};
 use video_dubber::engine::{DubEngine, FALLBACK_TTS_MODEL, SAMPLE_RATE};
 use video_dubber::seams::{
-    AppConfig, AudioProcessor, HttpError, LessonItem, Translator, TtsEngine,
+    AppConfig, AudioProcessor, HttpError, LessonItem, PcmSink, Translator, TtsEngine,
 };
 use video_dubber::srt::{parse_srt_file, SrtEntry};
 use std::fs;
@@ -213,7 +213,35 @@ struct FakeAudioProcessor {
     probe_dur_ms: Option<u64>,
     custom_pcm: Option<Vec<i16>>,
     decode_calls: Mutex<Vec<Option<f32>>>,
-    encode_calls: Mutex<Vec<(usize, PathBuf)>>,
+    encode_calls: Arc<Mutex<Vec<(usize, PathBuf)>>>,
+    max_chunk: Arc<AtomicUsize>,
+}
+
+struct FakePcmSink {
+    out_path: PathBuf,
+    total: usize,
+    encode_calls: Arc<Mutex<Vec<(usize, PathBuf)>>>,
+    max_chunk: Arc<AtomicUsize>,
+}
+
+impl PcmSink for FakePcmSink {
+    fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+        self.total += samples.len();
+        self.max_chunk.fetch_max(samples.len(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), String> {
+        if let Some(parent) = self.out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&self.out_path, b"FAKE_M4A").map_err(|e| e.to_string())?;
+        self.encode_calls
+            .lock()
+            .unwrap()
+            .push((self.total, self.out_path));
+        Ok(())
+    }
 }
 
 impl FakeAudioProcessor {
@@ -224,7 +252,8 @@ impl FakeAudioProcessor {
             probe_dur_ms: None,
             custom_pcm: None,
             decode_calls: Mutex::new(Vec::new()),
-            encode_calls: Mutex::new(Vec::new()),
+            encode_calls: Arc::new(Mutex::new(Vec::new())),
+            max_chunk: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -235,7 +264,8 @@ impl FakeAudioProcessor {
             probe_dur_ms: None,
             custom_pcm: Some(pcm),
             decode_calls: Mutex::new(Vec::new()),
-            encode_calls: Mutex::new(Vec::new()),
+            encode_calls: Arc::new(Mutex::new(Vec::new())),
+            max_chunk: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -245,6 +275,10 @@ impl FakeAudioProcessor {
 
     fn encode_calls(&self) -> Vec<(usize, PathBuf)> {
         self.encode_calls.lock().unwrap().clone()
+    }
+
+    fn max_chunk(&self) -> usize {
+        self.max_chunk.load(Ordering::Relaxed)
     }
 }
 
@@ -270,21 +304,13 @@ impl AudioProcessor for FakeAudioProcessor {
         Ok(vec![1000i16; len])
     }
 
-    fn encode_m4a(
-        &self,
-        pcm_samples: &[i16],
-        out_path: &Path,
-        _cancel_flag: &AtomicBool,
-    ) -> Result<(), String> {
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(out_path, b"FAKE_M4A").map_err(|e| e.to_string())?;
-        self.encode_calls
-            .lock()
-            .unwrap()
-            .push((pcm_samples.len(), out_path.to_path_buf()));
-        Ok(())
+    fn open_m4a_encoder(&self, out_path: &Path) -> Result<Box<dyn PcmSink>, String> {
+        Ok(Box::new(FakePcmSink {
+            out_path: out_path.to_path_buf(),
+            total: 0,
+            encode_calls: Arc::clone(&self.encode_calls),
+            max_chunk: Arc::clone(&self.max_chunk),
+        }))
     }
 
     fn probe_duration_ms(
@@ -299,6 +325,17 @@ impl AudioProcessor for FakeAudioProcessor {
 
 /// Blocks in decode until the shared cancel flag flips, then fails like a
 /// killed child would. Proves the live flag reaches the audio seam.
+struct NoopPcmSink;
+
+impl PcmSink for NoopPcmSink {
+    fn write(&mut self, _samples: &[i16]) -> Result<(), String> {
+        Ok(())
+    }
+    fn finish(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 struct CancelBlockingAudio {
     entered: Arc<AtomicBool>,
 }
@@ -321,13 +358,8 @@ impl AudioProcessor for CancelBlockingAudio {
         Err("Đã dừng theo yêu cầu".to_string())
     }
 
-    fn encode_m4a(
-        &self,
-        _pcm_samples: &[i16],
-        _out_path: &Path,
-        _cancel_flag: &AtomicBool,
-    ) -> Result<(), String> {
-        Err("must not encode after cancel".to_string())
+    fn open_m4a_encoder(&self, _out_path: &Path) -> Result<Box<dyn PcmSink>, String> {
+        Ok(Box::new(NoopPcmSink))
     }
 
     fn probe_duration_ms(
@@ -380,6 +412,42 @@ fn test_happy_path_full_dubbing() {
     let parsed_vi = parse_srt_file(&lesson.out_srt_path).unwrap();
     assert_eq!(parsed_vi.len(), 2);
     assert!(parsed_vi[0].text.starts_with("[VI] "));
+}
+
+#[test]
+fn long_timeline_streams_with_bounded_chunks() {
+    let tmp = TempDirGuard::new("long_timeline");
+    let cfg = test_config(tmp.path());
+    let lesson = make_lesson(tmp.path(), "lesson_long", 1);
+
+    let translator = FakeTranslator::ok();
+    let tts = FakeTtsEngine::ok();
+    let mut audio = FakeAudioProcessor::new(SAMPLE_RATE); // 1s utterance
+    let four_hours_ms = 4 * 60 * 60 * 1000u64;
+    audio.probe_dur_ms = Some(four_hours_ms);
+    let engine = make_engine(&translator, &tts, &audio);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let res = engine.process_lesson(&cfg, &lesson, false, &cancel, &mut |_| {});
+
+    assert_eq!(res.status, "done");
+    assert_eq!(res.error, None);
+
+    let encode_calls = audio.encode_calls();
+    assert_eq!(encode_calls.len(), 1);
+    let expected_samples =
+        ((four_hours_ms as f64 / 1000.0) * SAMPLE_RATE as f64) as usize + SAMPLE_RATE;
+    assert_eq!(
+        encode_calls[0].0, expected_samples,
+        "timeline must still cover the full video duration plus tail"
+    );
+    let bound = SAMPLE_RATE * 30;
+    assert!(
+        audio.max_chunk() <= bound,
+        "peak PCM chunk {} exceeded configured bound {}",
+        audio.max_chunk(),
+        bound
+    );
 }
 
 #[test]

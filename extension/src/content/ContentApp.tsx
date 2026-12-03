@@ -4,7 +4,7 @@ import {DubbedAudioPlayer} from '../lib/dubbedAudioPlayer'
 import {DubbingScheduler, type ScheduledCue} from '../lib/dubbingScheduler'
 import {createBrowserAudioCache, type OpfsAudioCache} from '../lib/opfsAudioCache'
 import {logEvent} from '../lib/logger'
-import {findActiveCue, type OverlayMode} from '../lib/subtitleSync'
+import {findActiveCue, decideBufferPause, type OverlayMode} from '../lib/subtitleSync'
 import type {DubBatchResult, TranscribeUrlResult} from '../shared/messages'
 import {
   DEFAULT_SETTINGS,
@@ -14,6 +14,7 @@ import {
   type ExtensionSettings
 } from '../shared/storage'
 import {SubtitleOverlay} from './SubtitleOverlay'
+import {shouldMountVideoPollers} from './videoPageGate'
 import {extractVideoId, fetchSegmentedCuesForVideo} from './youtubeExtractor'
 
 function nextMode(mode: OverlayMode): OverlayMode {
@@ -75,23 +76,25 @@ export default function ContentApp() {
       const nextCue =
         activeIndex >= 0 && activeIndex + 1 < cuesList.length ? cuesList[activeIndex + 1] : null
       setActiveCue(active)
-      if (dubbingEnabled && active && !active.translated_text) {
-        if (!video.paused) {
-          pausedForBufferingRef.current = true
-          video.pause()
-          logEvent('info', 'ContentApp', `paused for buffering at cue ${active.id}`)
-        }
+      const decision = decideBufferPause({
+        dubbingEnabled,
+        active,
+        pausedForBuffering: pausedForBufferingRef.current,
+        videoPaused: video.paused,
+        userInitiated: false
+      })
+      pausedForBufferingRef.current = decision.pausedForBuffering
+      if (decision.pauseVideo) {
+        video.pause()
+        logEvent('info', 'ContentApp', `paused for buffering at cue ${active?.id}`)
         const readyCount = cuesList.filter((c) => Boolean(c.translated_text)).length
         setStatusText(`Đang dịch & tạo giọng (${readyCount}/${cuesList.length} câu)…`)
-      } else if (dubbingEnabled && (!active || active.translated_text)) {
-        if (pausedForBufferingRef.current) {
-          pausedForBufferingRef.current = false
-          logEvent('info', 'ContentApp', `resumed from buffering at cue ${active?.id ?? 'none'}`)
-          void video.play().catch(() => undefined)
-        }
-        if (cuesList.length > 0) {
-          setStatusText(null)
-        }
+      } else if (decision.resumeVideo) {
+        logEvent('info', 'ContentApp', `resumed from buffering at cue ${active?.id ?? 'none'}`)
+        void video.play().catch(() => undefined)
+      }
+      if (dubbingEnabled && !decision.pauseVideo && cuesList.length > 0) {
+        setStatusText(null)
       }
       playerRef.current?.sync({
         cue: active,
@@ -278,6 +281,8 @@ export default function ContentApp() {
   ])
 
   useEffect(() => {
+    // No video page, no pollers: skip background work on feed/home/channel.
+    if (!shouldMountVideoPollers()) return
     const syncVideoElement = () => {
       const found = getYouTubeVideoElement()
       setVideoEl((prev) => (prev === found ? prev : found))
@@ -310,7 +315,20 @@ export default function ContentApp() {
       }
     }
 
+    const clearStall = () => {
+      if (pausedForBufferingRef.current) {
+        pausedForBufferingRef.current = false
+        logEvent('info', 'ContentApp', 'cleared buffering stall on user play/seek')
+      }
+    }
+
+    const onPlay = () => {
+      clearStall()
+      syncToVideo()
+    }
+
     const onSeeked = () => {
+      clearStall()
       const currentMs = Math.round(video.currentTime * 1000)
       player.handleSeek()
       if (settings.dubbingEnabled) {
@@ -321,14 +339,14 @@ export default function ContentApp() {
 
     syncToVideo()
     video.addEventListener('timeupdate', syncToVideo)
-    video.addEventListener('play', syncToVideo)
+    video.addEventListener('play', onPlay)
     video.addEventListener('pause', syncToVideo)
     video.addEventListener('ratechange', syncToVideo)
     video.addEventListener('seeked', onSeeked)
 
     return () => {
       video.removeEventListener('timeupdate', syncToVideo)
-      video.removeEventListener('play', syncToVideo)
+      video.removeEventListener('play', onPlay)
       video.removeEventListener('pause', syncToVideo)
       video.removeEventListener('ratechange', syncToVideo)
       video.removeEventListener('seeked', onSeeked)

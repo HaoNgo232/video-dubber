@@ -1,11 +1,13 @@
 import {useEffect, useState} from 'react'
 import {createPortal} from 'react-dom'
+import {formatStyledCue, type SubtitleStyle} from '../lib/subtitleStyle'
 import type {DisplayCue, OverlayMode} from '../lib/subtitleSync'
 
 interface SubtitleOverlayProps {
   cue: DisplayCue | null
   mode: OverlayMode
   statusText: string | null
+  style: SubtitleStyle
   ducked?: boolean
   dubbingEnabled?: boolean
   onCycleMode: () => void
@@ -23,6 +25,7 @@ export function SubtitleOverlay({
   cue,
   mode,
   statusText,
+  style,
   ducked = false,
   dubbingEnabled = true,
   onCycleMode,
@@ -82,6 +85,16 @@ export function SubtitleOverlay({
         )
       : null
 
+  const styled =
+    dubbingEnabled && mode !== 'hidden' && cue
+      ? formatStyledCue({
+          translatedText: cue.translated_text,
+          sourceText: cue.source_text,
+          mode,
+          style
+        })
+      : null
+
   return (
     <div
       className="vd-overlay-root"
@@ -129,14 +142,30 @@ export function SubtitleOverlay({
         </div>
       ) : null}
 
-      {dubbingEnabled && mode !== 'hidden' && cue ? (
-        <div className="vd-subtitle-box" role="region" aria-label="Dubbed subtitles">
-          {cue.translated_text ? (
-            <div className="vd-line-translated">{cue.translated_text}</div>
-          ) : null}
-          {mode === 'bilingual' ? (
-            <div className="vd-line-source">{cue.source_text}</div>
-          ) : null}
+      {styled ? (
+        <div
+          className="vd-subtitle-box"
+          role="region"
+          aria-label="Dubbed subtitles"
+          style={{
+            fontSize: style.fontSizePx,
+            color: style.textColor,
+            backgroundColor: style.backgroundColor,
+            top: style.position === 'top' ? 68 : undefined,
+            bottom: style.position === 'bottom' ? 68 : undefined
+          }}
+          data-vd-position={style.position}
+        >
+          {styled.translatedLines.map((line, i) => (
+            <div key={`t-${i}`} className="vd-line-translated">
+              {line}
+            </div>
+          ))}
+          {styled.sourceLines.map((line, i) => (
+            <div key={`s-${i}`} className="vd-line-source">
+              {line}
+            </div>
+          ))}
         </div>
       ) : null}
     </div>

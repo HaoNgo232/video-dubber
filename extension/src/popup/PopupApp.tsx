@@ -1,5 +1,11 @@
 import {useCallback, useEffect, useState} from 'react'
 import {DEFAULT_COMPANION_PORT, type HealthResponse} from '../lib/companionClient'
+import {
+  DEFAULT_SUBTITLE_STYLE,
+  formatStyledCue,
+  type SubtitlePosition,
+  type SubtitleStyle
+} from '../lib/subtitleStyle'
 import type {OverlayMode} from '../lib/subtitleSync'
 import type {HealthCheckResult} from '../shared/messages'
 import {
@@ -20,10 +26,22 @@ const OVERLAY_MODES: Array<{value: OverlayMode; label: string}> = [
   {value: 'hidden', label: 'Hidden'}
 ]
 
+const POSITIONS: Array<{value: SubtitlePosition; label: string}> = [
+  {value: 'top', label: 'Top'},
+  {value: 'bottom', label: 'Bottom'}
+]
+
+const PREVIEW_CUE = {
+  translated: 'Xin chào các bạn, đây là phụ đề mẫu tiếng Việt.',
+  source: 'Hello everyone, this is a sample subtitle cue.'
+}
+
 export default function PopupApp() {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS)
   const [portInput, setPortInput] = useState<string>(String(DEFAULT_COMPANION_PORT))
   const [conn, setConn] = useState<ConnectionState>({status: 'checking'})
+  const [styleOpen, setStyleOpen] = useState(false)
+  const [draft, setDraft] = useState<SubtitleStyle>(DEFAULT_SUBTITLE_STYLE)
 
   const checkHealth = useCallback(async (port: number) => {
     setConn({status: 'checking'})
@@ -53,6 +71,7 @@ export default function PopupApp() {
     void getSettings().then((loaded) => {
       setSettings(loaded)
       setPortInput(String(loaded.companionPort))
+      setDraft(loaded.style)
       void checkHealth(loaded.companionPort)
     })
   }, [checkHealth])
@@ -68,6 +87,23 @@ export default function PopupApp() {
     void saveSettings({overlayMode: mode})
   }
 
+  const openStyleEditor = () => {
+    setDraft(settings.style)
+    setStyleOpen(true)
+  }
+
+  const handleStyleApply = () => {
+    setSettings((prev) => ({...prev, style: draft}))
+    void saveSettings({style: draft})
+    setStyleOpen(false)
+  }
+
+  const preview = formatStyledCue({
+    translatedText: PREVIEW_CUE.translated,
+    sourceText: PREVIEW_CUE.source,
+    mode: settings.overlayMode === 'hidden' ? 'translated' : settings.overlayMode,
+    style: draft
+  })
   const handlePortSave = () => {
     const parsed = Number.parseInt(portInput, 10)
     const validPort =
@@ -176,6 +212,139 @@ export default function PopupApp() {
           </p>
         ) : null}
       </section>
+
+      <section className="popup-card">
+        <div className="row-between">
+          <span className="label">Subtitle Style</span>
+          <button type="button" className="secondary-btn" onClick={openStyleEditor}>
+            Customize
+          </button>
+        </div>
+        <p className="style-summary">
+          {draft.fontSizePx}px · {draft.maxCharsPerCue} chars · {draft.maxLines} lines ·{' '}
+          {draft.position === 'top' ? 'Top' : 'Bottom'}
+        </p>
+      </section>
+
+      {styleOpen ? (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Subtitle style">
+          <div className="modal">
+            <div
+              className="style-preview"
+              style={{
+                fontSize: draft.fontSizePx,
+                color: draft.textColor,
+                backgroundColor: draft.backgroundColor
+              }}
+            >
+              {preview.translatedLines.map((line, i) => (
+                <div key={`t-${i}`}>{line}</div>
+              ))}
+              {preview.sourceLines.map((line, i) => (
+                <div key={`s-${i}`} className="style-preview-source">
+                  {line}
+                </div>
+              ))}
+            </div>
+
+            <div className="field-group">
+              <label htmlFor="style-font-size" className="label">
+                Font size: {draft.fontSizePx}px
+              </label>
+              <input
+                id="style-font-size"
+                type="range"
+                min={12}
+                max={48}
+                value={draft.fontSizePx}
+                onChange={(e) => setDraft((d) => ({...d, fontSizePx: Number(e.target.value)}))}
+              />
+            </div>
+
+            <div className="style-grid">
+              <div className="field-group">
+                <label htmlFor="style-max-chars" className="label">
+                  Max chars/cue
+                </label>
+                <input
+                  id="style-max-chars"
+                  type="number"
+                  min={20}
+                  max={120}
+                  value={draft.maxCharsPerCue}
+                  onChange={(e) =>
+                    setDraft((d) => ({...d, maxCharsPerCue: Number(e.target.value) || 20}))
+                  }
+                  className="port-input"
+                />
+              </div>
+              <div className="field-group">
+                <label htmlFor="style-max-lines" className="label">
+                  Max lines
+                </label>
+                <input
+                  id="style-max-lines"
+                  type="number"
+                  min={1}
+                  max={4}
+                  value={draft.maxLines}
+                  onChange={(e) => setDraft((d) => ({...d, maxLines: Number(e.target.value) || 1}))}
+                  className="port-input"
+                />
+              </div>
+              <div className="field-group">
+                <label htmlFor="style-text-color" className="label">
+                  Text
+                </label>
+                <input
+                  id="style-text-color"
+                  type="color"
+                  value={draft.textColor}
+                  onChange={(e) => setDraft((d) => ({...d, textColor: e.target.value}))}
+                  className="color-input"
+                />
+              </div>
+              <div className="field-group">
+                <label htmlFor="style-bg-color" className="label">
+                  Background
+                </label>
+                <input
+                  id="style-bg-color"
+                  type="color"
+                  value={draft.backgroundColor}
+                  onChange={(e) => setDraft((d) => ({...d, backgroundColor: e.target.value}))}
+                  className="color-input"
+                />
+              </div>
+            </div>
+
+            <div className="field-group">
+              <span className="label">Position</span>
+              <div className="segmented segmented-2">
+                {POSITIONS.map((p) => (
+                  <button
+                    key={p.value}
+                    type="button"
+                    className={`seg-btn ${draft.position === p.value ? 'is-active' : ''}`}
+                    onClick={() => setDraft((d) => ({...d, position: p.value}))}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="modal-actions">
+              <button type="button" className="secondary-btn" onClick={() => setStyleOpen(false)}>
+                Cancel
+              </button>
+              <button type="button" className="primary-btn" onClick={handleStyleApply}>
+                Áp dụng
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </main>
   )
 }

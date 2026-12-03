@@ -391,6 +391,7 @@ export default function ContentApp() {
       cue={settings.dubbingEnabled ? activeCue : null}
       mode={settings.overlayMode}
       statusText={statusText}
+      style={settings.style}
       ducked={isDucked}
       dubbingEnabled={settings.dubbingEnabled}
       onCycleMode={handleCycleMode}

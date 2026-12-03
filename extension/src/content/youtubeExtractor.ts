@@ -210,7 +210,13 @@ export async function fetchSegmentedCuesForVideo(
     return null
   }
 
-  const payload: unknown = JSON.parse(rawText)
+  let payload: unknown
+  try {
+    payload = JSON.parse(rawText)
+  } catch {
+    logEvent('warn', 'youtubeExtractor', 'timedtext parse failed, falling back to transcribe-url')
+    return null
+  }
   const events = parseJson3Events(payload)
   const cues = segmentCaptionsIntoSentences(events)
   return {track, cues}

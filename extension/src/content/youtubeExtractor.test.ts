@@ -85,6 +85,22 @@ describe('fetchSegmentedCuesForVideo', () => {
     expect(calledUrl).toContain('fmt=json3')
   })
 
+  it('returns null without throwing on malformed timedtext JSON', async () => {
+    setupDomAndLocation('/api/timedtext?v=vid123&lang=en')
+    vi.stubGlobal('performance', {
+      getEntriesByType: vi.fn(() => [])
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        text: async () => 'not-json{{{'
+      }))
+    )
+
+    await expect(fetchSegmentedCuesForVideo('en')).resolves.toBeNull()
+  })
+
   it('returns null without throwing on network error', async () => {
     setupDomAndLocation('/api/timedtext?v=vid123&lang=en')
     vi.stubGlobal('performance', {

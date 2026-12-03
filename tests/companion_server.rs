@@ -1,7 +1,7 @@
 use clap::Parser;
 use reqwest::blocking::Client;
 use serde_json::Value;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -928,4 +928,86 @@ fn style_endpoint_round_trips_and_persists_to_settings_store() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
     }
+}
+
+#[test]
+fn dub_batch_rejects_oversized_body_with_413() {
+    let cfg = test_config();
+    let server = CompanionServer::bind(
+        "127.0.0.1:0",
+        cfg,
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+    )
+    .expect("server bind");
+
+    let big_body = vec![b'x'; 16 * 1024 * 1024 + 1];
+    let resp = Client::new()
+        .post(format!("http://{}/api/dub-batch", server.addr()))
+        .header("Content-Type", "application/json")
+        .body(big_body)
+        .send()
+        .expect("oversized request should get a response");
+    assert_eq!(resp.status().as_u16(), 413);
+
+    server.shutdown();
+}
+
+#[test]
+fn cancel_with_empty_request_id_falls_back_to_video_id() {
+    let cfg = test_config();
+    let server = CompanionServer::bind(
+        "127.0.0.1:0",
+        cfg,
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+    )
+    .expect("server bind");
+
+    let resp = Client::new()
+        .post(format!("http://{}/api/cancel", server.addr()))
+        .json(&serde_json::json!({ "request_id": "", "video_id": "vid_empty_key_probe" }))
+        .send()
+        .expect("cancel request should succeed");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().expect("JSON response");
+    assert_eq!(body["key"], "vid_empty_key_probe");
+    assert_eq!(body["cancelled"], false);
+
+    server.shutdown();
+}
+
+#[test]
+fn oversized_request_headers_are_rejected_with_431() {
+    let cfg = test_config();
+    let server = CompanionServer::bind(
+        "127.0.0.1:0",
+        cfg,
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+    )
+    .expect("server bind");
+
+    let mut stream = TcpStream::connect(server.addr()).expect("tcp connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set read timeout");
+    let pad = "x".repeat(70 * 1024);
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: {}\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+        server.addr(),
+        pad
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).expect("read response");
+    let head = String::from_utf8_lossy(&resp);
+    assert!(
+        head.starts_with("HTTP/1.1 431"),
+        "expected 431 status, got: {}",
+        &head[..head.len().min(32)]
+    );
+
+    server.shutdown();
 }

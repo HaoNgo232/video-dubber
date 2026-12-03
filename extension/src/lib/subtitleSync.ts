@@ -8,6 +8,49 @@ export interface DisplayCue {
   translated_text: string
 }
 
+export interface BufferStallInput {
+  dubbingEnabled: boolean
+  active: DisplayCue | null
+  pausedForBuffering: boolean
+  videoPaused: boolean
+  userInitiated: boolean
+}
+
+export interface BufferStallDecision {
+  pauseVideo: boolean
+  resumeVideo: boolean
+  pausedForBuffering: boolean
+}
+
+/**
+ * Decides whether to auto-pause a video stalled on an untranslated cue or to
+ * resume from such a stall. A user-initiated play/seek during a stall clears
+ * the stall flag so the video never re-pauses itself into a permanent stall.
+ */
+export function decideBufferPause(input: BufferStallInput): BufferStallDecision {
+  const {dubbingEnabled, active, pausedForBuffering, videoPaused, userInitiated} = input
+
+  if (!dubbingEnabled) {
+    return {pauseVideo: false, resumeVideo: false, pausedForBuffering: false}
+  }
+
+  if (pausedForBuffering && userInitiated) {
+    return {pauseVideo: false, resumeVideo: false, pausedForBuffering: false}
+  }
+
+  if (active && !active.translated_text) {
+    if (!videoPaused) {
+      return {pauseVideo: true, resumeVideo: false, pausedForBuffering: true}
+    }
+    return {pauseVideo: false, resumeVideo: false, pausedForBuffering}
+  }
+
+  if (pausedForBuffering) {
+    return {pauseVideo: false, resumeVideo: true, pausedForBuffering: false}
+  }
+  return {pauseVideo: false, resumeVideo: false, pausedForBuffering}
+}
+
 /**
  * Finds the cue active at `currentTimeMs` using binary search on sorted cues.
  */

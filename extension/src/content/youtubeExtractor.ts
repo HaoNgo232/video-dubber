@@ -156,8 +156,12 @@ async function resolvePotTimedTextUrl(videoId: string): Promise<string | null> {
     if (captured) break
   }
 
-  if (!wasPressed && ccBtn.getAttribute('aria-pressed') === 'true') {
-    ccBtn.click()
+  if (!wasPressed) {
+    setTimeout(() => {
+      if (ccBtn.getAttribute('aria-pressed') === 'true') {
+        ccBtn.click()
+      }
+    }, 80)
   }
   return captured
 }

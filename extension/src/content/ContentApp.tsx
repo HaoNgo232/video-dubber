@@ -317,6 +317,26 @@ export default function ContentApp() {
     }
   }, [settings.dubbingEnabled, syncPlaybackState])
 
+  useEffect(() => {
+    const STYLE_ID = 'vd-hide-yt-captions-style'
+    const shouldHide = settings.dubbingEnabled && settings.overlayMode !== 'hidden'
+    let styleEl = document.getElementById(STYLE_ID) as HTMLStyleElement | null
+    if (shouldHide) {
+      if (!styleEl) {
+        styleEl = document.createElement('style')
+        styleEl.id = STYLE_ID
+        styleEl.textContent =
+          '#movie_player .ytp-caption-window-container, .html5-video-player .ytp-caption-window-container { display: none !important; opacity: 0 !important; }'
+        document.head.appendChild(styleEl)
+      }
+    } else if (styleEl) {
+      styleEl.remove()
+    }
+    return () => {
+      document.getElementById(STYLE_ID)?.remove()
+    }
+  }, [settings.dubbingEnabled, settings.overlayMode])
+
   const handleCycleMode = () => {
     const updated = nextMode(settings.overlayMode)
     setSettings((prev) => ({...prev, overlayMode: updated}))

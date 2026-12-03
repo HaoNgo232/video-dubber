@@ -14,11 +14,20 @@ use video_dubber::server::CompanionServer;
 use video_dubber::store::{default_db_path, SettingsStore};
 use video_dubber::whisper_installer::install_local_whisper;
 use slint::{CloseRequestResponse, Model, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use video_dubber::seams::DEFAULT_COMPANION_PORT;
+use video_dubber::startup::{is_startup_enabled, set_startup_enabled, WindowsRunRegistry};
+
+thread_local! {
+    static TRAY_ICON_SLOT: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+}
 
 slint::include_modules!();
 
@@ -156,6 +165,81 @@ fn refresh_visible_lessons(
     ui.set_visible_lessons(ModelRc::from(Rc::new(VecModel::from(rows))));
 }
 
+fn parse_companion_port(raw: &str) -> u16 {
+    raw.trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_COMPANION_PORT)
+}
+
+fn load_tray_icon() -> tray_icon::Icon {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes)
+        .expect("embedded icon.png should decode")
+        .into_rgba8();
+    let (width, height) = img.dimensions();
+    tray_icon::Icon::from_rgba(img.into_raw(), width, height)
+        .expect("tray icon RGBA should be valid")
+}
+
+fn apply_companion_server_state(
+    ui: &AppWindow,
+    server_slot: &Arc<Mutex<Option<CompanionServer>>>,
+    status_item: &MenuItem,
+    enabled: bool,
+    cfg: &AppConfig,
+) {
+    if let Some(existing) = server_slot.lock().unwrap().take() {
+        existing.shutdown();
+    }
+    if !enabled {
+        ui.set_companion_running(false);
+        ui.set_companion_status_text(SharedString::from("Chưa bật (Off)"));
+        status_item.set_text("Server: Off");
+        return;
+    }
+
+    let bind_addr = format!("127.0.0.1:{}", cfg.companion_port);
+    let translator = match HttpTranslator::new() {
+        Ok(t) => Arc::new(t),
+        Err(e) => {
+            ui.set_companion_running(false);
+            ui.set_companion_status_text(SharedString::from(format!("Lỗi: {}", e)));
+            status_item.set_text("Server: Error");
+            append_log(ui, &format!("Lỗi khởi tạo Translator cho Companion Server: {}", e));
+            return;
+        }
+    };
+    let tts = match HttpTtsEngine::new() {
+        Ok(t) => Arc::new(t),
+        Err(e) => {
+            ui.set_companion_running(false);
+            ui.set_companion_status_text(SharedString::from(format!("Lỗi: {}", e)));
+            status_item.set_text("Server: Error");
+            append_log(ui, &format!("Lỗi khởi tạo TTS cho Companion Server: {}", e));
+            return;
+        }
+    };
+
+    match CompanionServer::bind(&bind_addr, cfg.clone(), translator, tts) {
+        Ok(srv) => {
+            let addr = srv.addr();
+            *server_slot.lock().unwrap() = Some(srv);
+            ui.set_companion_running(true);
+            ui.set_companion_status_text(SharedString::from(format!("Đang chạy ({})", addr)));
+            status_item.set_text(format!("Server: Running ({})", addr));
+            append_log(ui, &format!("Companion Server listening on http://{}", addr));
+        }
+        Err(e) => {
+            ui.set_companion_running(false);
+            ui.set_companion_status_text(SharedString::from(format!("Lỗi: {}", e)));
+            status_item.set_text("Server: Error");
+            append_log(ui, &format!("Lỗi khởi động Companion Server: {}", e));
+        }
+    }
+}
+
 fn read_cfg_from_ui_no_save(ui: &AppWindow) -> AppConfig {
     let mut cfg = AppConfig::load_file_only();
     cfg.ninerouter_url = ui.get_ninerouter_url().to_string();
@@ -173,6 +257,9 @@ fn read_cfg_from_ui_no_save(ui: &AppWindow) -> AppConfig {
     cfg.stt_model = ui.get_stt_model().to_string();
     cfg.input_dir = ui.get_input_dir().to_string();
     cfg.output_dir = ui.get_output_dir().to_string();
+    cfg.companion_enabled = ui.get_companion_enabled();
+    cfg.companion_port = parse_companion_port(&ui.get_companion_port());
+    cfg.start_on_windows_startup = ui.get_start_on_windows_startup();
     cfg
 }
 
@@ -250,7 +337,7 @@ fn append_log(ui: &AppWindow, line: &str) {
 
 fn main() {
     let args = CliArgs::parse();
-    if args.serve {
+    if args.serve && !args.tray {
         let mut cfg = AppConfig::load();
         apply_cli_overrides(&mut cfg, &args);
         let bind_addr = format!("127.0.0.1:{}", cfg.companion_port);
@@ -278,9 +365,14 @@ fn main() {
         std::process::exit(code);
     }
 
+    let start_in_tray = args.tray;
     let ui = AppWindow::new().unwrap();
     let file_cfg = AppConfig::load_file_only();
-    let cfg = AppConfig::load();
+    let mut cfg = AppConfig::load();
+    apply_cli_overrides(&mut cfg, &args);
+    if args.serve {
+        cfg.companion_enabled = true;
+    }
     ui.set_ninerouter_url(SharedString::from(cfg.ninerouter_url.as_str()));
     ui.set_ninerouter_key(SharedString::from(file_cfg.ninerouter_key.as_str()));
     ui.set_vieneu_url(SharedString::from(cfg.vieneu_url.as_str()));
@@ -298,8 +390,150 @@ fn main() {
     ui.set_stt_model(SharedString::from(cfg.stt_model.as_str()));
     ui.set_input_dir(SharedString::from(cfg.input_dir.as_str()));
     ui.set_output_dir(SharedString::from(cfg.output_dir.as_str()));
-    if cfg.ninerouter_key.trim().is_empty() {
+    ui.set_companion_enabled(cfg.companion_enabled);
+    ui.set_companion_port(SharedString::from(cfg.companion_port.to_string()));
+    let startup_checked = is_startup_enabled(&WindowsRunRegistry).unwrap_or(cfg.start_on_windows_startup);
+    ui.set_start_on_windows_startup(startup_checked);
+    if cfg.ninerouter_key.trim().is_empty() && !start_in_tray {
         ui.set_active_tab(1);
+    }
+
+    // System Tray & Companion Server lifecycle
+    let tray_menu = Menu::new();
+    let tray_status_item = MenuItem::new("Server: Off", false, None);
+    let tray_show_hide_item = MenuItem::new("Show / Hide Window", true, None);
+    let tray_quit_item = MenuItem::new("Quit", true, None);
+    let _ = tray_menu.append_items(&[
+        &tray_status_item,
+        &PredefinedMenuItem::separator(),
+        &tray_show_hide_item,
+        &PredefinedMenuItem::separator(),
+        &tray_quit_item,
+    ]);
+    let show_hide_id = tray_show_hide_item.id().clone();
+    let quit_id = tray_quit_item.id().clone();
+    let tray_icon_built = TrayIconBuilder::new()
+        .with_menu(Box::new(tray_menu))
+        .with_tooltip("Video Dubber")
+        .with_icon(load_tray_icon())
+        .build()
+        .ok();
+    TRAY_ICON_SLOT.with(|slot| {
+        *slot.borrow_mut() = tray_icon_built;
+    });
+
+    let companion_server: Arc<Mutex<Option<CompanionServer>>> = Arc::new(Mutex::new(None));
+    apply_companion_server_state(
+        &ui,
+        &companion_server,
+        &tray_status_item,
+        cfg.companion_enabled,
+        &cfg,
+    );
+
+    {
+        let ui_weak = ui.as_weak();
+        let server_slot = companion_server.clone();
+        let status_item = tray_status_item.clone();
+        ui.on_companion_toggled(move |enabled| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_companion_enabled(enabled);
+                let updated_cfg = read_cfg_from_ui(&ui);
+                apply_companion_server_state(&ui, &server_slot, &status_item, enabled, &updated_cfg);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let server_slot = companion_server.clone();
+        let status_item = tray_status_item.clone();
+        ui.on_companion_port_applied(move |port_str| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let port = parse_companion_port(&port_str);
+                ui.set_companion_port(SharedString::from(port.to_string()));
+                let updated_cfg = read_cfg_from_ui(&ui);
+                if updated_cfg.companion_enabled {
+                    apply_companion_server_state(&ui, &server_slot, &status_item, true, &updated_cfg);
+                }
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_windows_startup_toggled(move |enabled| {
+            if let Some(ui) = ui_weak.upgrade() {
+                match std::env::current_exe() {
+                    Ok(exe_path) => {
+                        if let Err(e) = set_startup_enabled(&mut WindowsRunRegistry, enabled, &exe_path) {
+                            ui.set_start_on_windows_startup(!enabled);
+                            append_log(&ui, &format!("Lỗi cài đặt khởi động cùng Windows: {}", e));
+                        } else {
+                            ui.set_start_on_windows_startup(enabled);
+                            let _ = read_cfg_from_ui(&ui);
+                        }
+                    }
+                    Err(e) => {
+                        ui.set_start_on_windows_startup(!enabled);
+                        append_log(&ui, &format!("Không thể xác định đường dẫn ứng dụng: {}", e));
+                    }
+                }
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let server_slot = companion_server.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if event.id == show_hide_id {
+                let ui_w = ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        if ui.window().is_visible() {
+                            let _ = ui.hide();
+                        } else {
+                            let _ = ui.show();
+                        }
+                    }
+                });
+            } else if event.id == quit_id {
+                let srv_slot = server_slot.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(srv) = srv_slot.lock().unwrap().take() {
+                        srv.shutdown();
+                    }
+                    TRAY_ICON_SLOT.with(|slot| {
+                        let _ = slot.borrow_mut().take();
+                    });
+                    let _ = slint::quit_event_loop();
+                });
+            }
+        }));
+    }
+    {
+        let ui_weak = ui.as_weak();
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            }
+            | TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let ui_w = ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        if ui.window().is_visible() {
+                            let _ = ui.hide();
+                        } else {
+                            let _ = ui.show();
+                        }
+                    }
+                });
+            }
+        }));
     }
 
     let lessons_state: Arc<Mutex<Vec<LessonItem>>> = Arc::new(Mutex::new(Vec::new()));
@@ -918,16 +1152,27 @@ fn main() {
         });
     }
 
-    // Save settings on window close
+    // Save settings on window close; hide to tray when Companion Server is active
     {
         let ui_weak = ui.as_weak();
+        let server_slot = companion_server.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let _ = read_cfg_from_ui(&ui);
+            }
+            let server_active = server_slot.lock().unwrap().is_some();
+            if !server_active {
+                TRAY_ICON_SLOT.with(|slot| {
+                    let _ = slot.borrow_mut().take();
+                });
+                let _ = slint::quit_event_loop();
             }
             CloseRequestResponse::HideWindow
         });
     }
 
-    ui.run().unwrap();
+    if !start_in_tray {
+        ui.show().unwrap();
+    }
+    slint::run_event_loop_until_quit().unwrap();
 }

@@ -81,6 +81,10 @@ pub struct CliArgs {
     /// Companion Server port (default from config = 17890)
     #[arg(long)]
     pub port: Option<u16>,
+
+    /// Start silently in the system tray without showing the main window
+    #[arg(long)]
+    pub tray: bool,
 }
 
 pub fn apply_cli_overrides(cfg: &mut AppConfig, args: &CliArgs) {

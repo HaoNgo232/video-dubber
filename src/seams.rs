@@ -34,6 +34,10 @@ pub struct AppConfig {
     pub tts_voice: String,
     #[serde(default = "default_companion_port")]
     pub companion_port: u16,
+    #[serde(default)]
+    pub companion_enabled: bool,
+    #[serde(default)]
+    pub start_on_windows_startup: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +123,8 @@ impl Default for AppConfig {
             tts_api_key: String::new(),
             tts_voice: String::new(),
             companion_port: DEFAULT_COMPANION_PORT,
+            companion_enabled: false,
+            start_on_windows_startup: false,
         }
     }
 }

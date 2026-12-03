@@ -635,6 +635,7 @@ fn test_cli_run_with_engine_filter_limit_only_translate_and_exit_codes() {
         jobs: Some(1),
         serve: false,
         port: None,
+        tray: false,
     };
 
     // 1. Empty filter match -> exit code 1

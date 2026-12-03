@@ -1,5 +1,11 @@
 import ReactDOM from 'react-dom/client'
 import ContentApp from './ContentApp'
+import {
+  createOverlayRoot,
+  ensureOverlayAttached,
+  findOverlayHost,
+  isOverlayAttached
+} from './overlayRoot'
 import './styles.css'
 
 /**
@@ -7,14 +13,8 @@ import './styles.css'
  * injection and calls the returned function on HMR/teardown to clean up.
  */
 export default function initial() {
-  const rootDiv = document.createElement('div')
-  rootDiv.setAttribute('data-video-dubber-root', 'true')
-  rootDiv.style.cssText =
-    'all: initial !important; position: absolute !important; inset: 0 !important; pointer-events: none !important; z-index: 60 !important;'
-  const playerHost =
-    document.querySelector('#movie_player, #shorts-player, .html5-video-player') ??
-    document.body
-  playerHost.appendChild(rootDiv)
+  const rootDiv = createOverlayRoot()
+  findOverlayHost().appendChild(rootDiv)
 
   const shadowRoot = rootDiv.attachShadow({mode: 'open'})
 
@@ -30,7 +30,16 @@ export default function initial() {
   const mountingPoint = ReactDOM.createRoot(shadowRoot)
   mountingPoint.render(<ContentApp />)
 
+  // YouTube's SPA swaps the player element on navigation without re-running
+  // content scripts; re-attach the overlay root when it gets orphaned.
+  const reattachTimer = window.setInterval(() => {
+    if (!isOverlayAttached(rootDiv)) {
+      ensureOverlayAttached(rootDiv)
+    }
+  }, 1000)
+
   return () => {
+    window.clearInterval(reattachTimer)
     mountingPoint.unmount()
     rootDiv.remove()
   }

@@ -5,11 +5,12 @@ use video_dubber::adapters::{
     check_environment, fetch_ninerouter_models, launch_vlc, open_folder_in_explorer, scan_course,
     FfmpegAudioProcessor, HttpTranslator, HttpTtsEngine, HybridTranscriber,
 };
-use video_dubber::cli::{run_cli_with_engine, CliArgs};
+use video_dubber::cli::{apply_cli_overrides, run_cli_with_engine, CliArgs};
 use video_dubber::engine::DubEngine;
 use video_dubber::seams::{
     check_preflight_api_key, AppConfig, CourseEvent, LessonItem, LessonStage,
 };
+use video_dubber::server::CompanionServer;
 use video_dubber::store::{default_db_path, SettingsStore};
 use video_dubber::whisper_installer::install_local_whisper;
 use slint::{CloseRequestResponse, Model, ModelRc, SharedString, VecModel};
@@ -249,6 +250,24 @@ fn append_log(ui: &AppWindow, line: &str) {
 
 fn main() {
     let args = CliArgs::parse();
+    if args.serve {
+        let mut cfg = AppConfig::load();
+        apply_cli_overrides(&mut cfg, &args);
+        let bind_addr = format!("127.0.0.1:{}", cfg.companion_port);
+        let translator = Arc::new(HttpTranslator::new().expect("HTTP translator init"));
+        let tts = Arc::new(HttpTtsEngine::new().expect("HTTP TTS init"));
+        let server = match CompanionServer::bind(&bind_addr, cfg, translator, tts) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        };
+        println!("Companion Server listening on http://{}", server.addr());
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
     if args.cli {
         let translator = HttpTranslator::new().expect("HTTP translator init");
         let tts = HttpTtsEngine::new().expect("HTTP TTS init");

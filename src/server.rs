@@ -1,0 +1,569 @@
+use crate::engine::{sanitize_tts_text, synthesize_tts_with_fallback, translate_batch_with_retry};
+use crate::seams::{AppConfig, Translator, TtsEngine, TtsProviderMode};
+use crate::srt::SrtEntry;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+pub use crate::seams::DEFAULT_COMPANION_PORT;
+
+fn deserialize_id_as_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        _ => Err(serde::de::Error::custom("id must be a string or number")),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DubBatchCueInput {
+    #[serde(deserialize_with = "deserialize_id_as_string")]
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DubBatchRequest {
+    pub video_id: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default = "default_target_lang")]
+    pub target_lang: String,
+    pub cues: Vec<DubBatchCueInput>,
+    #[serde(default)]
+    pub synthesize: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CancelRequest {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub video_id: Option<String>,
+}
+
+fn default_target_lang() -> String {
+    "vi".to_string()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DubBatchCueResult {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub source_text: String,
+    pub translated_text: String,
+    pub audio_base64: Option<String>,
+    pub audio_mime: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DubBatchResponse {
+    pub video_id: String,
+    pub target_lang: String,
+    pub active_tts_model: String,
+    pub cancelled: bool,
+    pub cues: Vec<DubBatchCueResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompanionCapabilities {
+    pub translate: bool,
+    pub tts: bool,
+    pub yt_dlp_available: bool,
+    pub transcriber_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+    pub chat_model: String,
+    pub tts_model: String,
+    pub tts_mode: String,
+    pub capabilities: CompanionCapabilities,
+}
+
+struct ServerState {
+    cfg: AppConfig,
+    translator: Arc<dyn Translator + Send + Sync>,
+    tts: Arc<dyn TtsEngine + Send + Sync>,
+    shutdown: Arc<AtomicBool>,
+    active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+pub struct CompanionServer {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl CompanionServer {
+    pub fn bind(
+        bind_addr: &str,
+        cfg: AppConfig,
+        translator: Arc<dyn Translator + Send + Sync>,
+        tts: Arc<dyn TtsEngine + Send + Sync>,
+    ) -> Result<Self, String> {
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|e| format!("Failed to bind Companion Server on {}: {}", bind_addr, e))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Failed to configure nonblocking listener: {}", e))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read local_addr: {}", e))?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(ServerState {
+            cfg,
+            translator,
+            tts,
+            shutdown: shutdown.clone(),
+            active_requests: Mutex::new(HashMap::new()),
+        });
+
+        let accept_thread = std::thread::spawn(move || {
+            while !state.shutdown.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        let st = state.clone();
+                        std::thread::spawn(move || handle_connection(stream, st));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for CompanionServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn tts_mode_label(model: &str) -> &'static str {
+    match AppConfig::tts_mode(model) {
+        TtsProviderMode::EdgeTts => "edge-tts",
+        TtsProviderMode::VieNeuTts => "vieneu-tts",
+        TtsProviderMode::OpenAiCompatible => "openai-compatible",
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+
+    let mut reader = match stream.try_clone() {
+        Ok(cloned) => BufReader::new(cloned),
+        Err(_) => return,
+    };
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("");
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
+
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = val.trim().parse::<usize>() {
+                    content_length = len;
+                }
+            }
+        }
+    }
+
+    let mut body_bytes = Vec::new();
+    if content_length > 0 {
+        body_bytes = vec![0u8; content_length.min(16 * 1024 * 1024)];
+        if reader.read_exact(&mut body_bytes).is_err() {
+            write_json_response(&mut stream, 400, "Bad Request", r#"{"error":"Incomplete request body"}"#);
+            return;
+        }
+    }
+
+    match (method, path) {
+        ("OPTIONS", _) => write_empty_response(&mut stream, 204, "No Content"),
+        ("GET", "/health") => {
+            let resp = HealthResponse {
+                status: "ok".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                chat_model: state.cfg.chat_model.clone(),
+                tts_model: state.cfg.tts_model.clone(),
+                tts_mode: tts_mode_label(&state.cfg.tts_model).to_string(),
+                capabilities: CompanionCapabilities {
+                    translate: true,
+                    tts: true,
+                    yt_dlp_available: false,
+                    transcriber_available: false,
+                },
+            };
+            let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+            write_json_response(&mut stream, 200, "OK", &json);
+        }
+        ("POST", "/api/dub-batch") => handle_dub_batch(&mut stream, &body_bytes, &state),
+        ("POST", "/api/cancel") => handle_cancel(&mut stream, &body_bytes, &state),
+        _ => write_json_response(&mut stream, 404, "Not Found", r#"{"error":"Not found"}"#),
+    }
+}
+
+struct ActiveRequestGuard<'a> {
+    state: &'a ServerState,
+    key: String,
+}
+
+impl Drop for ActiveRequestGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.active_requests.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn handle_cancel(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState) {
+    let req: CancelRequest = match serde_json::from_slice(body_bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            let err_json = serde_json::json!({ "error": format!("Invalid JSON: {}", e) }).to_string();
+            write_json_response(stream, 400, "Bad Request", &err_json);
+            return;
+        }
+    };
+
+    let key = req.request_id.or(req.video_id).unwrap_or_default();
+    if key.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":"request_id or video_id is required"}"#,
+        );
+        return;
+    }
+
+    let cancelled = if let Ok(map) = state.active_requests.lock() {
+        if let Some(flag) = map.get(&key) {
+            flag.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let json = serde_json::json!({ "cancelled": cancelled, "key": key }).to_string();
+    write_json_response(stream, 200, "OK", &json);
+}
+
+fn spawn_disconnect_watcher(
+    stream: &TcpStream,
+    cancel_flag: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) -> (Arc<AtomicBool>, Option<JoinHandle<()>>) {
+    let watcher_done = Arc::new(AtomicBool::new(false));
+    let Ok(peer_stream) = stream.try_clone() else {
+        return (watcher_done, None);
+    };
+    let _ = peer_stream.set_read_timeout(Some(Duration::from_millis(25)));
+    let done_clone = watcher_done.clone();
+    let handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 1];
+        while !done_clone.load(Ordering::Relaxed) {
+            if shutdown.load(Ordering::Relaxed) {
+                cancel_flag.store(true, Ordering::Relaxed);
+                break;
+            }
+            match peer_stream.peek(&mut buf) {
+                Ok(0) => {
+                    cancel_flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Ok(_) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => {
+                    cancel_flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    });
+    (watcher_done, Some(handle))
+}
+
+fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState) {
+    let req: DubBatchRequest = match serde_json::from_slice(body_bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            let err_json = serde_json::json!({ "error": format!("Invalid JSON: {}", e) }).to_string();
+            write_json_response(stream, 400, "Bad Request", &err_json);
+            return;
+        }
+    };
+
+    if req.cues.is_empty() {
+        write_json_response(stream, 400, "Bad Request", r#"{"error":"cues must not be empty"}"#);
+        return;
+    }
+
+    let cancel_key = req
+        .request_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| req.video_id.clone());
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.active_requests.lock() {
+        map.insert(cancel_key.clone(), cancel_flag.clone());
+    }
+    let _guard = ActiveRequestGuard {
+        state,
+        key: cancel_key,
+    };
+
+    let (watcher_done, watcher_handle) =
+        spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());
+
+    let srt_entries: Vec<SrtEntry> = req
+        .cues
+        .iter()
+        .enumerate()
+        .map(|(i, c)| SrtEntry {
+            index: i + 1,
+            start_ms: c.start_ms,
+            end_ms: c.end_ms,
+            text: c.text.clone(),
+        })
+        .collect();
+
+    let mut translated = Vec::with_capacity(srt_entries.len());
+    let mut cancelled = false;
+    for chunk in srt_entries.chunks(30) {
+        if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        match translate_batch_with_retry(
+            state.translator.as_ref(),
+            &state.cfg,
+            chunk,
+            200,
+            &cancel_flag,
+        ) {
+            Ok(out) => translated.extend(out),
+            Err((status, err)) => {
+                watcher_done.store(true, Ordering::Relaxed);
+                if let Some(h) = watcher_handle {
+                    let _ = h.join();
+                }
+                if status == "cancelled" {
+                    let resp = DubBatchResponse {
+                        video_id: req.video_id,
+                        target_lang: req.target_lang,
+                        active_tts_model: state.cfg.tts_model.clone(),
+                        cancelled: true,
+                        cues: Vec::new(),
+                    };
+                    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+                    write_json_response(stream, 200, "OK", &json);
+                    return;
+                }
+                let err_json = serde_json::json!({ "error": err }).to_string();
+                write_json_response(stream, 502, "Bad Gateway", &err_json);
+                return;
+            }
+        }
+    }
+
+    let mut active_tts_model = state.cfg.tts_model.clone();
+    let mut cues = Vec::with_capacity(translated.len());
+    if !cancelled {
+        for (input, tr) in req.cues.into_iter().zip(translated) {
+            if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let mut audio_base64 = None;
+            let mut audio_mime = None;
+            let mut cue_error = None;
+
+            if req.synthesize {
+                let clean_text = sanitize_tts_text(&tr.text);
+                if !clean_text.is_empty() {
+                    match synthesize_tts_with_fallback(
+                        state.tts.as_ref(),
+                        &state.cfg,
+                        &clean_text,
+                        &mut active_tts_model,
+                        200,
+                        &cancel_flag,
+                        &mut |_| {},
+                    ) {
+                        Ok(bytes) => {
+                            audio_mime = Some(detect_audio_mime(&bytes).to_string());
+                            audio_base64 = Some(encode_base64(&bytes));
+                        }
+                        Err(err) => {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                cancelled = true;
+                                break;
+                            }
+                            cue_error = Some(err);
+                        }
+                    }
+                }
+            }
+
+            cues.push(DubBatchCueResult {
+                id: input.id,
+                start_ms: input.start_ms,
+                end_ms: input.end_ms,
+                source_text: input.text,
+                translated_text: tr.text,
+                audio_base64,
+                audio_mime,
+                error: cue_error,
+            });
+        }
+    }
+
+    watcher_done.store(true, Ordering::Relaxed);
+    if let Some(h) = watcher_handle {
+        let _ = h.join();
+    }
+
+    let resp = DubBatchResponse {
+        video_id: req.video_id,
+        target_lang: req.target_lang,
+        active_tts_model,
+        cancelled,
+        cues,
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+    write_json_response(stream, 200, "OK", &json);
+}
+
+fn detect_audio_mime(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        "audio/wav"
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        "audio/ogg"
+    } else {
+        "audio/mpeg"
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn write_empty_response(stream: &mut TcpStream, status: u16, reason: &str) {
+    let header = format!(
+        "HTTP/1.1 {} {}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+         Access-Control-Max-Age: 86400\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n",
+        status, reason
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, json_body: &str) {
+    let bytes = json_body.as_bytes();
+    let header = format!(
+        "HTTP/1.1 {} {}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+         Access-Control-Max-Age: 86400\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        status,
+        reason,
+        bytes.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(bytes);
+    let _ = stream.flush();
+}

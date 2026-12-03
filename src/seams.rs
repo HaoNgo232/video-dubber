@@ -32,6 +32,8 @@ pub struct AppConfig {
     pub tts_api_key: String,
     #[serde(default)]
     pub tts_voice: String,
+    #[serde(default = "default_companion_port")]
+    pub companion_port: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,12 @@ fn default_stt_provider() -> String {
 
 fn default_stt_model() -> String {
     "whisper-large-v3-turbo".to_string()
+}
+
+pub const DEFAULT_COMPANION_PORT: u16 = 17890;
+
+fn default_companion_port() -> u16 {
+    DEFAULT_COMPANION_PORT
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +118,7 @@ impl Default for AppConfig {
             tts_api_url: String::new(),
             tts_api_key: String::new(),
             tts_voice: String::new(),
+            companion_port: DEFAULT_COMPANION_PORT,
         }
     }
 }

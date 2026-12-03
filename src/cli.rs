@@ -73,18 +73,17 @@ pub struct CliArgs {
     /// Number of parallel lesson jobs (1..8, default from config = 3)
     #[arg(long, short = 'j')]
     pub jobs: Option<usize>,
+
+    /// Run the local HTTP Companion Server on 127.0.0.1:<port>
+    #[arg(long)]
+    pub serve: bool,
+
+    /// Companion Server port (default from config = 17890)
+    #[arg(long)]
+    pub port: Option<u16>,
 }
 
-#[derive(Serialize)]
-pub struct CliSummary {
-    pub total: usize,
-    pub succeeded: usize,
-    pub failed: usize,
-    pub results: Vec<LessonResult>,
-}
-
-pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
-    let mut cfg = AppConfig::load();
+pub fn apply_cli_overrides(cfg: &mut AppConfig, args: &CliArgs) {
     if let Some(v) = &args.input {
         cfg.input_dir = v.clone();
     }
@@ -118,6 +117,22 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
     if let Some(j) = args.jobs {
         cfg.concurrency = j.clamp(1, 8);
     }
+    if let Some(p) = args.port {
+        cfg.companion_port = p;
+    }
+}
+
+#[derive(Serialize)]
+pub struct CliSummary {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub results: Vec<LessonResult>,
+}
+
+pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
+    let mut cfg = AppConfig::load();
+    apply_cli_overrides(&mut cfg, args);
 
     let mut lessons = scan_course(
         PathBuf::from(&cfg.input_dir).as_path(),

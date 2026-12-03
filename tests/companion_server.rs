@@ -1,0 +1,461 @@
+use clap::Parser;
+use reqwest::blocking::Client;
+use serde_json::Value;
+use std::io::Write;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use video_dubber::cli::{apply_cli_overrides, CliArgs};
+use video_dubber::engine::FALLBACK_TTS_MODEL;
+use video_dubber::seams::{AppConfig, HttpError, Translator, TtsEngine};
+use video_dubber::server::{CompanionServer, DEFAULT_COMPANION_PORT};
+use video_dubber::srt::SrtEntry;
+
+struct MockTranslator {
+    calls: AtomicUsize,
+}
+
+impl MockTranslator {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Translator for MockTranslator {
+    fn translate_batch(
+        &self,
+        _cfg: &AppConfig,
+        cues: &[SrtEntry],
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(cues
+            .iter()
+            .map(|c| SrtEntry {
+                index: c.index,
+                start_ms: c.start_ms,
+                end_ms: c.end_ms,
+                text: format!("[vi] {}", c.text),
+            })
+            .collect())
+    }
+}
+
+struct MockTts {
+    calls: AtomicUsize,
+}
+
+impl MockTts {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl TtsEngine for MockTts {
+    fn synthesize(
+        &self,
+        _cfg: &AppConfig,
+        _model: &str,
+        _text: &str,
+    ) -> Result<Vec<u8>, HttpError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(b"ID3_FAKE_MP3_BYTES".to_vec())
+    }
+}
+
+fn test_config() -> AppConfig {
+    AppConfig {
+        ninerouter_url: "http://127.0.0.1:0".to_string(),
+        ninerouter_key: "test-key".to_string(),
+        chat_model: "gpt-4o-mini".to_string(),
+        tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
+        ..AppConfig::default()
+    }
+}
+
+#[test]
+fn health_endpoint_returns_readiness_version_provider_and_cors_headers() {
+    let cfg = test_config();
+    assert_eq!(cfg.companion_port, DEFAULT_COMPANION_PORT);
+    assert_eq!(DEFAULT_COMPANION_PORT, 17890);
+
+    let translator = Arc::new(MockTranslator::new());
+    let tts = Arc::new(MockTts::new());
+    let server = CompanionServer::bind("127.0.0.1:0", cfg, translator, tts)
+        .expect("companion server should bind to ephemeral localhost port");
+
+    let base_url = format!("http://{}", server.addr());
+    let client = Client::new();
+
+    let resp = client
+        .get(format!("{}/health", base_url))
+        .header("Origin", "chrome-extension://abcdefghijklmnop")
+        .send()
+        .expect("GET /health should succeed");
+
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    assert!(resp
+        .headers()
+        .get("access-control-allow-methods")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("POST"));
+
+    let body: Value = resp.json().expect("health response must be JSON");
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["chat_model"], "gpt-4o-mini");
+    assert_eq!(body["tts_model"], "edge-tts/vi-VN-NamMinhNeural");
+    assert_eq!(body["tts_mode"], "edge-tts");
+    assert_eq!(body["capabilities"]["translate"], true);
+    assert_eq!(body["capabilities"]["tts"], true);
+
+    let preflight = client
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{}/api/dub-batch", base_url),
+        )
+        .header("Origin", "chrome-extension://abcdefghijklmnop")
+        .header("Access-Control-Request-Method", "POST")
+        .send()
+        .expect("OPTIONS preflight should succeed");
+    assert_eq!(preflight.status().as_u16(), 204);
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn dub_batch_translates_cues_without_tts_when_synthesize_false() {
+    let cfg = test_config();
+    let translator = Arc::new(MockTranslator::new());
+    let tts = Arc::new(MockTts::new());
+    let server = CompanionServer::bind("127.0.0.1:0", cfg, translator.clone(), tts.clone())
+        .expect("server bind");
+
+    let client = Client::new();
+    let resp = client
+        .post(format!("http://{}/api/dub-batch", server.addr()))
+        .json(&serde_json::json!({
+            "video_id": "dQw4w9WgXcQ",
+            "target_lang": "vi",
+            "synthesize": false,
+            "cues": [
+                { "id": "1", "start_ms": 0, "end_ms": 2000, "text": "Hello world" },
+                { "id": 2, "start_ms": 2000, "end_ms": 4500, "text": "How are you?" }
+            ]
+        }))
+        .send()
+        .expect("POST /api/dub-batch should succeed");
+
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().expect("response must be JSON");
+    assert_eq!(body["video_id"], "dQw4w9WgXcQ");
+    assert_eq!(body["target_lang"], "vi");
+    assert_eq!(body["cancelled"], false);
+    assert_eq!(body["cues"].as_array().map(|a| a.len()), Some(2));
+    assert_eq!(body["cues"][0]["id"], "1");
+    assert_eq!(body["cues"][0]["start_ms"], 0);
+    assert_eq!(body["cues"][0]["end_ms"], 2000);
+    assert_eq!(body["cues"][0]["source_text"], "Hello world");
+    assert_eq!(body["cues"][0]["translated_text"], "[vi] Hello world");
+    assert!(body["cues"][0]["audio_base64"].is_null());
+    assert_eq!(body["cues"][1]["id"], "2");
+    assert_eq!(body["cues"][1]["translated_text"], "[vi] How are you?");
+    assert_eq!(translator.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(tts.calls.load(Ordering::SeqCst), 0);
+
+    server.shutdown();
+}
+
+#[test]
+fn dub_batch_rejects_invalid_or_empty_payload_with_400() {
+    let cfg = test_config();
+    let translator = Arc::new(MockTranslator::new());
+    let tts = Arc::new(MockTts::new());
+    let server = CompanionServer::bind("127.0.0.1:0", cfg, translator, tts).expect("server bind");
+    let client = Client::new();
+    let url = format!("http://{}/api/dub-batch", server.addr());
+
+    let bad_json = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body("{not-json")
+        .send()
+        .expect("bad json request");
+    assert_eq!(bad_json.status().as_u16(), 400);
+
+    let empty_cues = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "video_id": "abc",
+            "target_lang": "vi",
+            "synthesize": false,
+            "cues": []
+        }))
+        .send()
+        .expect("empty cues request");
+    assert_eq!(empty_cues.status().as_u16(), 400);
+
+    server.shutdown();
+}
+
+struct FallbackTts;
+
+impl TtsEngine for FallbackTts {
+    fn synthesize(
+        &self,
+        _cfg: &AppConfig,
+        model: &str,
+        _text: &str,
+    ) -> Result<Vec<u8>, HttpError> {
+        if model == FALLBACK_TTS_MODEL {
+            Ok(b"RIFF\x00\x00\x00\x00WAVE".to_vec())
+        } else {
+            Err(HttpError {
+                status_code: 429,
+                message: "rate limited".to_string(),
+            })
+        }
+    }
+}
+
+#[test]
+fn dub_batch_synthesizes_audio_and_falls_back_on_retryable_tts_error() {
+    let mut cfg = test_config();
+    cfg.tts_model = "vieneu-tts".to_string();
+    let translator = Arc::new(MockTranslator::new());
+    let tts = Arc::new(FallbackTts);
+    let server = CompanionServer::bind("127.0.0.1:0", cfg, translator, tts).expect("server bind");
+
+    let client = Client::new();
+    let resp = client
+        .post(format!("http://{}/api/dub-batch", server.addr()))
+        .json(&serde_json::json!({
+            "video_id": "vid123",
+            "target_lang": "vi",
+            "synthesize": true,
+            "cues": [
+                { "id": "c1", "start_ms": 100, "end_ms": 1900, "text": "Good morning" }
+            ]
+        }))
+        .send()
+        .expect("POST /api/dub-batch should succeed");
+
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().expect("JSON response");
+    assert_eq!(body["active_tts_model"], FALLBACK_TTS_MODEL);
+    assert_eq!(body["cues"][0]["audio_mime"], "audio/wav");
+    assert_eq!(body["cues"][0]["audio_base64"], "UklGRgAAAABXQVZF");
+    assert!(body["cues"][0]["error"].is_null());
+
+    server.shutdown();
+}
+
+struct FailingTranslator;
+
+impl Translator for FailingTranslator {
+    fn translate_batch(
+        &self,
+        _cfg: &AppConfig,
+        _cues: &[SrtEntry],
+    ) -> Result<Vec<SrtEntry>, String> {
+        Err("upstream 500".to_string())
+    }
+}
+
+#[test]
+fn dub_batch_propagates_translator_error_as_502() {
+    let cfg = test_config();
+    let translator = Arc::new(FailingTranslator);
+    let tts = Arc::new(MockTts::new());
+    let server = CompanionServer::bind("127.0.0.1:0", cfg, translator, tts).expect("server bind");
+
+    let client = Client::new();
+    let resp = client
+        .post(format!("http://{}/api/dub-batch", server.addr()))
+        .json(&serde_json::json!({
+            "video_id": "vid_err",
+            "target_lang": "vi",
+            "synthesize": false,
+            "cues": [
+                { "id": "1", "start_ms": 0, "end_ms": 1000, "text": "Hello" }
+            ]
+        }))
+        .send()
+        .expect("request should return 502");
+
+    assert_eq!(resp.status().as_u16(), 502);
+    let body: Value = resp.json().expect("JSON error");
+    assert!(body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("upstream 500"));
+
+    server.shutdown();
+}
+
+struct SlowTts {
+    calls: AtomicUsize,
+    delay: Duration,
+}
+
+impl SlowTts {
+    fn new(delay: Duration) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            delay,
+        }
+    }
+}
+
+impl TtsEngine for SlowTts {
+    fn synthesize(
+        &self,
+        _cfg: &AppConfig,
+        _model: &str,
+        _text: &str,
+    ) -> Result<Vec<u8>, HttpError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        Ok(b"ID3_SLOW".to_vec())
+    }
+}
+
+#[test]
+fn dub_batch_cancels_in_flight_work_on_client_disconnect() {
+    let cfg = test_config();
+    let translator = Arc::new(MockTranslator::new());
+    let tts = Arc::new(SlowTts::new(Duration::from_millis(80)));
+    let server = CompanionServer::bind("127.0.0.1:0", cfg, translator, tts.clone())
+        .expect("server bind");
+
+    let payload = serde_json::json!({
+        "video_id": "vid_disconnect",
+        "target_lang": "vi",
+        "synthesize": true,
+        "cues": [
+            { "id": "1", "start_ms": 0, "end_ms": 1000, "text": "One" },
+            { "id": "2", "start_ms": 1000, "end_ms": 2000, "text": "Two" },
+            { "id": "3", "start_ms": 2000, "end_ms": 3000, "text": "Three" },
+            { "id": "4", "start_ms": 3000, "end_ms": 4000, "text": "Four" },
+            { "id": "5", "start_ms": 4000, "end_ms": 5000, "text": "Five" },
+            { "id": "6", "start_ms": 5000, "end_ms": 6000, "text": "Six" }
+        ]
+    })
+    .to_string();
+
+    let mut stream = TcpStream::connect(server.addr()).expect("tcp connect");
+    let req = format!(
+        "POST /api/dub-batch HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        server.addr(),
+        payload.len(),
+        payload
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    stream.flush().expect("flush");
+
+    // Wait until TTS has started at least 1 cue, then drop client connection.
+    for _ in 0..40 {
+        if tts.calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(tts.calls.load(Ordering::SeqCst) >= 1);
+    drop(stream);
+
+    std::thread::sleep(Duration::from_millis(600));
+    let total_calls = tts.calls.load(Ordering::SeqCst);
+    assert!(
+        total_calls < 6,
+        "expected in-flight batch to cancel after client disconnect, got {} TTS calls",
+        total_calls
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn dub_batch_cancels_on_cancellation_token_endpoint() {
+    let cfg = test_config();
+    let translator = Arc::new(MockTranslator::new());
+    let tts = Arc::new(SlowTts::new(Duration::from_millis(80)));
+    let server = CompanionServer::bind("127.0.0.1:0", cfg, translator, tts.clone())
+        .expect("server bind");
+    let base_url = format!("http://{}", server.addr());
+
+    let url_clone = base_url.clone();
+    let handle = std::thread::spawn(move || {
+        Client::new()
+            .post(format!("{}/api/dub-batch", url_clone))
+            .json(&serde_json::json!({
+                "video_id": "vid_cancel",
+                "request_id": "req_cancel_1",
+                "target_lang": "vi",
+                "synthesize": true,
+                "cues": [
+                    { "id": "1", "start_ms": 0, "end_ms": 1000, "text": "One" },
+                    { "id": "2", "start_ms": 1000, "end_ms": 2000, "text": "Two" },
+                    { "id": "3", "start_ms": 2000, "end_ms": 3000, "text": "Three" },
+                    { "id": "4", "start_ms": 3000, "end_ms": 4000, "text": "Four" },
+                    { "id": "5", "start_ms": 4000, "end_ms": 5000, "text": "Five" },
+                    { "id": "6", "start_ms": 5000, "end_ms": 6000, "text": "Six" }
+                ]
+            }))
+            .send()
+            .expect("dub-batch request should return")
+    });
+
+    for _ in 0..40 {
+        if tts.calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let cancel_resp = Client::new()
+        .post(format!("{}/api/cancel", base_url))
+        .json(&serde_json::json!({ "request_id": "req_cancel_1" }))
+        .send()
+        .expect("cancel request should succeed");
+    assert_eq!(cancel_resp.status().as_u16(), 200);
+
+    let batch_resp = handle.join().expect("dub-batch thread");
+    assert_eq!(batch_resp.status().as_u16(), 200);
+    let body: Value = batch_resp.json().expect("JSON response");
+    assert_eq!(body["cancelled"], true);
+    assert!(tts.calls.load(Ordering::SeqCst) < 6);
+
+    server.shutdown();
+}
+
+#[test]
+fn cli_parses_serve_and_port_flags_and_overrides_config() {
+    let args = CliArgs::try_parse_from(["video-dubber", "--cli", "--serve", "--port", "18123"])
+        .expect("CLI should parse --cli --serve --port");
+    assert!(args.cli);
+    assert!(args.serve);
+    assert_eq!(args.port, Some(18123));
+
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.companion_port, DEFAULT_COMPANION_PORT);
+    apply_cli_overrides(&mut cfg, &args);
+    assert_eq!(cfg.companion_port, 18123);
+}

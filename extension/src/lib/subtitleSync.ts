@@ -11,10 +11,10 @@ export interface DisplayCue {
 /**
  * Finds the cue active at `currentTimeMs` using binary search on sorted cues.
  */
-export function findActiveCue(
-  cues: DisplayCue[],
+export function findActiveCue<T extends DisplayCue>(
+  cues: T[],
   currentTimeMs: number
-): DisplayCue | null {
+): T | null {
   let low = 0
   let high = cues.length - 1
 

@@ -1,5 +1,9 @@
 import {useCallback, useEffect, useRef, useState} from 'react'
-import {findActiveCue, type DisplayCue, type OverlayMode} from '../lib/subtitleSync'
+import {createVideoAudioDucker} from '../lib/audioDucker'
+import {DubbedAudioPlayer} from '../lib/dubbedAudioPlayer'
+import {DubbingScheduler, type ScheduledCue} from '../lib/dubbingScheduler'
+import {createBrowserAudioCache, type OpfsAudioCache} from '../lib/opfsAudioCache'
+import {findActiveCue, type OverlayMode} from '../lib/subtitleSync'
 import type {DubBatchResult} from '../shared/messages'
 import {
   DEFAULT_SETTINGS,
@@ -11,31 +15,48 @@ import {
 import {SubtitleOverlay} from './SubtitleOverlay'
 import {extractVideoId, fetchSegmentedCuesForVideo} from './youtubeExtractor'
 
-const BATCH_SIZE = 25
-
 function nextMode(mode: OverlayMode): OverlayMode {
   if (mode === 'bilingual') return 'translated'
   if (mode === 'translated') return 'hidden'
   return 'bilingual'
 }
 
+function getYouTubeVideoElement(): HTMLVideoElement | null {
+  return document.querySelector<HTMLVideoElement>('video.html5-main-video, video')
+}
+
 export default function ContentApp() {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS)
-  const [cues, setCues] = useState<DisplayCue[]>([])
-  const [activeCue, setActiveCue] = useState<DisplayCue | null>(null)
+  const [cues, setCues] = useState<ScheduledCue[]>([])
+  const [activeCue, setActiveCue] = useState<ScheduledCue | null>(null)
   const [statusText, setStatusText] = useState<string | null>(null)
 
   const loadedVideoIdRef = useRef<string | null>(null)
   const runIdRef = useRef(0)
+  const cacheRef = useRef<OpfsAudioCache | null>(null)
+  const schedulerRef = useRef<DubbingScheduler | null>(null)
+  const playerRef = useRef<DubbedAudioPlayer | null>(null)
+  const cuesRef = useRef<ScheduledCue[]>([])
+
+  cuesRef.current = cues
 
   useEffect(() => {
+    cacheRef.current = createBrowserAudioCache()
+    void cacheRef.current?.prune()
     void getSettings().then(setSettings)
     return subscribeSettings(setSettings)
+  }, [])
+
+  const disposeScheduler = useCallback(() => {
+    schedulerRef.current?.dispose()
+    schedulerRef.current = null
+    playerRef.current?.handleSeek()
   }, [])
 
   const loadVideoCaptions = useCallback(
     async (videoId: string, activeSettings: ExtensionSettings) => {
       const currentRun = ++runIdRef.current
+      disposeScheduler()
       setCues([])
       setActiveCue(null)
 
@@ -54,62 +75,75 @@ export default function ContentApp() {
           return
         }
 
-        const initialCues: DisplayCue[] = extracted.cues.map((c) => ({
-          id: c.id,
-          start_ms: c.start_ms,
-          end_ms: c.end_ms,
-          source_text: c.text,
-          translated_text: ''
-        }))
-        setCues(initialCues)
-        setStatusText(`Translating (${initialCues.length})…`)
-
-        for (let i = 0; i < extracted.cues.length; i += BATCH_SIZE) {
-          if (runIdRef.current !== currentRun) return
-          const batch = extracted.cues.slice(i, i + BATCH_SIZE)
-
-          const result = (await chrome.runtime.sendMessage({
-            type: 'DUB_BATCH',
-            port: activeSettings.companionPort,
-            payload: {
-              video_id: videoId,
-              request_id: `${videoId}-${currentRun}-${i}`,
-              target_lang: activeSettings.targetLang,
-              cues: batch,
-              synthesize: false
+        const scheduler = new DubbingScheduler({
+          videoId,
+          targetLang: activeSettings.targetLang,
+          cues: extracted.cues,
+          cache: cacheRef.current,
+          dubBatch: async (payload, signal) => {
+            if (signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError')
             }
-          })) as DubBatchResult | undefined
+            const result = (await chrome.runtime.sendMessage({
+              type: 'DUB_BATCH',
+              port: activeSettings.companionPort,
+              payload
+            })) as DubBatchResult | undefined
 
-          if (runIdRef.current !== currentRun) return
+            if (!result || !result.ok) {
+              throw new Error(result?.error ?? 'Companion offline')
+            }
+            return result.data
+          },
+          cancel: async (payload) => {
+            await chrome.runtime
+              .sendMessage({
+                type: 'CANCEL_DUB',
+                port: activeSettings.companionPort,
+                payload
+              })
+              .catch(() => undefined)
+          },
+          onCuesUpdated: (updated) => {
+            if (runIdRef.current !== currentRun) return
+            setCues(updated)
+            setStatusText(null)
 
-          if (!result || !result.ok) {
-            setStatusText('Companion offline')
-            return
+            const video = getYouTubeVideoElement()
+            if (video) {
+              const currentMs = Math.round(video.currentTime * 1000)
+              const active = findActiveCue(updated, currentMs)
+              setActiveCue(active)
+              playerRef.current?.sync({
+                cue: active,
+                videoTimeMs: currentMs,
+                videoPaused: video.paused,
+                videoPlaybackRate: video.playbackRate,
+                enabled: activeSettings.dubbingEnabled
+              })
+            }
+          },
+          onError: () => {
+            if (runIdRef.current === currentRun) {
+              setStatusText('Companion offline')
+            }
           }
+        })
 
-          const translatedById = new Map(
-            result.data.cues.map((c) => [c.id, c.translated_text])
-          )
+        schedulerRef.current = scheduler
+        setCues(scheduler.getCues())
+        setStatusText('Translating…')
 
-          setCues((prev) =>
-            prev.map((cue) =>
-              translatedById.has(cue.id)
-                ? {...cue, translated_text: translatedById.get(cue.id) ?? cue.translated_text}
-                : cue
-            )
-          )
-        }
-
-        if (runIdRef.current === currentRun) {
-          setStatusText(null)
-        }
+        const video = getYouTubeVideoElement()
+        const initialMs = video ? Math.round(video.currentTime * 1000) : 0
+        await scheduler.updatePlayhead(initialMs)
       } catch (err) {
         if (runIdRef.current === currentRun) {
           setStatusText(err instanceof Error ? err.message : 'Caption error')
         }
       }
     },
-    []
+    [disposeScheduler]
   )
 
   useEffect(() => {
@@ -117,6 +151,7 @@ export default function ContentApp() {
       const videoId = extractVideoId(location.href)
       if (!videoId) {
         loadedVideoIdRef.current = null
+        disposeScheduler()
         setCues([])
         setActiveCue(null)
         setStatusText(null)
@@ -141,43 +176,93 @@ export default function ContentApp() {
       window.removeEventListener('yt-navigate-finish', onNavigate)
       window.removeEventListener('popstate', onNavigate)
     }
-  }, [loadVideoCaptions, settings])
+  }, [disposeScheduler, loadVideoCaptions, settings])
 
   useEffect(() => {
     const videoId = extractVideoId(location.href)
     if (!videoId) return
     if (!settings.dubbingEnabled) {
       runIdRef.current++
+      disposeScheduler()
       setStatusText('Paused')
       return
     }
     if (loadedVideoIdRef.current === videoId && cues.length === 0) {
       void loadVideoCaptions(videoId, settings)
     }
-  }, [settings.dubbingEnabled, settings.companionPort, settings.targetLang, cues.length, loadVideoCaptions, settings])
+  }, [
+    settings.dubbingEnabled,
+    settings.companionPort,
+    settings.targetLang,
+    cues.length,
+    disposeScheduler,
+    loadVideoCaptions,
+    settings
+  ])
 
   useEffect(() => {
+    const video = getYouTubeVideoElement()
+    if (!video) {
+      setActiveCue(null)
+      return
+    }
+
+    const ducker = createVideoAudioDucker(video)
+    const player = new DubbedAudioPlayer(ducker)
+    playerRef.current = player
+
     const syncToVideo = () => {
-      const video = document.querySelector<HTMLVideoElement>('video.html5-main-video, video')
-      if (!video) {
-        setActiveCue(null)
-        return
-      }
       const currentMs = Math.round(video.currentTime * 1000)
-      setActiveCue(findActiveCue(cues, currentMs))
+      const active = findActiveCue(cuesRef.current, currentMs)
+      setActiveCue(active)
+      player.sync({
+        cue: active,
+        videoTimeMs: currentMs,
+        videoPaused: video.paused,
+        videoPlaybackRate: video.playbackRate,
+        enabled: settings.dubbingEnabled
+      })
+      if (settings.dubbingEnabled) {
+        void schedulerRef.current?.updatePlayhead(currentMs)
+      }
+    }
+
+    const onSeeked = () => {
+      const currentMs = Math.round(video.currentTime * 1000)
+      player.handleSeek()
+      const active = findActiveCue(cuesRef.current, currentMs)
+      setActiveCue(active)
+      if (settings.dubbingEnabled) {
+        void schedulerRef.current?.seek(currentMs)
+      }
+      player.sync({
+        cue: active,
+        videoTimeMs: currentMs,
+        videoPaused: video.paused,
+        videoPlaybackRate: video.playbackRate,
+        enabled: settings.dubbingEnabled
+      })
     }
 
     syncToVideo()
-    const video = document.querySelector<HTMLVideoElement>('video.html5-main-video, video')
-    if (!video) return
-
     video.addEventListener('timeupdate', syncToVideo)
-    video.addEventListener('seeked', syncToVideo)
+    video.addEventListener('play', syncToVideo)
+    video.addEventListener('pause', syncToVideo)
+    video.addEventListener('ratechange', syncToVideo)
+    video.addEventListener('seeked', onSeeked)
+
     return () => {
       video.removeEventListener('timeupdate', syncToVideo)
-      video.removeEventListener('seeked', syncToVideo)
+      video.removeEventListener('play', syncToVideo)
+      video.removeEventListener('pause', syncToVideo)
+      video.removeEventListener('ratechange', syncToVideo)
+      video.removeEventListener('seeked', onSeeked)
+      player.dispose()
+      if (playerRef.current === player) {
+        playerRef.current = null
+      }
     }
-  }, [cues])
+  }, [settings.dubbingEnabled])
 
   const handleCycleMode = () => {
     const updated = nextMode(settings.overlayMode)

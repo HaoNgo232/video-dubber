@@ -14,7 +14,7 @@ import {
   type ExtensionSettings
 } from '../shared/storage'
 import {SubtitleOverlay} from './SubtitleOverlay'
-import {shouldMountVideoPollers} from './videoPageGate'
+import {findVideoElement, watchVideoPage} from './videoPageGate'
 import {extractVideoId, fetchSegmentedCuesForVideo} from './youtubeExtractor'
 
 function nextMode(mode: OverlayMode): OverlayMode {
@@ -23,13 +23,9 @@ function nextMode(mode: OverlayMode): OverlayMode {
   return 'bilingual'
 }
 
-function getYouTubeVideoElement(): HTMLVideoElement | null {
-  return document.querySelector<HTMLVideoElement>('video.html5-main-video, video')
-}
-
 export default function ContentApp() {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS)
-  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(() => getYouTubeVideoElement())
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(() => findVideoElement())
   const [cues, setCues] = useState<ScheduledCue[]>([])
   const [activeCue, setActiveCue] = useState<ScheduledCue | null>(null)
   const [statusText, setStatusText] = useState<string | null>(null)
@@ -39,6 +35,7 @@ export default function ContentApp() {
   const loadedVideoIdRef = useRef<string | null>(null)
   const runIdRef = useRef(0)
   const pausedForBufferingRef = useRef(false)
+  const userOverrideCueIdRef = useRef<string | null>(null)
   const cacheRef = useRef<OpfsAudioCache | null>(null)
   const schedulerRef = useRef<DubbingScheduler | null>(null)
   const playerRef = useRef<DubbedAudioPlayer | null>(null)
@@ -82,7 +79,7 @@ export default function ContentApp() {
         active,
         pausedForBuffering: pausedForBufferingRef.current,
         videoPaused: video.paused,
-        userInitiated: false
+        userOverrideCueId: userOverrideCueIdRef.current
       })
       pausedForBufferingRef.current = decision.pausedForBuffering
       if (decision.pauseVideo) {
@@ -120,6 +117,7 @@ export default function ContentApp() {
     async (videoId: string, activeSettings: ExtensionSettings) => {
       const currentRun = ++runIdRef.current
       disposeScheduler()
+      userOverrideCueIdRef.current = null
       setCues([])
       setActiveCue(null)
 
@@ -198,7 +196,7 @@ export default function ContentApp() {
             setCues(updated)
             setStatusText(null)
 
-            const video = getYouTubeVideoElement()
+            const video = findVideoElement()
             if (video) {
               const currentMs = Math.round(video.currentTime * 1000)
               syncPlaybackState(video, updated, currentMs, activeSettings.dubbingEnabled)
@@ -216,7 +214,7 @@ export default function ContentApp() {
         setCues(scheduler.getCues())
         setStatusText('Translating…')
 
-        const video = getYouTubeVideoElement()
+        const video = findVideoElement()
         const initialMs = video ? Math.round(video.currentTime * 1000) : 0
         await scheduler.updatePlayhead(initialMs)
       } catch (err) {
@@ -267,6 +265,7 @@ export default function ContentApp() {
       runIdRef.current++
       disposeScheduler()
       pausedForBufferingRef.current = false
+      userOverrideCueIdRef.current = null
       setCues([])
       setActiveCue(null)
       setStatusText('Paused')
@@ -284,21 +283,7 @@ export default function ContentApp() {
     loadVideoCaptions
   ])
 
-  useEffect(() => {
-    // No video page, no pollers: skip background work on feed/home/channel.
-    if (!shouldMountVideoPollers()) return
-    const syncVideoElement = () => {
-      const found = getYouTubeVideoElement()
-      setVideoEl((prev) => (prev === found ? prev : found))
-    }
-    syncVideoElement()
-    const timer = window.setInterval(syncVideoElement, 500)
-    window.addEventListener('yt-navigate-finish', syncVideoElement)
-    return () => {
-      window.clearInterval(timer)
-      window.removeEventListener('yt-navigate-finish', syncVideoElement)
-    }
-  }, [])
+  useEffect(() => watchVideoPage(setVideoEl), [])
 
   useEffect(() => {
     const video = videoEl
@@ -319,20 +304,19 @@ export default function ContentApp() {
       }
     }
 
-    const clearStall = () => {
-      if (pausedForBufferingRef.current) {
-        pausedForBufferingRef.current = false
-        logEvent('info', 'ContentApp', 'cleared buffering stall on user play/seek')
-      }
+    const markUserOverride = () => {
+      const currentMs = Math.round(video.currentTime * 1000)
+      userOverrideCueIdRef.current = findActiveCue(cuesRef.current, currentMs)?.id ?? null
+      logEvent('info', 'ContentApp', `user override on cue ${userOverrideCueIdRef.current ?? 'none'}`)
     }
 
     const onPlay = () => {
-      clearStall()
+      markUserOverride()
       syncToVideo()
     }
 
     const onSeeked = () => {
-      clearStall()
+      markUserOverride()
       const currentMs = Math.round(video.currentTime * 1000)
       player.handleSeek()
       if (settings.dubbingEnabled) {

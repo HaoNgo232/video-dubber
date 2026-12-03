@@ -46,7 +46,7 @@ describe('decideBufferPause', () => {
         active: untranslated,
         pausedForBuffering: false,
         videoPaused: false,
-        userInitiated: false
+        userOverrideCueId: null
       })
     ).toEqual({pauseVideo: true, resumeVideo: false, pausedForBuffering: true})
   })
@@ -58,32 +58,58 @@ describe('decideBufferPause', () => {
         active: translated,
         pausedForBuffering: true,
         videoPaused: true,
-        userInitiated: false
+        userOverrideCueId: null
       })
     ).toEqual({pauseVideo: false, resumeVideo: true, pausedForBuffering: false})
   })
 
-  it('does not re-pause after the user presses play during a stall', () => {
+  it('does not re-pause the same cue after the user resumed it', () => {
+    // Play/seek cleared the stall flag; the override must keep the cue from
+    // pausing again on the next timeupdate.
+    expect(
+      decideBufferPause({
+        dubbingEnabled: true,
+        active: untranslated,
+        pausedForBuffering: false,
+        videoPaused: false,
+        userOverrideCueId: untranslated.id
+      })
+    ).toEqual({pauseVideo: false, resumeVideo: false, pausedForBuffering: false})
+  })
+
+  it('clears the stall when the user overrides the cue', () => {
     expect(
       decideBufferPause({
         dubbingEnabled: true,
         active: untranslated,
         pausedForBuffering: true,
         videoPaused: false,
-        userInitiated: true
+        userOverrideCueId: untranslated.id
       })
     ).toEqual({pauseVideo: false, resumeVideo: false, pausedForBuffering: false})
   })
 
-  it('clears the stall after a user seek without re-pausing', () => {
+  it('still pauses a newly active cue after an earlier user override', () => {
     expect(
       decideBufferPause({
         dubbingEnabled: true,
         active: untranslated,
+        pausedForBuffering: false,
+        videoPaused: false,
+        userOverrideCueId: 'another-cue'
+      })
+    ).toEqual({pauseVideo: true, resumeVideo: false, pausedForBuffering: true})
+  })
+
+  it('resumes a translated cue even when the user overrode it', () => {
+    expect(
+      decideBufferPause({
+        dubbingEnabled: true,
+        active: translated,
         pausedForBuffering: true,
         videoPaused: true,
-        userInitiated: true
+        userOverrideCueId: translated.id
       })
-    ).toEqual({pauseVideo: false, resumeVideo: false, pausedForBuffering: false})
+    ).toEqual({pauseVideo: false, resumeVideo: true, pausedForBuffering: false})
   })
 })

@@ -13,7 +13,7 @@ export interface BufferStallInput {
   active: DisplayCue | null
   pausedForBuffering: boolean
   videoPaused: boolean
-  userInitiated: boolean
+  userOverrideCueId: string | null
 }
 
 export interface BufferStallDecision {
@@ -24,17 +24,18 @@ export interface BufferStallDecision {
 
 /**
  * Decides whether to auto-pause a video stalled on an untranslated cue or to
- * resume from such a stall. A user-initiated play/seek during a stall clears
- * the stall flag so the video never re-pauses itself into a permanent stall.
+ * resume from such a stall. A user play/seek on a cue records that cue id as
+ * an override; while that same untranslated cue stays active it never
+ * auto-pauses again, so a user resume cannot be cancelled on the next tick.
  */
 export function decideBufferPause(input: BufferStallInput): BufferStallDecision {
-  const {dubbingEnabled, active, pausedForBuffering, videoPaused, userInitiated} = input
+  const {dubbingEnabled, active, pausedForBuffering, videoPaused, userOverrideCueId} = input
 
   if (!dubbingEnabled) {
     return {pauseVideo: false, resumeVideo: false, pausedForBuffering: false}
   }
 
-  if (pausedForBuffering && userInitiated) {
+  if (active && !active.translated_text && active.id === userOverrideCueId) {
     return {pauseVideo: false, resumeVideo: false, pausedForBuffering: false}
   }
 

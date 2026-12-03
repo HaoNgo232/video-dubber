@@ -14,9 +14,36 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use crate::seams::DEFAULT_COMPANION_PORT;
+
+fn companion_log_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("video-dubber").join("companion.log")
+}
+
+fn log_companion_event(level: &str, endpoint: &str, status: u16, duration_ms: u128, detail: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!(
+        "[{}] [{}] endpoint={} status={} duration_ms={} detail={}",
+        ts, level, endpoint, status, duration_ms, detail
+    );
+    eprintln!("{}", line);
+    let path = companion_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "{}", line);
+    }
+}
 
 fn deserialize_id_as_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
@@ -422,9 +449,11 @@ fn spawn_disconnect_watcher(
 }
 
 fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState) {
+    let started = Instant::now();
     let req: DubBatchRequest = match serde_json::from_slice(body_bytes) {
         Ok(r) => r,
         Err(e) => {
+            log_companion_event("ERROR", "/api/dub-batch", 400, started.elapsed().as_millis(), &format!("invalid_json: {}", e));
             let err_json = serde_json::json!({ "error": format!("Invalid JSON: {}", e) }).to_string();
             write_json_response(stream, 400, "Bad Request", &err_json);
             return;
@@ -432,6 +461,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
     };
 
     if req.cues.is_empty() {
+        log_companion_event("ERROR", "/api/dub-batch", 400, started.elapsed().as_millis(), "cues_empty");
         write_json_response(stream, 400, "Bad Request", r#"{"error":"cues must not be empty"}"#);
         return;
     }
@@ -481,6 +511,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
             Ok(out) => translated.extend(out),
             Err((status, err)) => {
                 if status == "cancelled" {
+                    log_companion_event("INFO", "/api/dub-batch", 200, started.elapsed().as_millis(), "cancelled=true");
                     let resp = DubBatchResponse {
                         video_id: req.video_id,
                         target_lang: req.target_lang,
@@ -492,6 +523,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                     write_json_response(stream, 200, "OK", &json);
                     return;
                 }
+                log_companion_event("ERROR", "/api/dub-batch", 502, started.elapsed().as_millis(), &err);
                 let err_json = serde_json::json!({ "error": err }).to_string();
                 write_json_response(stream, 502, "Bad Gateway", &err_json);
                 return;
@@ -553,6 +585,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
 
     drop(_watcher);
 
+    let cue_count = cues.len();
     let resp = DubBatchResponse {
         video_id: req.video_id,
         target_lang: req.target_lang,
@@ -560,6 +593,13 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         cancelled,
         cues,
     };
+    log_companion_event(
+        "INFO",
+        "/api/dub-batch",
+        200,
+        started.elapsed().as_millis(),
+        &format!("cues={} cancelled={}", cue_count, cancelled),
+    );
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
     write_json_response(stream, 200, "OK", &json);
 }
@@ -580,9 +620,11 @@ fn write_transcribe_cancelled(
 }
 
 fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerState) {
+    let started = Instant::now();
     let req: TranscribeUrlRequest = match serde_json::from_slice(body_bytes) {
         Ok(r) => r,
         Err(e) => {
+            log_companion_event("ERROR", "/api/transcribe-url", 400, started.elapsed().as_millis(), &format!("invalid_json: {}", e));
             let err_json = serde_json::json!({ "error": format!("Invalid JSON: {}", e) }).to_string();
             write_json_response(stream, 400, "Bad Request", &err_json);
             return;
@@ -590,6 +632,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
     };
 
     if req.url.trim().is_empty() || req.video_id.trim().is_empty() {
+        log_companion_event("ERROR", "/api/transcribe-url", 400, started.elapsed().as_millis(), "empty_url_or_video_id");
         write_json_response(
             stream,
             400,
@@ -600,6 +643,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
     }
 
     if !state.downloader.is_available() {
+        log_companion_event("ERROR", "/api/transcribe-url", 503, started.elapsed().as_millis(), "yt_dlp_unavailable");
         write_json_response(
             stream,
             503,
@@ -610,6 +654,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
     }
 
     if !state.transcriber.is_available(&state.cfg) {
+        log_companion_event("ERROR", "/api/transcribe-url", 503, started.elapsed().as_millis(), "transcriber_unavailable");
         write_json_response(
             stream,
             503,
@@ -643,6 +688,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         seq
     ));
     if let Err(e) = fs::create_dir_all(&work_dir) {
+        log_companion_event("ERROR", "/api/transcribe-url", 500, started.elapsed().as_millis(), &format!("temp_dir_failed: {}", e));
         let err_json = serde_json::json!({ "error": format!("Failed to create temp dir: {}", e) }).to_string();
         write_json_response(stream, 500, "Internal Server Error", &err_json);
         return;
@@ -661,11 +707,13 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
             .download_subtitles(req.url.trim(), &work_dir, &cancel_flag)
     {
         if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+            log_companion_event("INFO", "/api/transcribe-url", 200, started.elapsed().as_millis(), "subtitle_fast_path cancelled=true");
             write_transcribe_cancelled(stream, req.video_id, req.language);
             return;
         }
         if let Ok(entries) = crate::srt::parse_srt_file(&srt_path) {
             if !entries.is_empty() {
+                let cue_count = entries.len();
                 let cues: Vec<TranscribeCueOutput> = entries
                     .into_iter()
                     .enumerate()
@@ -683,6 +731,13 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
                     cancelled: false,
                 };
                 if let Ok(json) = serde_json::to_string(&resp) {
+                    log_companion_event(
+                        "INFO",
+                        "/api/transcribe-url",
+                        200,
+                        started.elapsed().as_millis(),
+                        &format!("subtitle_fast_path cues={}", cue_count),
+                    );
                     write_json_response(stream, 200, "OK", &json);
                     return;
                 }
@@ -697,9 +752,11 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         Ok(p) => p,
         Err(err) => {
             if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+                log_companion_event("INFO", "/api/transcribe-url", 200, started.elapsed().as_millis(), "audio_whisper_fallback cancelled=true");
                 write_transcribe_cancelled(stream, req.video_id, req.language);
                 return;
             }
+            log_companion_event("ERROR", "/api/transcribe-url", 502, started.elapsed().as_millis(), &format!("audio_whisper_fallback download_audio_error: {}", err));
             let err_json = serde_json::json!({ "error": err }).to_string();
             write_json_response(stream, 502, "Bad Gateway", &err_json);
             return;
@@ -718,9 +775,11 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         Ok(e) => e,
         Err(err) => {
             if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+                log_companion_event("INFO", "/api/transcribe-url", 200, started.elapsed().as_millis(), "audio_whisper_fallback cancelled=true");
                 write_transcribe_cancelled(stream, req.video_id, req.language);
                 return;
             }
+            log_companion_event("ERROR", "/api/transcribe-url", 502, started.elapsed().as_millis(), &format!("audio_whisper_fallback download_audio_error: {}", err));
             let err_json = serde_json::json!({ "error": err }).to_string();
             write_json_response(stream, 502, "Bad Gateway", &err_json);
             return;
@@ -734,7 +793,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         return;
     }
 
-    let cues = entries
+    let cues: Vec<TranscribeCueOutput> = entries
         .into_iter()
         .enumerate()
         .map(|(i, e)| TranscribeCueOutput {
@@ -749,12 +808,20 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         })
         .collect();
 
+    let cue_count = cues.len();
     let resp = TranscribeUrlResponse {
         video_id: req.video_id,
         language: req.language,
         cancelled: false,
         cues,
     };
+    log_companion_event(
+        "INFO",
+        "/api/transcribe-url",
+        200,
+        started.elapsed().as_millis(),
+        &format!("audio_whisper_fallback cues={}", cue_count),
+    );
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
     write_json_response(stream, 200, "OK", &json);
 }

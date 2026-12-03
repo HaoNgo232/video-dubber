@@ -467,6 +467,7 @@ struct MockDownloader {
     available: bool,
     calls: AtomicUsize,
     delay: Duration,
+    subtitle_srt: Option<String>,
 }
 
 impl MockDownloader {
@@ -475,6 +476,7 @@ impl MockDownloader {
             available,
             calls: AtomicUsize::new(0),
             delay: Duration::ZERO,
+            subtitle_srt: None,
         }
     }
 
@@ -483,6 +485,16 @@ impl MockDownloader {
             available,
             calls: AtomicUsize::new(0),
             delay,
+            subtitle_srt: None,
+        }
+    }
+
+    fn with_subtitles(available: bool, srt_content: &str) -> Self {
+        Self {
+            available,
+            calls: AtomicUsize::new(0),
+            delay: Duration::ZERO,
+            subtitle_srt: Some(srt_content.to_string()),
         }
     }
 }
@@ -490,6 +502,18 @@ impl MockDownloader {
 impl MediaAudioDownloader for MockDownloader {
     fn is_available(&self) -> bool {
         self.available
+    }
+
+    fn download_subtitles(
+        &self,
+        _url: &str,
+        out_dir: &Path,
+        _cancel_flag: &Arc<AtomicBool>,
+    ) -> Option<PathBuf> {
+        let srt = self.subtitle_srt.as_ref()?;
+        let srt_path = out_dir.join("subs.srt");
+        std::fs::write(&srt_path, srt).ok()?;
+        Some(srt_path)
     }
 
     fn download_audio(
@@ -647,6 +671,50 @@ fn transcribe_url_downloads_audio_and_returns_cues() {
     assert_eq!(body["cues"][1]["text"], "Second spoken sentence.");
     assert_eq!(downloader.calls.load(Ordering::SeqCst), 1);
     assert_eq!(transcriber.calls.load(Ordering::SeqCst), 1);
+
+    server.shutdown();
+}
+
+#[test]
+fn transcribe_url_uses_subtitle_fast_path_without_downloading_audio_or_transcribing() {
+    let srt_content = "1\n00:00:00,000 --> 00:00:01,500\nFast path line one.\n\n2\n00:00:01,600 --> 00:00:03,200\nFast path line two.\n";
+    let downloader = Arc::new(MockDownloader::with_subtitles(true, srt_content));
+    let transcriber = Arc::new(MockTranscriber::new(true));
+    let server = CompanionServer::bind_with_deps(
+        "127.0.0.1:0",
+        test_config(),
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+        downloader.clone(),
+        transcriber.clone(),
+    )
+    .expect("server bind");
+
+    let client = Client::new();
+    let resp = client
+        .post(format!("http://{}/api/transcribe-url", server.addr()))
+        .json(&serde_json::json!({
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "video_id": "dQw4w9WgXcQ",
+            "language": "en"
+        }))
+        .send()
+        .expect("POST /api/transcribe-url");
+
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().expect("JSON response");
+    assert_eq!(body["video_id"], "dQw4w9WgXcQ");
+    assert_eq!(body["language"], "en");
+    assert_eq!(body["cancelled"], false);
+    assert_eq!(body["cues"].as_array().map(|a| a.len()), Some(2));
+    assert_eq!(body["cues"][0]["id"], "sub-1");
+    assert_eq!(body["cues"][0]["start_ms"], 0);
+    assert_eq!(body["cues"][0]["end_ms"], 1500);
+    assert_eq!(body["cues"][0]["text"], "Fast path line one.");
+    assert_eq!(body["cues"][1]["id"], "sub-2");
+    assert_eq!(body["cues"][1]["text"], "Fast path line two.");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(transcriber.calls.load(Ordering::SeqCst), 0);
 
     server.shutdown();
 }

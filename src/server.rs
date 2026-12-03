@@ -163,6 +163,8 @@ struct ServerState {
     tts: Arc<dyn TtsEngine + Send + Sync>,
     downloader: Arc<dyn MediaAudioDownloader + Send + Sync>,
     transcriber: Arc<dyn Transcriber + Send + Sync>,
+    yt_dlp_available: bool,
+    transcriber_available: bool,
     shutdown: Arc<AtomicBool>,
     active_requests: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
 }
@@ -205,6 +207,8 @@ impl CompanionServer {
             .local_addr()
             .map_err(|e| format!("Failed to read local_addr: {}", e))?;
 
+        let yt_dlp_available = downloader.is_available();
+        let transcriber_available = transcriber.is_available(&cfg);
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(ServerState {
             cfg,
@@ -212,6 +216,8 @@ impl CompanionServer {
             tts,
             downloader,
             transcriber,
+            yt_dlp_available,
+            transcriber_available,
             shutdown: shutdown.clone(),
             active_requests: Mutex::new(HashMap::new()),
         });
@@ -326,8 +332,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                 capabilities: CompanionCapabilities {
                     translate: true,
                     tts: true,
-                    yt_dlp_available: state.downloader.is_available(),
-                    transcriber_available: state.transcriber.is_available(&state.cfg),
+                    yt_dlp_available: state.yt_dlp_available,
+                    transcriber_available: state.transcriber_available,
                 },
             };
             let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());

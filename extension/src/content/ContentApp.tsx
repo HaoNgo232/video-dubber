@@ -34,6 +34,7 @@ export default function ContentApp() {
 
   const loadedVideoIdRef = useRef<string | null>(null)
   const runIdRef = useRef(0)
+  const pausedForBufferingRef = useRef(false)
   const cacheRef = useRef<OpfsAudioCache | null>(null)
   const schedulerRef = useRef<DubbingScheduler | null>(null)
   const playerRef = useRef<DubbedAudioPlayer | null>(null)
@@ -72,6 +73,22 @@ export default function ContentApp() {
       const nextCue =
         activeIndex >= 0 && activeIndex + 1 < cuesList.length ? cuesList[activeIndex + 1] : null
       setActiveCue(active)
+      if (dubbingEnabled && active && !active.translated_text) {
+        if (!video.paused) {
+          pausedForBufferingRef.current = true
+          video.pause()
+        }
+        const readyCount = cuesList.filter((c) => Boolean(c.translated_text)).length
+        setStatusText(`Đang dịch & tạo giọng (${readyCount}/${cuesList.length} câu)…`)
+      } else if (dubbingEnabled && (!active || active.translated_text)) {
+        if (pausedForBufferingRef.current) {
+          pausedForBufferingRef.current = false
+          void video.play().catch(() => undefined)
+        }
+        if (cuesList.length > 0) {
+          setStatusText(null)
+        }
+      }
       playerRef.current?.sync({
         cue: active,
         nextCue,

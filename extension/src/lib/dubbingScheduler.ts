@@ -6,7 +6,7 @@ import type {DisplayCue} from './subtitleSync'
 export const DEFAULT_SYNTHESIS_LOOKAHEAD_MS = 30_000
 export const DEFAULT_TRANSLATE_LOOKAHEAD_MS = 90_000
 export const DEFAULT_PAST_GRACE_MS = 2_000
-export const DEFAULT_MAX_BATCH_SIZE = 10
+export const DEFAULT_MAX_BATCH_SIZE = 3
 
 export interface ScheduledCue extends DisplayCue {
   audioData: Uint8Array | null

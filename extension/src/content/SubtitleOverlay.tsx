@@ -67,10 +67,15 @@ export function SubtitleOverlay({
                 y="2"
                 width="20"
                 height="20"
-                rx="5"
-                fill={dubbingEnabled ? '#7c3aed' : 'rgba(255,255,255,0.22)'}
+                rx="6"
+                fill={dubbingEnabled ? '#0d9488' : 'rgba(255,255,255,0.22)'}
               />
-              <path d="M9.5 7.5v9l7-4.5-7-4.5z" fill="#ffffff" />
+              <path
+                d="M7 10v4M10 7.5v9M13 6v12M16 8.5v7M19 10.5v3"
+                stroke="#ffffff"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+              />
             </svg>
           </button>,
           ytControls

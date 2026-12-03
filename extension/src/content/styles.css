@@ -1,15 +1,15 @@
 .vd-overlay-root {
-  position: fixed;
+  position: absolute;
   inset: 0;
-  z-index: 2147483640;
+  z-index: 60;
   pointer-events: none;
   font-family: 'Segoe UI', Roboto, Arial, sans-serif;
 }
 
 .vd-toolbar {
-  position: fixed;
-  top: 14px;
-  right: 16px;
+  position: absolute;
+  top: 12px;
+  right: 12px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -50,11 +50,11 @@
 }
 
 .vd-subtitle-box {
-  position: fixed;
+  position: absolute;
   left: 50%;
-  bottom: 72px;
+  bottom: 68px;
   transform: translateX(-50%);
-  max-width: min(820px, 90vw);
+  max-width: min(820px, 90%);
   background: rgba(0, 0, 0, 0.74);
   border: none;
   border-radius: 6px;

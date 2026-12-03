@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-03T05:03:31.623Z",
+  "timestamp": "2026-12-03T05:05:04.756Z",
   "videoUrl": "https://www.youtube.com/watch?v=UF8uR6Z6KLc",
   "captionSource": "transcribe-url-fallback",
   "extractedCuesCount": 1,
@@ -8,7 +8,7 @@
     "text": "Live YouTube smoke fallback cue."
   },
   "telemetry": {
-    "videoCurrentTimeSec": 2.865903,
+    "videoCurrentTimeSec": 3.370167,
     "videoPaused": false,
     "videoPlaybackRate": 1,
     "duckedAttr": "true",

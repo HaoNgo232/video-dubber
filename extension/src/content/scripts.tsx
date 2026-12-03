@@ -9,8 +9,12 @@ import './styles.css'
 export default function initial() {
   const rootDiv = document.createElement('div')
   rootDiv.setAttribute('data-video-dubber-root', 'true')
-  rootDiv.style.cssText = 'all: initial !important'
-  document.body.appendChild(rootDiv)
+  rootDiv.style.cssText =
+    'all: initial !important; position: absolute !important; inset: 0 !important; pointer-events: none !important; z-index: 60 !important;'
+  const playerHost =
+    document.querySelector('#movie_player, #shorts-player, .html5-video-player') ??
+    document.body
+  playerHost.appendChild(rootDiv)
 
   const shadowRoot = rootDiv.attachShadow({mode: 'open'})
 

@@ -21,6 +21,9 @@ pub const TIMELINE_CHUNK_SAMPLES: usize = SAMPLE_RATE * 30;
 
 /// Streams a sparse spoken timeline to a [`PcmSink`] in fixed-size chunks.
 /// Memory is bounded by [`TIMELINE_CHUNK_SAMPLES`], not by video duration.
+///
+/// `mix_at` does real overlap-add: cue audio still sitting in the pending
+/// buffer is summed with an overlapping cue before anything is written.
 pub struct TimelineChunker {
     buffer: Vec<i16>,
     base: usize,
@@ -82,18 +85,30 @@ impl TimelineChunker {
         sink: &mut dyn PcmSink,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
-        let pos = pos.max(self.base);
+        if pos < self.base {
+            return Err(format!(
+                "timeline cue at sample {} precedes flushed audio at {}",
+                pos, self.base
+            ));
+        }
         self.advance_to(pos, sink, cancel)?;
 
-        if pos == self.base && self.buffer.is_empty() {
-            for chunk in samples.chunks(TIMELINE_CHUNK_SAMPLES) {
+        // Stream whole chunks straight through so one long cue cannot grow the
+        // buffer past its bound; the tail stays buffered for overlap-add.
+        let mut samples = samples;
+        let offset = pos - self.base;
+        if offset == 0 && self.buffer.is_empty() && samples.len() >= TIMELINE_CHUNK_SAMPLES {
+            let whole = samples.len() - samples.len() % TIMELINE_CHUNK_SAMPLES;
+            for chunk in samples[..whole].chunks(TIMELINE_CHUNK_SAMPLES) {
                 sink.write(chunk)?;
                 self.base += chunk.len();
             }
-            return Ok(());
+            samples = &samples[whole..];
+            if samples.is_empty() {
+                return Ok(());
+            }
         }
 
-        let offset = pos - self.base;
         if offset + samples.len() > self.buffer.len() {
             self.buffer.resize(offset + samples.len(), 0);
         }

@@ -100,8 +100,22 @@ fn quitting_kills_tracked_media_children() {
     );
 }
 
+fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 #[test]
 fn quitting_kills_in_progress_m4a_encoder() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let out = std::env::temp_dir().join(format!(
         "video_dubber_quit_encode_{}.m4a",
@@ -142,6 +156,10 @@ fn quitting_kills_in_progress_m4a_encoder() {
 
 #[test]
 fn cancelled_encode_leaves_no_partial_tmp_file() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let out = std::env::temp_dir().join(format!(
         "video_dubber_cancel_encode_{}.m4a",
@@ -173,4 +191,45 @@ fn cancelled_encode_leaves_no_partial_tmp_file() {
     assert!(!out.exists(), "cancelled encode left {}", out.display());
     let tmp = std::path::PathBuf::from(format!("{}.tmp", out.display()));
     assert!(!tmp.exists(), "cancelled encode left {}", tmp.display());
+}
+
+#[cfg(windows)]
+fn noisy_stdout_child() -> std::process::Child {
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "for /L %i in (1,1,8000) do @echo 0123456789"]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.spawn().expect("failed to spawn noisy child")
+}
+
+#[cfg(not(windows))]
+fn noisy_stdout_child() -> std::process::Child {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "head -c 200000 /dev/zero | tr '\0' 'A'"]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.spawn().expect("failed to spawn noisy child")
+}
+
+// Regression: a child writing more than the OS pipe buffer must not stall the
+// parent until the deadline; both pipes are drained while it runs.
+#[test]
+fn large_stdout_is_drained_without_deadline_stall() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let child = noisy_stdout_child();
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let out = output_media_child(
+        child,
+        None,
+        "noisy output",
+        Duration::from_secs(15),
+        &cancel,
+    )
+    .expect("large stdout must be drained instead of timing out");
+    assert!(out.status.success(), "noisy child failed");
+    assert!(out.stdout.len() > 70_000, "got {} bytes", out.stdout.len());
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "draining took {:?}",
+        start.elapsed()
+    );
 }

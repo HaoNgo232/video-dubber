@@ -1,6 +1,6 @@
 use crate::seams::{
-    AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, MediaAudioDownloader,
-    PcmSink, Transcriber, Translator, TtsEngine, TtsProviderMode,
+    endpoint_is_local, AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem,
+    MediaAudioDownloader, PcmSink, Transcriber, Translator, TtsEngine, TtsProviderMode,
 };
 use crate::srt::{is_valid_audio_artifact, is_valid_srt_artifact, parse_srt_str, SrtEntry};
 use reqwest::blocking::Client;
@@ -1621,14 +1621,12 @@ fn has_stt_api_config(cfg: &AppConfig) -> bool {
     if base_url.is_empty() {
         return false;
     }
-    let lower = base_url.to_ascii_lowercase();
-    let is_localhost = lower.contains("localhost") || lower.contains("127.0.0.1");
     let api_key = if cfg.stt_api_key.trim().is_empty() {
         cfg.ninerouter_key.trim()
     } else {
         cfg.stt_api_key.trim()
     };
-    is_localhost || !api_key.is_empty()
+    endpoint_is_local(base_url) || !api_key.is_empty()
 }
 
 pub fn transcriber_available(cfg: &AppConfig) -> bool {

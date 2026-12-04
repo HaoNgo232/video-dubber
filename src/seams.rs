@@ -363,6 +363,17 @@ pub trait MediaAudioDownloader: Sync {
     ) -> Result<PathBuf, String>;
 }
 
+/// True when `url` points at the local machine (key-free endpoints).
+pub fn endpoint_is_local(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("localhost") || lower.contains("127.0.0.1")
+}
+
+/// True when a non-local endpoint still lacks an API key.
+pub fn needs_api_key(url: &str, api_key: &str) -> bool {
+    !endpoint_is_local(url) && api_key.trim().is_empty()
+}
+
 /// Fail-fast pre-flight check: blocks execution if any queued lesson needs LLM translation
 /// and the configured API endpoint is non-localhost with an empty API key.
 pub fn check_preflight_api_key(
@@ -373,9 +384,7 @@ pub fn check_preflight_api_key(
     if !needs_translation {
         return Ok(());
     }
-    let url = cfg.ninerouter_url.trim().to_ascii_lowercase();
-    let is_localhost = url.contains("localhost") || url.contains("127.0.0.1");
-    if !is_localhost && cfg.ninerouter_key.trim().is_empty() {
+    if needs_api_key(&cfg.ninerouter_url, &cfg.ninerouter_key) {
         return Err(
             "Thiếu API Key cho endpoint không phải localhost — vui lòng nhập API Key trong tab Cài đặt trước khi chạy."
                 .to_string(),

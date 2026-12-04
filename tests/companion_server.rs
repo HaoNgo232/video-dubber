@@ -1049,6 +1049,44 @@ fn dub_batch_rejects_oversized_body_with_413() {
 }
 
 #[test]
+fn unterminated_oversized_header_line_is_capped_while_reading() {
+    let cfg = test_config();
+    let server = CompanionServer::bind(
+        "127.0.0.1:0",
+        cfg,
+        Arc::new(MockTranslator::new()),
+        Arc::new(MockTts::new()),
+    )
+    .expect("server bind");
+
+    let mut stream = TcpStream::connect(server.addr()).expect("tcp connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pad: ")
+        .expect("write head");
+    // Send past the 64KB cap without a newline. A bounded reader must reject
+    // as soon as the cap is crossed instead of blocking on read_line.
+    stream
+        .write_all(&vec![b'x'; 64 * 1024])
+        .expect("write oversized line");
+
+    let mut resp = Vec::new();
+    stream
+        .read_to_end(&mut resp)
+        .expect("server must answer before the newline arrives");
+    let head = String::from_utf8_lossy(&resp);
+    assert!(
+        head.starts_with("HTTP/1.1 431"),
+        "expected 431 status, got: {}",
+        &head[..head.len().min(32)]
+    );
+
+    server.shutdown();
+}
+
+#[test]
 fn cancel_with_empty_request_id_falls_back_to_video_id() {
     let cfg = test_config();
     let server = CompanionServer::bind(

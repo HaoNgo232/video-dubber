@@ -302,6 +302,36 @@ fn tts_mode_label(model: &str) -> &'static str {
     }
 }
 
+/// Reads at most `max` bytes of one line. Unlike `BufRead::read_line`, an
+/// unterminated line cannot allocate or read past the remaining header budget.
+fn read_line_bounded(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    max: usize,
+) -> std::io::Result<usize> {
+    reader.take(max as u64).read_line(line)
+}
+
+fn reject_oversized_headers(stream: &mut TcpStream) {
+    write_json_response(
+        stream,
+        431,
+        "Request Header Fields Too Large",
+        r#"{"error":"Request headers too large"}"#,
+    );
+    // Send FIN before draining so the client can read the 431 as soon as it
+    // arrives; a later close with unread request bytes must not RST it away.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let mut discard = [0u8; 8192];
+    loop {
+        match stream.read(&mut discard) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     const MAX_HEADER_BYTES: usize = 64 * 1024;
     const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -314,7 +344,16 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     };
 
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+    let mut header_bytes = match read_line_bounded(&mut reader, &mut request_line, MAX_HEADER_BYTES)
+    {
+        Ok(n) => n,
+        Err(_) => return,
+    };
+    if header_bytes == 0 {
+        return;
+    }
+    if !request_line.ends_with('\n') {
+        reject_oversized_headers(&mut stream);
         return;
     }
     let mut parts = request_line.split_whitespace();
@@ -323,20 +362,23 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     let mut content_length: usize = 0;
-    let mut header_bytes: usize = request_line.len();
     loop {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
+            reject_oversized_headers(&mut stream);
+            return;
+        }
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        let n = match read_line_bounded(&mut reader, &mut line, remaining) {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        if n == 0 {
             break;
         }
-        header_bytes += line.len();
-        if header_bytes > MAX_HEADER_BYTES {
-            write_json_response(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                r#"{"error":"Request headers too large"}"#,
-            );
+        header_bytes += n;
+        if !line.ends_with('\n') {
+            reject_oversized_headers(&mut stream);
             return;
         }
         let trimmed = line.trim();
@@ -985,7 +1027,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
                 write_transcribe_cancelled(stream, req.video_id, req.language);
                 return;
             }
-            log_companion_event("ERROR", "/api/transcribe-url", 502, started.elapsed().as_millis(), &format!("audio_whisper_fallback download_audio_error: {}", err));
+            log_companion_event("ERROR", "/api/transcribe-url", 502, started.elapsed().as_millis(), &format!("audio_whisper_fallback transcribe_error: {}", err));
             let err_json = serde_json::json!({ "error": err }).to_string();
             write_json_response(stream, 502, "Bad Gateway", &err_json);
             return;

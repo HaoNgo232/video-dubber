@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useState} from 'react'
 import {DEFAULT_COMPANION_PORT, type HealthResponse} from '../lib/companionClient'
 import {
+  coerceSubtitleStyle,
   DEFAULT_SUBTITLE_STYLE,
   formatStyledCue,
   previewStageClass,
@@ -78,6 +79,19 @@ export default function PopupApp() {
     })
   }, [checkHealth])
 
+  // Apply can happen while the companion is offline, so push the stored style
+  // again on the next successful health check instead of leaving desktop stale.
+  useEffect(() => {
+    if (conn.status !== 'connected') return
+    void chrome.runtime
+      .sendMessage({
+        type: 'PUSH_STYLE',
+        port: settings.companionPort,
+        payload: settings.style
+      })
+      .catch(() => undefined)
+  }, [conn.status, settings.companionPort, settings.style])
+
   const handleToggleDubbing = () => {
     const next = !settings.dubbingEnabled
     setSettings((prev) => ({...prev, dubbingEnabled: next}))
@@ -91,17 +105,10 @@ export default function PopupApp() {
   }
 
   const handleStyleApply = () => {
-    setSettings((prev) => ({...prev, style: draft, overlayMode: draftMode}))
-    void saveSettings({style: draft, overlayMode: draftMode})
-    if (conn.status === 'connected') {
-      void chrome.runtime
-        .sendMessage({
-          type: 'PUSH_STYLE',
-          port: settings.companionPort,
-          payload: draft
-        })
-        .catch(() => undefined)
-    }
+    const style = coerceSubtitleStyle(draft)
+    setDraft(style)
+    setSettings((prev) => ({...prev, style, overlayMode: draftMode}))
+    void saveSettings({style, overlayMode: draftMode})
     setStyleOpen(false)
   }
 
@@ -213,8 +220,8 @@ export default function PopupApp() {
           </button>
         </div>
         <p className="style-summary">
-          {draft.fontSizePx}px · {draft.maxCharsPerCue} chars · {draft.maxLines} lines ·{' '}
-          {draft.position === 'top' ? 'Top' : 'Bottom'}
+          {settings.style.fontSizePx}px · {settings.style.maxCharsPerCue} chars ·{' '}
+          {settings.style.maxLines} lines · {settings.style.position === 'top' ? 'Top' : 'Bottom'}
         </p>
       </section>
 

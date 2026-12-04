@@ -103,11 +103,23 @@ export function formatStyledCue(args: {
   style: SubtitleStyle
 }): FormattedCue {
   const {translatedText, sourceText, mode, style} = args
-  const translatedLines = wrapCueText(translatedText, style.maxCharsPerCue).slice(0, style.maxLines)
+  const translatedLines = capLines(
+    wrapCueText(translatedText, style.maxCharsPerCue),
+    style.maxLines
+  )
   const remaining = Math.max(0, style.maxLines - translatedLines.length)
   const sourceLines =
     mode === 'bilingual' && remaining > 0
-      ? wrapCueText(sourceText, style.maxCharsPerCue).slice(0, remaining)
+      ? capLines(wrapCueText(sourceText, style.maxCharsPerCue), remaining)
       : []
   return {translatedLines, sourceLines}
+}
+
+// Matches the desktop SRT export: overflow merges into the last line instead
+// of dropping words, so the overlay never hides part of a cue.
+function capLines(lines: string[], maxLines: number): string[] {
+  if (lines.length <= maxLines) return lines
+  const kept = lines.slice(0, maxLines - 1)
+  const merged = lines.slice(maxLines - 1).join(' ')
+  return [...kept, merged]
 }

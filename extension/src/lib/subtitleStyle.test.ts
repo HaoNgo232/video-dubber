@@ -86,6 +86,19 @@ describe('subtitleStyle', () => {
     expect(formatted.translatedLines.length).toBeGreaterThan(0)
   })
 
+  it('merges overflow lines instead of dropping cue words', () => {
+    const style: SubtitleStyle = {...DEFAULT_SUBTITLE_STYLE, maxCharsPerCue: 10, maxLines: 2}
+    const text = 'one two three four five six seven eight'
+    const formatted = formatStyledCue({
+      translatedText: text,
+      sourceText: '',
+      mode: 'translated',
+      style
+    })
+    expect(formatted.translatedLines).toHaveLength(2)
+    expect(formatted.translatedLines.join(' ')).toBe(text)
+  })
+
   it('hides source lines in translated-only mode', () => {
     const formatted = formatStyledCue({
       translatedText: 'Xin chào thế giới',

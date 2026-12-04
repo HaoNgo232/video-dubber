@@ -20,4 +20,4 @@
 - **Audio Ducking**: Automatically attenuating the original video's audio volume while synthesized dubbed speech is actively playing.
 - **Verification Harness**: The multi-layered automated test and live browser smoke suite used by agents and contributors to validate server contracts, extension playback, and real-user behavior before review.
 - **Subtitle Style**: User-configurable presentation of cues (font size, colors, position, line limits) shared by the overlay and exported subtitles.
-- **Transcript Window**: Maximum characters per cue applied during segmentation and export wrapping.
+- **Transcript Window**: Maximum characters per cue applied during segmentation and export wrapping; stored as `max_chars_per_cue` in Rust (`src/srt.rs`) and `maxCharsPerCue` in the extension (`extension/src/lib/subtitleStyle.ts`).

@@ -4,9 +4,11 @@
 
 **Blocked by:** 01 (needs the killable-child primitive from ticket 01).
 
-**Status:** ready-for-agent
+**Status:** done (branch `feat/stability-style-editor`)
 
-- [ ] Stop propagates from UI/CLI to every running worker and its child process within seconds
-- [ ] Partial `.tmp` artifacts of cancelled Lessons are cleaned up
-- [ ] Quit during processing leaves no orphan ffmpeg/whisper/yt-dlp processes
-- [ ] `cargo clippy --all-targets -- -D warnings && cargo test` green
+- [x] Stop propagates from UI/CLI to every running worker and its child process within seconds
+- [x] Partial `.tmp` artifacts of cancelled Lessons are cleaned up
+- [x] Quit during processing leaves no orphan ffmpeg/whisper/yt-dlp processes
+- [x] `cargo clippy --all-targets -- -D warnings && cargo test` green
+
+Proof: `cargo test --test killable_media` → 5 passed, including `cancelled_child_returns_error_immediately`, `cancelled_encode_leaves_no_partial_tmp_file`, `quitting_kills_tracked_media_children`, `quitting_kills_in_progress_m4a_encoder`; `cargo test --test companion_server` → 20 passed, including `dub_batch_cancels_in_flight_work_on_client_disconnect` and `transcribe_url_cancels_in_flight_download_via_cancel_endpoint`; full `cargo test` → 107 passed, 0 failed.

@@ -27,7 +27,11 @@ Additionally, to ensure high reliability and minimize manual human review effort
    - Place Companion Server controls (enable/port/status) and an opt-in **"Start minimized in background on Windows startup"** toggle (`HKCU\...\Run` launching `--serve --tray`) inside the dedicated **Settings** tab in `ui/app.slint`, keeping the main `Lessons` view uncluttered.
    - Support minimizing/closing to System Tray when the background server is active.
 
-4. **3-Tier Real-User Verification Harness**:
+4. **Loopback-only, open CORS, no authentication — accepted risk**:
+   - The Companion Server binds `127.0.0.1` only and keeps `Access-Control-Allow-Origin: *` with no auth token.
+   - Consequence: any website open in the user's browser can call the local API and spend the user's configured provider keys. This is accepted by the user for local development convenience. HTTP limits reduce exposure: request line + headers capped at 64KB, bodies at 16MB.
+
+5. **3-Tier Real-User Verification Harness**:
    - **Tier 1 — Rust Contract & Fault Tests (`cargo test`)**: Test Companion Server HTTP/1.1 endpoints, JSON schemas, segmentation, cancellation, and Windows startup seam via mocks.
    - **Tier 2 — Extension Unit & Dual-Mode Playwright E2E (`vitest` + Playwright Chromium)**:
      - *Fixture mode* (CI-safe): Load the unpacked extension in Chromium against a deterministic mock YouTube page + Companion Server to verify subtitle overlay, batching, OPFS cache hits on seek, and `GainNode` ducking.

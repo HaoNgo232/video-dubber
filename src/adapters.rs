@@ -559,6 +559,14 @@ pub fn is_media_child_tracked(pid: u32) -> bool {
         .contains(&pid)
 }
 
+#[doc(hidden)]
+pub fn tracked_media_child_pids() -> Vec<u32> {
+    MEDIA_CHILDREN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Kill every media child still running. Called on quit so no ffmpeg /
 /// whisper / yt-dlp process outlives the app.
 pub fn kill_media_children() {
@@ -686,6 +694,7 @@ pub struct FfmpegM4aEncoder {
     done: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
     finished: bool,
+    _tracked: MediaChildGuard,
 }
 
 impl PcmSink for FfmpegM4aEncoder {
@@ -835,6 +844,8 @@ impl AudioProcessor for FfmpegAudioProcessor {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Failed to spawn ffmpeg encoder: {}", e))?;
+        // Track the encoder so quitting can kill an in-flight m4a encode.
+        let tracked = MediaChildGuard::register(child.id());
 
         let stdin = child
             .stdin
@@ -876,6 +887,7 @@ impl AudioProcessor for FfmpegAudioProcessor {
             done,
             timed_out,
             finished: false,
+            _tracked: tracked,
         }))
     }
 

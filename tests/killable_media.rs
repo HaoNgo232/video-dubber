@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use video_dubber::adapters::{
-    is_media_child_tracked, kill_media_children, output_media_child, FfmpegAudioProcessor,
+    is_media_child_tracked, kill_media_children, output_media_child, tracked_media_child_pids,
+    FfmpegAudioProcessor,
 };
 use video_dubber::seams::AudioProcessor;
 
@@ -97,6 +98,46 @@ fn quitting_kills_tracked_media_children() {
         "quit kill must return fast, took {:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn quitting_kills_in_progress_m4a_encoder() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::env::temp_dir().join(format!(
+        "video_dubber_quit_encode_{}.m4a",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&out);
+    let out_bg = out.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+    let handle = std::thread::spawn(move || -> Result<(), String> {
+        let mut sink = FfmpegAudioProcessor.open_m4a_encoder(&out_bg)?;
+        ready_tx.send(()).expect("ready receiver dropped");
+        let chunk = vec![0i16; 4800];
+        for _ in 0..5000 {
+            std::thread::sleep(Duration::from_millis(20));
+            sink.write(&chunk)?;
+        }
+        sink.finish()
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("encoder did not start");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tracked_media_child_pids().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !tracked_media_child_pids().is_empty(),
+        "in-flight m4a encoder child must be tracked"
+    );
+
+    kill_media_children();
+    let res = handle.join().expect("encode thread panicked");
+    assert!(res.is_err(), "killed encoder must fail, got Ok");
+    assert!(!out.exists(), "killed encoder left {}", out.display());
 }
 
 #[test]

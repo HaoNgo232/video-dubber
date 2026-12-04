@@ -3,6 +3,7 @@ import {
   coerceSubtitleStyle,
   DEFAULT_SUBTITLE_STYLE,
   formatStyledCue,
+  previewStageClass,
   wrapCueText,
   type SubtitleStyle
 } from './subtitleStyle'
@@ -57,6 +58,19 @@ describe('subtitleStyle', () => {
       expect(line.length).toBeLessThanOrEqual(20)
     }
     expect(lines.join(' ')).toBe('Xin chào các bạn đây là một câu phụ đề mẫu rất dài')
+  })
+
+  it('wraps by Unicode code points so emoji count as one char', () => {
+    const lines = wrapCueText('😀😀😀 😀😀', 3)
+    expect(lines).toEqual(['😀😀😀', '😀😀'])
+    for (const line of lines) {
+      expect(Array.from(line).length).toBeLessThanOrEqual(3)
+    }
+  })
+
+  it('maps subtitle position to the preview stage class', () => {
+    expect(previewStageClass('top')).toBe('style-preview-stage is-top')
+    expect(previewStageClass('bottom')).toBe('style-preview-stage is-bottom')
   })
 
   it('keeps translated lines within maxLines and fills remainder with source', () => {

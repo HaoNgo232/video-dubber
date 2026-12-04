@@ -1,9 +1,9 @@
 {
   "private": true,
   "name": "extension",
-  "description": "Adds a sidebar panel to the browser with a simple React page.",
+  "description": "YouTube companion: bilingual subtitles and Vietnamese dubbing via the local Video Dubber companion server.",
   "version": "1.0.0",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "type": "module",
   "dependencies": {
     "react": "18.3.1",

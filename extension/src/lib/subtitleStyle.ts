@@ -54,23 +54,40 @@ export function coerceSubtitleStyle(raw: unknown): SubtitleStyle {
   }
 }
 
-/** Wraps cue text at word boundaries; exported so desktop-style tests share behavior. */
+/**
+ * Wraps cue text at word boundaries. Counts Unicode code points (not UTF-16
+ * units) so emoji wrap exactly like Rust's mirror `wrap_cue_text`.
+ */
 export function wrapCueText(text: string, maxChars: number): string[] {
   const normalized = text.replace(/\s+/g, ' ').trim()
-  if (normalized.length === 0 || normalized.length <= maxChars || maxChars <= 0) {
-    return normalized.length === 0 ? [] : [normalized]
+  const chars = Array.from(normalized)
+  if (chars.length === 0 || maxChars <= 0 || chars.length <= maxChars) {
+    return chars.length === 0 ? [] : [normalized]
   }
   const lines: string[] = []
-  let remaining = normalized
-  while (remaining.length > maxChars) {
-    let splitIdx = remaining.lastIndexOf(' ', maxChars)
-    if (splitIdx <= 0) splitIdx = maxChars
-    const chunk = remaining.slice(0, splitIdx).trim()
+  let start = 0
+  while (chars.length - start > maxChars) {
+    const limit = start + maxChars
+    let split = limit
+    for (let i = limit; i > start; i--) {
+      if (chars[i] === ' ') {
+        split = i
+        break
+      }
+    }
+    const chunk = chars.slice(start, split).join('').trim()
     if (chunk.length > 0) lines.push(chunk)
-    remaining = remaining.slice(splitIdx).trimStart()
+    start = split
+    while (start < chars.length && chars[start] === ' ') start++
   }
-  if (remaining.length > 0) lines.push(remaining)
+  const last = chars.slice(start).join('').trim()
+  if (last.length > 0) lines.push(last)
   return lines
+}
+
+/** CSS class for the live preview stage: subtitle pinned to its chosen edge. */
+export function previewStageClass(position: SubtitlePosition): string {
+  return `style-preview-stage ${position === 'top' ? 'is-top' : 'is-bottom'}`
 }
 
 export interface FormattedCue {

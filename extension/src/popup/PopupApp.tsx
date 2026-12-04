@@ -3,6 +3,7 @@ import {DEFAULT_COMPANION_PORT, type HealthResponse} from '../lib/companionClien
 import {
   DEFAULT_SUBTITLE_STYLE,
   formatStyledCue,
+  previewStageClass,
   type SubtitlePosition,
   type SubtitleStyle
 } from '../lib/subtitleStyle'
@@ -42,6 +43,7 @@ export default function PopupApp() {
   const [conn, setConn] = useState<ConnectionState>({status: 'checking'})
   const [styleOpen, setStyleOpen] = useState(false)
   const [draft, setDraft] = useState<SubtitleStyle>(DEFAULT_SUBTITLE_STYLE)
+  const [draftMode, setDraftMode] = useState<OverlayMode>('bilingual')
 
   const checkHealth = useCallback(async (port: number) => {
     setConn({status: 'checking'})
@@ -82,19 +84,15 @@ export default function PopupApp() {
     void saveSettings({dubbingEnabled: next})
   }
 
-  const handleSelectMode = (mode: OverlayMode) => {
-    setSettings((prev) => ({...prev, overlayMode: mode}))
-    void saveSettings({overlayMode: mode})
-  }
-
   const openStyleEditor = () => {
     setDraft(settings.style)
+    setDraftMode(settings.overlayMode)
     setStyleOpen(true)
   }
 
   const handleStyleApply = () => {
-    setSettings((prev) => ({...prev, style: draft}))
-    void saveSettings({style: draft})
+    setSettings((prev) => ({...prev, style: draft, overlayMode: draftMode}))
+    void saveSettings({style: draft, overlayMode: draftMode})
     if (conn.status === 'connected') {
       void chrome.runtime
         .sendMessage({
@@ -110,7 +108,7 @@ export default function PopupApp() {
   const preview = formatStyledCue({
     translatedText: PREVIEW_CUE.translated,
     sourceText: PREVIEW_CUE.source,
-    mode: settings.overlayMode === 'hidden' ? 'translated' : settings.overlayMode,
+    mode: draftMode === 'hidden' ? 'translated' : draftMode,
     style: draft
   })
   const handlePortSave = () => {
@@ -155,21 +153,6 @@ export default function PopupApp() {
           </button>
         </div>
 
-        <div className="field-group">
-          <span className="label">Overlay Mode</span>
-          <div className="segmented">
-            {OVERLAY_MODES.map((m) => (
-              <button
-                key={m.value}
-                type="button"
-                className={`seg-btn ${settings.overlayMode === m.value ? 'is-active' : ''}`}
-                onClick={() => handleSelectMode(m.value)}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
-        </div>
       </section>
 
       <section className="popup-card">
@@ -238,22 +221,40 @@ export default function PopupApp() {
       {styleOpen ? (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Subtitle style">
           <div className="modal">
-            <div
-              className="style-preview"
-              style={{
-                fontSize: draft.fontSizePx,
-                color: draft.textColor,
-                backgroundColor: draft.backgroundColor
-              }}
-            >
-              {preview.translatedLines.map((line, i) => (
-                <div key={`t-${i}`}>{line}</div>
-              ))}
-              {preview.sourceLines.map((line, i) => (
-                <div key={`s-${i}`} className="style-preview-source">
-                  {line}
-                </div>
-              ))}
+            <div className={previewStageClass(draft.position)}>
+              <div
+                className="style-preview"
+                style={{
+                  fontSize: draft.fontSizePx,
+                  color: draft.textColor,
+                  backgroundColor: draft.backgroundColor
+                }}
+              >
+                {preview.translatedLines.map((line, i) => (
+                  <div key={`t-${i}`}>{line}</div>
+                ))}
+                {preview.sourceLines.map((line, i) => (
+                  <div key={`s-${i}`} className="style-preview-source">
+                    {line}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="field-group">
+              <span className="label">Overlay Mode</span>
+              <div className="segmented">
+                {OVERLAY_MODES.map((m) => (
+                  <button
+                    key={m.value}
+                    type="button"
+                    className={`seg-btn ${draftMode === m.value ? 'is-active' : ''}`}
+                    onClick={() => setDraftMode(m.value)}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="field-group">

@@ -224,6 +224,21 @@ body {
   overflow-y: auto;
 }
 
+.style-preview-stage {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: 96px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid #263040;
+  background: linear-gradient(160deg, #1a2230, #0a0d13);
+}
+
+.style-preview-stage.is-top {
+  justify-content: flex-start;
+}
+
 .style-preview {
   border-radius: 6px;
   padding: 8px 12px;

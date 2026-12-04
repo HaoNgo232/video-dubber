@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -602,6 +602,25 @@ fn kill_process_tree(pid: u32) {
         .status();
 }
 
+fn read_pipe(pipe: Option<impl Read>) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut buf)?;
+    }
+    Ok(buf)
+}
+
+fn join_pipe(
+    handle: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+    op_name: &str,
+) -> Result<Vec<u8>, String> {
+    match handle.join() {
+        Ok(Ok(buf)) => Ok(buf),
+        Ok(Err(e)) => Err(format!("Failed reading {} output: {}", op_name, e)),
+        Err(_) => Err(format!("{} pipe reader panicked", op_name)),
+    }
+}
+
 /// Wait for a spawned media child, killing it on deadline or cancel.
 /// A hung child returns Err instead of blocking the worker forever.
 pub fn output_media_child(
@@ -614,6 +633,8 @@ pub fn output_media_child(
     let start = Instant::now();
     let _tracked = MediaChildGuard::register(child.id());
     let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
     std::thread::scope(|s| {
         let writer = s.spawn(move || -> std::io::Result<()> {
             if let (Some(mut stdin), Some(bytes)) = (stdin, stdin_bytes) {
@@ -621,27 +642,30 @@ pub fn output_media_child(
             }
             Ok(())
         });
-        loop {
+        // Drain both pipes while the child runs. A full OS pipe buffer would
+        // otherwise block the child and stall this loop until the deadline.
+        // Detached from the scope so a killed child's lingering grandchildren
+        // (still holding the pipe) cannot block the cancel/timeout return.
+        let out_reader = std::thread::spawn(move || read_pipe(stdout));
+        let err_reader = std::thread::spawn(move || read_pipe(stderr));
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) => break status,
                 Ok(None) => {}
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = writer.join();
                     return Err(format!("Failed waiting for {}: {}", op_name, e));
                 }
             }
             if cancel_flag.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = writer.join();
                 return Err("Đã dừng theo yêu cầu".to_string());
             }
             if start.elapsed() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = writer.join();
                 return Err(format!(
                     "{} timed out after {}s, child killed",
                     op_name,
@@ -649,10 +673,9 @@ pub fn output_media_child(
                 ));
             }
             std::thread::sleep(Duration::from_millis(25));
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Failed waiting for {}: {}", op_name, e))?;
+        };
+        let stdout = join_pipe(out_reader, op_name)?;
+        let stderr = join_pipe(err_reader, op_name)?;
         match writer.join() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -662,7 +685,11 @@ pub fn output_media_child(
                 return Err(format!("stdin writer thread panicked for {}", op_name));
             }
         }
-        Ok(output)
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     })
 }
 

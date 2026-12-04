@@ -14,3 +14,10 @@
 - **STT Endpoint**: An OpenAI-compatible Audio Transcriptions service used to transcribe video audio into a Source Subtitle when Local Whisper is unavailable or bypassed.
 - **Local Whisper**: An offline speech-to-text engine (`whisper-cli` or `faster-whisper`) installed on the user's machine or managed in the app's local data directory.
 - **Settings Store**: Persistent user configuration and recent folder history preserved across app restarts, kept strictly separate from live Lesson status derived from disk.
+- **Companion Server**: The local background service exposed by the desktop application to serve browser extension translation, transcription, and speech synthesis requests without duplicating core logic.
+- **Caption Track**: A timed subtitle track provided by a video platform (either human-authored or platform auto-generated), retrieved in full and segmented into coherent sentences before translation.
+- **Cue Batch**: A contiguous window of segmented Cues sent together for context-aware translation and speech synthesis ahead of the current playback position.
+- **Audio Ducking**: Automatically attenuating the original video's audio volume while synthesized dubbed speech is actively playing.
+- **Verification Harness**: The multi-layered automated test and live browser smoke suite used by agents and contributors to validate server contracts, extension playback, and real-user behavior before review.
+- **Subtitle Style**: User-configurable presentation of cues (font size, colors, position, line limits) shared by the overlay and exported subtitles.
+- **Transcript Window**: Maximum characters per cue applied during segmentation and export wrapping; stored as `max_chars_per_cue` in Rust (`src/srt.rs`) and `maxCharsPerCue` in the extension (`extension/src/lib/subtitleStyle.ts`).

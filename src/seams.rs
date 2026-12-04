@@ -32,6 +32,12 @@ pub struct AppConfig {
     pub tts_api_key: String,
     #[serde(default)]
     pub tts_voice: String,
+    #[serde(default = "default_companion_port")]
+    pub companion_port: u16,
+    #[serde(default)]
+    pub companion_enabled: bool,
+    #[serde(default)]
+    pub start_on_windows_startup: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +61,12 @@ fn default_stt_provider() -> String {
 
 fn default_stt_model() -> String {
     "whisper-large-v3-turbo".to_string()
+}
+
+pub const DEFAULT_COMPANION_PORT: u16 = 17890;
+
+fn default_companion_port() -> u16 {
+    DEFAULT_COMPANION_PORT
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +122,9 @@ impl Default for AppConfig {
             tts_api_url: String::new(),
             tts_api_key: String::new(),
             tts_voice: String::new(),
+            companion_port: DEFAULT_COMPANION_PORT,
+            companion_enabled: false,
+            start_on_windows_startup: false,
         }
     }
 }
@@ -275,15 +290,35 @@ pub trait TtsEngine: Sync {
     ) -> Result<Vec<u8>, HttpError>;
 }
 
+/// Streaming PCM sink: keeps encode memory bounded regardless of timeline length.
+pub trait PcmSink {
+    fn write(&mut self, samples: &[i16]) -> Result<(), String>;
+    fn finish(self: Box<Self>) -> Result<(), String>;
+}
+
 /// Seam 3: Audio decoding, time-stretching, probing, and encoding.
 pub trait AudioProcessor: Sync {
-    fn decode_pcm_s16le(&self, raw_bytes: &[u8], atempo: Option<f32>) -> Result<Vec<i16>, String>;
-    fn encode_m4a(&self, pcm_samples: &[i16], out_path: &Path) -> Result<(), String>;
-    fn probe_duration_ms(&self, video_path: Option<&Path>, fallback_ms: u64) -> u64;
+    fn decode_pcm_s16le(
+        &self,
+        raw_bytes: &[u8],
+        atempo: Option<f32>,
+        cancel_flag: &AtomicBool,
+    ) -> Result<Vec<i16>, String>;
+    fn open_m4a_encoder(&self, out_path: &Path) -> Result<Box<dyn PcmSink>, String>;
+    fn probe_duration_ms(
+        &self,
+        video_path: Option<&Path>,
+        fallback_ms: u64,
+        cancel_flag: &AtomicBool,
+    ) -> u64;
 }
 
 /// Seam 4: Speech-to-text subtitle generator.
 pub trait Transcriber: Sync {
+    fn is_available(&self, _cfg: &AppConfig) -> bool {
+        true
+    }
+
     fn transcribe(
         &self,
         cfg: &AppConfig,
@@ -295,6 +330,10 @@ pub trait Transcriber: Sync {
 pub struct NoopTranscriber;
 
 impl Transcriber for NoopTranscriber {
+    fn is_available(&self, _cfg: &AppConfig) -> bool {
+        false
+    }
+
     fn transcribe(
         &self,
         _cfg: &AppConfig,
@@ -303,6 +342,36 @@ impl Transcriber for NoopTranscriber {
     ) -> Result<Vec<SrtEntry>, String> {
         Err("Không có bộ tạo phụ đề (Transcriber) được cấu hình".to_string())
     }
+}
+
+/// Seam 5: Media audio downloader (e.g. yt-dlp).
+pub trait MediaAudioDownloader: Sync {
+    fn is_available(&self) -> bool;
+    fn download_subtitles(
+        &self,
+        _url: &str,
+        _out_dir: &Path,
+        _cancel_flag: &Arc<AtomicBool>,
+    ) -> Option<PathBuf> {
+        None
+    }
+    fn download_audio(
+        &self,
+        url: &str,
+        out_dir: &Path,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<PathBuf, String>;
+}
+
+/// True when `url` points at the local machine (key-free endpoints).
+pub fn endpoint_is_local(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("localhost") || lower.contains("127.0.0.1")
+}
+
+/// True when a non-local endpoint still lacks an API key.
+pub fn needs_api_key(url: &str, api_key: &str) -> bool {
+    !endpoint_is_local(url) && api_key.trim().is_empty()
 }
 
 /// Fail-fast pre-flight check: blocks execution if any queued lesson needs LLM translation
@@ -315,9 +384,7 @@ pub fn check_preflight_api_key(
     if !needs_translation {
         return Ok(());
     }
-    let url = cfg.ninerouter_url.trim().to_ascii_lowercase();
-    let is_localhost = url.contains("localhost") || url.contains("127.0.0.1");
-    if !is_localhost && cfg.ninerouter_key.trim().is_empty() {
+    if needs_api_key(&cfg.ninerouter_url, &cfg.ninerouter_key) {
         return Err(
             "Thiếu API Key cho endpoint không phải localhost — vui lòng nhập API Key trong tab Cài đặt trước khi chạy."
                 .to_string(),

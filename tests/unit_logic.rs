@@ -1,14 +1,16 @@
 use video_dubber::adapters::{check_environment, scan_course};
-use video_dubber::seams::AppConfig;
+use video_dubber::seams::{AppConfig, PcmSink};
 use video_dubber::engine::{
     apply_edge_fade, compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence,
+    TimelineChunker, TIMELINE_CHUNK_SAMPLES,
 };
 use video_dubber::srt::{
-    format_timestamp_ms, parse_srt_file, parse_timestamp_ms, write_srt_file, SrtEntry,
+    format_timestamp_ms, parse_srt_file, parse_timestamp_ms, wrap_entries_with_style,
+    write_srt_file, SrtEntry,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static TEST_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -40,6 +42,56 @@ fn cue(index: usize, start_ms: u64, end_ms: u64, text: &str) -> SrtEntry {
         end_ms,
         text: text.to_string(),
     }
+}
+
+struct CollectSink(Vec<i16>);
+
+impl PcmSink for CollectSink {
+    fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+        self.0.extend_from_slice(samples);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn timeline_overlap_adds_instead_of_shifting() {
+    let cancel = AtomicBool::new(false);
+    let mut sink = CollectSink(Vec::new());
+    let mut chunker = TimelineChunker::new();
+
+    chunker.mix_at(0, &[1000; 100], &mut sink, &cancel).unwrap();
+    chunker.mix_at(50, &[2000; 100], &mut sink, &cancel).unwrap();
+    chunker.finish(200, &mut sink, &cancel).unwrap();
+
+    assert_eq!(sink.0.len(), 200);
+    assert!(sink.0[..50].iter().all(|&s| s == 1000));
+    assert!(
+        sink.0[50..100].iter().all(|&s| s == 3000),
+        "overlapping cue must be summed at its placed index"
+    );
+    assert!(sink.0[100..150].iter().all(|&s| s == 2000));
+    assert!(sink.0[150..200].iter().all(|&s| s == 0));
+}
+
+#[test]
+fn timeline_long_cue_streams_whole_chunks_then_buffers_tail() {
+    let cancel = AtomicBool::new(false);
+    let mut sink = CollectSink(Vec::new());
+    let mut chunker = TimelineChunker::new();
+    let cue = vec![1000i16; TIMELINE_CHUNK_SAMPLES + 100];
+
+    chunker.mix_at(0, &cue, &mut sink, &cancel).unwrap();
+    chunker
+        .finish(cue.len() + 50, &mut sink, &cancel)
+        .unwrap();
+
+    assert_eq!(sink.0.len(), cue.len() + 50);
+    assert_eq!(sink.0[..cue.len()], cue[..]);
+    assert!(sink.0[cue.len()..].iter().all(|&s| s == 0));
 }
 
 #[test]
@@ -642,4 +694,22 @@ fn test_preflight_api_key_guard() {
         ..Default::default()
     };
     assert!(check_preflight_api_key(&cfg_remote_with_key, &[&needs_translate]).is_ok());
+}
+
+#[test]
+fn style_export_wraps_long_cue_at_word_boundaries_and_keeps_timestamps() {
+    let entry = cue(1, 1_000, 2_500, "Xin chào các bạn đây là phụ đề mẫu");
+    let style = video_dubber::srt::SubtitleStyle {
+        max_chars_per_cue: 16,
+        max_lines: 4,
+        ..Default::default()
+    };
+
+    let out = wrap_entries_with_style(&[entry], &style);
+
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].start_ms, 1_000);
+    assert_eq!(out[0].end_ms, 2_500);
+    assert_eq!(out[0].index, 1);
+    assert_eq!(out[0].text, "Xin chào các bạn\nđây là phụ đề\nmẫu");
 }

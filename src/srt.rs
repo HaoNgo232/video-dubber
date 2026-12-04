@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
@@ -7,6 +8,115 @@ pub struct SrtEntry {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+}
+
+/// Mirrors `extension/src/lib/subtitleStyle.ts`; served by `/api/style`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubtitleStyle {
+    pub font_size_px: u32,
+    pub max_chars_per_cue: usize,
+    pub max_lines: usize,
+    pub text_color: String,
+    pub background_color: String,
+    pub position: String,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            font_size_px: 18,
+            max_chars_per_cue: 42,
+            max_lines: 2,
+            text_color: "#ffffff".to_string(),
+            background_color: "#000000".to_string(),
+            position: "bottom".to_string(),
+        }
+    }
+}
+
+fn normalize_color(value: &str, fallback: &str) -> String {
+    let trimmed = value.trim();
+    let hex = trimmed.strip_prefix('#');
+    if let Some(hex) = hex {
+        if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return trimmed.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+impl SubtitleStyle {
+    /// Same clamps as the extension's `coerceSubtitleStyle`.
+    pub fn normalized(mut self) -> Self {
+        self.font_size_px = self.font_size_px.clamp(12, 48);
+        self.max_chars_per_cue = self.max_chars_per_cue.clamp(20, 120);
+        self.max_lines = self.max_lines.clamp(1, 4);
+        self.text_color = normalize_color(&self.text_color, "#ffffff");
+        self.background_color = normalize_color(&self.background_color, "#000000");
+        if self.position != "top" {
+            self.position = "bottom".to_string();
+        }
+        self
+    }
+}
+
+/// Word-boundary wrap, ported from the extension's `wrapCueText`.
+pub fn wrap_cue_text(text: &str, max_chars: usize) -> Vec<String> {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    if max_chars == 0 || normalized.chars().count() <= max_chars {
+        return vec![normalized];
+    }
+
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while chars.len() - start > max_chars {
+        let limit = start + max_chars;
+        let split = (start + 1..=limit)
+            .rev()
+            .find(|&i| chars[i] == ' ')
+            .unwrap_or(limit);
+        let chunk: String = chars[start..split].iter().collect();
+        let chunk = chunk.trim();
+        if !chunk.is_empty() {
+            lines.push(chunk.to_string());
+        }
+        start = split;
+        while start < chars.len() && chars[start] == ' ' {
+            start += 1;
+        }
+    }
+    let last: String = chars[start..].iter().collect();
+    let last = last.trim();
+    if !last.is_empty() {
+        lines.push(last.to_string());
+    }
+    lines
+}
+
+/// Renders export cues with the shared style; timestamps are copied untouched.
+pub fn wrap_entries_with_style(entries: &[SrtEntry], style: &SubtitleStyle) -> Vec<SrtEntry> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut lines = wrap_cue_text(&entry.text, style.max_chars_per_cue);
+            if lines.len() > style.max_lines {
+                // shortcut: never drop words; the merged last line may exceed max-chars.
+                let merged = lines.split_off(style.max_lines - 1).join(" ");
+                lines.push(merged);
+            }
+            SrtEntry {
+                index: entry.index,
+                start_ms: entry.start_ms,
+                end_ms: entry.end_ms,
+                text: lines.join("\n"),
+            }
+        })
+        .collect()
 }
 
 pub fn parse_timestamp_ms(ts: &str) -> Option<u64> {

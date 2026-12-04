@@ -1,4 +1,4 @@
-import { Button, ComboBox, LineEdit, ListView, ProgressIndicator, ScrollView, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, ProgressIndicator, ScrollView, TextEdit } from "std-widgets.slint";
 
 export struct LessonRow {
     source-index: int,
@@ -34,6 +34,11 @@ export component AppWindow inherits Window {
     in-out property <string> stt-model: "whisper-large-v3-turbo";
     in-out property <string> input-dir: "";
     in-out property <string> output-dir: "";
+    in-out property <bool> companion-enabled: false;
+    in-out property <string> companion-port: "17890";
+    in-out property <bool> companion-running: false;
+    in-out property <string> companion-status-text: "Chưa bật (Off)";
+    in-out property <bool> start-on-windows-startup: false;
 
     // Navigation & UI state
     in-out property <int> active-tab: 0; // 0=Lessons, 1=Settings, 2=Logs
@@ -76,6 +81,9 @@ export component AppWindow inherits Window {
     callback settings-changed();
     callback install-whisper-clicked();
     callback cancel-install-whisper-clicked();
+    callback companion-toggled(bool);
+    callback companion-port-applied(string);
+    callback windows-startup-toggled(bool);
 
     HorizontalLayout {
         padding: 12px;
@@ -801,6 +809,101 @@ export component AppWindow inherits Window {
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
+                                }
+                            }
+                        }
+
+                        // Section 5: Browser Extension & Background Service
+                        Rectangle {
+                            background: #0D1518;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: #1E2D35;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: space-between;
+                                    Text {
+                                        text: "5. Browser Extension & Background Service";
+                                        color: #2A9D8F;
+                                        font-size: 13.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        height: 26px;
+                                        border-radius: 13px;
+                                        background: root.companion-running ? #12332F : #182329;
+                                        border-width: 1px;
+                                        border-color: root.companion-running ? #2A9D8F : #2A3B44;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 6px;
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 8px;
+                                                height: 8px;
+                                                border-radius: 4px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: root.companion-running ? #2EC4B6 : #64748B;
+                                            }
+                                            Text {
+                                                text: root.companion-status-text;
+                                                color: root.companion-running ? #7CE0D3 : #8A9BA3;
+                                                font-size: 11.5px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    alignment: space-between;
+                                    CheckBox {
+                                        text: "Bật Companion Server (127.0.0.1)";
+                                        checked <=> root.companion-enabled;
+                                        toggled => { root.companion-toggled(self.checked); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: end;
+                                        Text {
+                                            text: "Cổng (Port):";
+                                            color: #8A9BA3;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        LineEdit {
+                                            height: 32px;
+                                            width: 96px;
+                                            text <=> root.companion-port;
+                                            placeholder-text: "17890";
+                                            edited => { root.settings-changed(); }
+                                            accepted(val) => { root.companion-port-applied(val); }
+                                        }
+                                        Button {
+                                            height: 32px;
+                                            text: "Áp dụng";
+                                            clicked => { root.companion-port-applied(root.companion-port); }
+                                        }
+                                    }
+                                }
+
+                                CheckBox {
+                                    text: "Tự động chạy ẩn dưới khay hệ thống khi mở Windows (--serve --tray)";
+                                    checked <=> root.start-on-windows-startup;
+                                    toggled => { root.windows-startup-toggled(self.checked); }
+                                }
+
+                                Text {
+                                    text: "Khi Companion Server đang bật, đóng cửa sổ sẽ thu nhỏ xuống System Tray thay vì tắt hẳn ứng dụng.";
+                                    color: #8A9BA3;
+                                    font-size: 11.5px;
+                                    wrap: word-wrap;
                                 }
                             }
                         }

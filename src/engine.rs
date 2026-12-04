@@ -1,8 +1,11 @@
 use crate::seams::{
     AppConfig, AudioProcessor, CourseEvent, LessonItem, LessonResult, LessonStage,
-    NoopTranscriber, Transcriber, Translator, TtsEngine,
+    NoopTranscriber, PcmSink, Transcriber, Translator, TtsEngine,
 };
-use crate::srt::{is_valid_srt_artifact, parse_srt_file, write_srt_file, SrtEntry};
+use crate::srt::{
+    is_valid_srt_artifact, parse_srt_file, wrap_entries_with_style, write_srt_file, SrtEntry,
+    SubtitleStyle,
+};
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,6 +16,126 @@ use std::time::Duration;
 pub const SAMPLE_RATE: usize = 48_000;
 pub const FALLBACK_TTS_MODEL: &str = "edge-tts/vi-VN-NamMinhNeural";
 pub const FADE_SAMPLES: usize = 144; // 3ms at 48kHz
+/// Upper bound on PCM held in memory while streaming a timeline: 30s mono.
+pub const TIMELINE_CHUNK_SAMPLES: usize = SAMPLE_RATE * 30;
+
+/// Streams a sparse spoken timeline to a [`PcmSink`] in fixed-size chunks.
+/// Memory is bounded by [`TIMELINE_CHUNK_SAMPLES`], not by video duration.
+///
+/// `mix_at` does real overlap-add: cue audio still sitting in the pending
+/// buffer is summed with an overlapping cue before anything is written.
+pub struct TimelineChunker {
+    buffer: Vec<i16>,
+    base: usize,
+    zeros: Vec<i16>,
+}
+
+impl Default for TimelineChunker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimelineChunker {
+    pub fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            base: 0,
+            zeros: vec![0; TIMELINE_CHUNK_SAMPLES],
+        }
+    }
+
+    fn buffered_until(&self) -> usize {
+        self.base + self.buffer.len()
+    }
+
+    fn flush(&mut self, sink: &mut dyn PcmSink) -> Result<(), String> {
+        if !self.buffer.is_empty() {
+            sink.write(&self.buffer)?;
+            self.base += self.buffer.len();
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    /// Writes silence up to `pos`, keeping at most one chunk buffered.
+    fn advance_to(
+        &mut self,
+        pos: usize,
+        sink: &mut dyn PcmSink,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        while self.buffered_until() < pos {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Đã dừng theo yêu cầu".to_string());
+            }
+            self.flush(sink)?;
+            let n = (pos - self.base).min(TIMELINE_CHUNK_SAMPLES);
+            sink.write(&self.zeros[..n])?;
+            self.base += n;
+        }
+        Ok(())
+    }
+
+    /// Overlap-adds `samples` at absolute sample index `pos`.
+    pub fn mix_at(
+        &mut self,
+        pos: usize,
+        samples: &[i16],
+        sink: &mut dyn PcmSink,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if pos < self.base {
+            return Err(format!(
+                "timeline cue at sample {} precedes flushed audio at {}",
+                pos, self.base
+            ));
+        }
+        self.advance_to(pos, sink, cancel)?;
+
+        // Stream whole chunks straight through so one long cue cannot grow the
+        // buffer past its bound; the tail stays buffered for overlap-add.
+        let mut samples = samples;
+        let offset = pos - self.base;
+        if offset == 0 && self.buffer.is_empty() && samples.len() >= TIMELINE_CHUNK_SAMPLES {
+            let whole = samples.len() - samples.len() % TIMELINE_CHUNK_SAMPLES;
+            for chunk in samples[..whole].chunks(TIMELINE_CHUNK_SAMPLES) {
+                sink.write(chunk)?;
+                self.base += chunk.len();
+            }
+            samples = &samples[whole..];
+            if samples.is_empty() {
+                return Ok(());
+            }
+        }
+
+        if offset + samples.len() > self.buffer.len() {
+            self.buffer.resize(offset + samples.len(), 0);
+        }
+        for (dst, src) in self.buffer[offset..offset + samples.len()]
+            .iter_mut()
+            .zip(samples)
+        {
+            let mixed = *dst as i32 + *src as i32;
+            *dst = mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        if self.buffer.len() >= TIMELINE_CHUNK_SAMPLES {
+            self.flush(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Pads with silence through `total` samples, then flushes the tail.
+    pub fn finish(
+        mut self,
+        total: usize,
+        sink: &mut dyn PcmSink,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.advance_to(total, sink, cancel)?;
+        self.flush(sink)
+    }
+}
 
 static NOOP_TRANSCRIBER: NoopTranscriber = NoopTranscriber;
 
@@ -22,6 +145,7 @@ pub struct DubEngine<'a> {
     pub audio: &'a dyn AudioProcessor,
     pub transcriber: &'a dyn Transcriber,
     pub retry_delay_ms: u64,
+    pub subtitle_style: SubtitleStyle,
 }
 
 impl<'a> DubEngine<'a> {
@@ -36,11 +160,17 @@ impl<'a> DubEngine<'a> {
             audio,
             transcriber: &NOOP_TRANSCRIBER,
             retry_delay_ms: 1000,
+            subtitle_style: SubtitleStyle::default(),
         }
     }
 
     pub fn with_transcriber(mut self, transcriber: &'a dyn Transcriber) -> Self {
         self.transcriber = transcriber;
+        self
+    }
+
+    pub fn with_subtitle_style(mut self, style: SubtitleStyle) -> Self {
+        self.subtitle_style = style.normalized();
         self
     }
 
@@ -413,44 +543,15 @@ impl<'a> DubEngine<'a> {
                     "Đã dừng theo yêu cầu".to_string(),
                 ));
             }
-            let mut batch_out_opt = None;
-            let mut last_err = String::new();
-            for attempt in 0..3 {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return Err((
-                        "cancelled".to_string(),
-                        translated.len(),
-                        "Đã dừng theo yêu cầu".to_string(),
-                    ));
-                }
-                if attempt > 0 && self.retry_delay_ms > 0
-                    && Self::sleep_cancellable(self.retry_delay_ms * attempt as u64, cancel_flag) {
-                        return Err((
-                            "cancelled".to_string(),
-                            translated.len(),
-                            "Đã dừng theo yêu cầu".to_string(),
-                        ));
-                    }
-                match self.translator.translate_batch(cfg, chunk) {
-                    Ok(out) if out.len() == chunk.len() => {
-                        batch_out_opt = Some(out);
-                        break;
-                    }
-                    Ok(out) => {
-                        last_err = format!(
-                            "Số câu dịch trả về ({}) không khớp batch ({})",
-                            out.len(),
-                            chunk.len()
-                        );
-                    }
-                    Err(err) => {
-                        last_err = err;
-                    }
-                }
-            }
-            let batch_out = match batch_out_opt {
-                Some(out) => out,
-                None => return Err(("error".to_string(), translated.len(), last_err)),
+            let batch_out = match translate_batch_with_retry(
+                self.translator,
+                cfg,
+                chunk,
+                self.retry_delay_ms,
+                cancel_flag,
+            ) {
+                Ok(out) => out,
+                Err((status, err)) => return Err((status, translated.len(), err)),
             };
             translated.extend(batch_out);
             log(&format!(
@@ -460,7 +561,8 @@ impl<'a> DubEngine<'a> {
             ));
         }
 
-        write_srt_file(&lesson.out_srt_path, &translated)
+        let export_entries = wrap_entries_with_style(&translated, &self.subtitle_style);
+        write_srt_file(&lesson.out_srt_path, &export_entries)
             .map_err(|err| ("error".to_string(), translated.len(), err))?;
         Ok(translated)
     }
@@ -503,11 +605,28 @@ impl<'a> DubEngine<'a> {
         let fallback_dur = vi_entries.last().map(|e| e.end_ms + 2000).unwrap_or(5000);
         let total_dur_ms = self
             .audio
-            .probe_duration_ms(lesson.video_path.as_deref(), fallback_dur);
+            .probe_duration_ms(lesson.video_path.as_deref(), fallback_dur, cancel_flag.as_ref());
         let total_samples =
             ((total_dur_ms as f64 / 1000.0) * SAMPLE_RATE as f64) as usize + SAMPLE_RATE;
-        let mut timeline: Vec<i16> = vec![0; total_samples];
         let max_speed = cfg.max_speed.clamp(1.0, 1.5);
+
+        let tmp_audio_path =
+            std::path::PathBuf::from(format!("{}.tmp", lesson.out_audio_path.display()));
+        let mut sink = match self.audio.open_m4a_encoder(&tmp_audio_path) {
+            Ok(sink) => sink,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_audio_path);
+                return LessonResult {
+                    title: lesson.rel_title.clone(),
+                    status: "error".to_string(),
+                    translated_cues: vi_entries.len(),
+                    synthesized_utterances: 0,
+                    active_tts_model,
+                    error: Some(err),
+                };
+            }
+        };
+        let mut timeline = TimelineChunker::new();
 
         for (i, entry) in utterances.iter().enumerate() {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -547,7 +666,10 @@ impl<'a> DubEngine<'a> {
                 }
             };
 
-            let decoded = match self.audio.decode_pcm_s16le(&raw_bytes, None) {
+            let decoded = match self
+                .audio
+                .decode_pcm_s16le(&raw_bytes, None, cancel_flag.as_ref())
+            {
                 Ok(s) => s,
                 Err(err) => {
                     return LessonResult {
@@ -581,7 +703,10 @@ impl<'a> DubEngine<'a> {
             if dur_ms > allowed_ms {
                 let factor = ((dur_ms / allowed_ms) as f32).min(max_speed);
                 if factor > 1.02 {
-                    match self.audio.decode_pcm_s16le(&raw_bytes, Some(factor)) {
+                    match self
+                        .audio
+                        .decode_pcm_s16le(&raw_bytes, Some(factor), cancel_flag.as_ref())
+                    {
                         Ok(fast_decoded) => {
                             let fast_trimmed = trim_pcm_silence(&fast_decoded);
                             trimmed = compress_internal_silence(fast_trimmed, allowed_samples, SAMPLE_RATE);
@@ -603,15 +728,27 @@ impl<'a> DubEngine<'a> {
             let start_sample = ((entry.start_ms as f64 / 1000.0) * SAMPLE_RATE as f64) as usize;
             let write_len = trimmed
                 .len()
-                .min(timeline.len().saturating_sub(start_sample))
+                .min(total_samples.saturating_sub(start_sample))
                 .min(allowed_samples);
 
             if write_len > 0 {
                 apply_edge_fade(&mut trimmed[..write_len], FADE_SAMPLES);
-                for j in 0..write_len {
-                    let mixed = timeline[start_sample + j] as i32 + trimmed[j] as i32;
-                    timeline[start_sample + j] =
-                        mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                if let Err(err) = timeline.mix_at(
+                    start_sample,
+                    &trimmed[..write_len],
+                    sink.as_mut(),
+                    cancel_flag,
+                ) {
+                    let _ = fs::remove_file(&tmp_audio_path);
+                    let is_cancelled = cancel_flag.load(Ordering::Relaxed);
+                    return LessonResult {
+                        title: lesson.rel_title.clone(),
+                        status: if is_cancelled { "cancelled" } else { "error" }.to_string(),
+                        translated_cues: vi_entries.len(),
+                        synthesized_utterances: i,
+                        active_tts_model,
+                        error: Some(err),
+                    };
                 }
             }
 
@@ -620,13 +757,24 @@ impl<'a> DubEngine<'a> {
             }
         }
 
-        let tmp_audio_path =
-            std::path::PathBuf::from(format!("{}.tmp", lesson.out_audio_path.display()));
-        if let Err(err) = self.audio.encode_m4a(&timeline, &tmp_audio_path) {
+        if let Err(err) = timeline.finish(total_samples, sink.as_mut(), cancel_flag) {
             let _ = fs::remove_file(&tmp_audio_path);
+            let is_cancelled = cancel_flag.load(Ordering::Relaxed);
             return LessonResult {
                 title: lesson.rel_title.clone(),
-                status: "error".to_string(),
+                status: if is_cancelled { "cancelled" } else { "error" }.to_string(),
+                translated_cues: vi_entries.len(),
+                synthesized_utterances: utterances.len(),
+                active_tts_model,
+                error: Some(err),
+            };
+        }
+        if let Err(err) = sink.finish() {
+            let _ = fs::remove_file(&tmp_audio_path);
+            let is_cancelled = cancel_flag.load(Ordering::Relaxed);
+            return LessonResult {
+                title: lesson.rel_title.clone(),
+                status: if is_cancelled { "cancelled" } else { "error" }.to_string(),
                 translated_cues: vi_entries.len(),
                 synthesized_utterances: utterances.len(),
                 active_tts_model,
@@ -669,7 +817,7 @@ impl<'a> DubEngine<'a> {
         }
     }
 
-    fn sleep_cancellable(total_ms: u64, cancel_flag: &AtomicBool) -> bool {
+    pub fn sleep_cancellable(total_ms: u64, cancel_flag: &AtomicBool) -> bool {
         let mut remaining = total_ms;
         while remaining > 0 {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -682,7 +830,7 @@ impl<'a> DubEngine<'a> {
         cancel_flag.load(Ordering::Relaxed)
     }
 
-    fn call_tts_with_fallback(
+    pub fn call_tts_with_fallback(
         &self,
         cfg: &AppConfig,
         text: &str,
@@ -690,21 +838,77 @@ impl<'a> DubEngine<'a> {
         cancel_flag: &AtomicBool,
         log: &mut dyn FnMut(&str),
     ) -> Result<Vec<u8>, String> {
-        let mut last_err = String::new();
-        let primary_attempts = if active_tts_model == FALLBACK_TTS_MODEL {
-            3
-        } else {
-            2
-        };
-        for attempt in 0..primary_attempts {
+        synthesize_tts_with_fallback(
+            self.tts,
+            cfg,
+            text,
+            active_tts_model,
+            self.retry_delay_ms,
+            cancel_flag,
+            log,
+        )
+    }
+}
+
+pub fn synthesize_tts_with_fallback(
+    tts: &dyn TtsEngine,
+    cfg: &AppConfig,
+    text: &str,
+    active_tts_model: &mut String,
+    retry_delay_ms: u64,
+    cancel_flag: &AtomicBool,
+    log: &mut dyn FnMut(&str),
+) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    let primary_attempts = if active_tts_model == FALLBACK_TTS_MODEL {
+        3
+    } else {
+        2
+    };
+    for attempt in 0..primary_attempts {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Đã dừng theo yêu cầu".to_string());
+        }
+        if attempt > 0
+            && retry_delay_ms > 0
+            && DubEngine::sleep_cancellable(retry_delay_ms, cancel_flag)
+        {
+            return Err("Đã dừng theo yêu cầu".to_string());
+        }
+        match tts.synthesize(cfg, active_tts_model, text) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                last_err = err.message.clone();
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Đã dừng theo yêu cầu".to_string());
+                }
+                if !err.is_retryable() {
+                    return Err(last_err);
+                }
+            }
+        }
+    }
+
+    if active_tts_model != FALLBACK_TTS_MODEL {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Đã dừng theo yêu cầu".to_string());
+        }
+        log(&format!(
+            "  [Fallback] {} bị lỗi/giới hạn ({}), chuyển sang {}...",
+            active_tts_model, last_err, FALLBACK_TTS_MODEL
+        ));
+        *active_tts_model = FALLBACK_TTS_MODEL.to_string();
+        for attempt in 0..3 {
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err("Đã dừng theo yêu cầu".to_string());
             }
-            if attempt > 0 && self.retry_delay_ms > 0
-                && Self::sleep_cancellable(self.retry_delay_ms, cancel_flag) {
-                    return Err("Đã dừng theo yêu cầu".to_string());
-                }
-            match self.tts.synthesize(cfg, active_tts_model, text) {
+            if attempt > 0
+                && retry_delay_ms > 0
+                && DubEngine::sleep_cancellable(retry_delay_ms * (1 << attempt), cancel_flag)
+            {
+                return Err("Đã dừng theo yêu cầu".to_string());
+            }
+            match tts.synthesize(cfg, active_tts_model, text) {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) => {
                     last_err = err.message.clone();
@@ -717,44 +921,44 @@ impl<'a> DubEngine<'a> {
                 }
             }
         }
+    }
 
-        if active_tts_model != FALLBACK_TTS_MODEL {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err("Đã dừng theo yêu cầu".to_string());
+    Err(last_err)
+}
+
+pub fn translate_batch_with_retry(
+    translator: &dyn Translator,
+    cfg: &AppConfig,
+    chunk: &[SrtEntry],
+    retry_delay_ms: u64,
+    cancel_flag: &AtomicBool,
+) -> Result<Vec<SrtEntry>, (String, String)> {
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(("cancelled".to_string(), "Đã dừng theo yêu cầu".to_string()));
+        }
+        if attempt > 0
+            && retry_delay_ms > 0
+            && DubEngine::sleep_cancellable(retry_delay_ms * attempt as u64, cancel_flag)
+        {
+            return Err(("cancelled".to_string(), "Đã dừng theo yêu cầu".to_string()));
+        }
+        match translator.translate_batch(cfg, chunk) {
+            Ok(out) if out.len() == chunk.len() => return Ok(out),
+            Ok(out) => {
+                last_err = format!(
+                    "Số câu dịch trả về ({}) không khớp batch ({})",
+                    out.len(),
+                    chunk.len()
+                );
             }
-            log(&format!(
-                "  [Fallback] {} bị lỗi/giới hạn ({}), chuyển sang {}...",
-                active_tts_model, last_err, FALLBACK_TTS_MODEL
-            ));
-            *active_tts_model = FALLBACK_TTS_MODEL.to_string();
-            for attempt in 0..3 {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return Err("Đã dừng theo yêu cầu".to_string());
-                }
-                if attempt > 0 && self.retry_delay_ms > 0
-                    && Self::sleep_cancellable(
-                        self.retry_delay_ms * (1 << attempt),
-                        cancel_flag,
-                    ) {
-                        return Err("Đã dừng theo yêu cầu".to_string());
-                    }
-                match self.tts.synthesize(cfg, active_tts_model, text) {
-                    Ok(bytes) => return Ok(bytes),
-                    Err(err) => {
-                        last_err = err.message.clone();
-                        if cancel_flag.load(Ordering::Relaxed) {
-                            return Err("Đã dừng theo yêu cầu".to_string());
-                        }
-                        if !err.is_retryable() {
-                            return Err(last_err);
-                        }
-                    }
-                }
+            Err(err) => {
+                last_err = err;
             }
         }
-
-        Err(last_err)
     }
+    Err(("error".to_string(), last_err))
 }
 
 pub fn compress_internal_silence(samples: &[i16], target_samples: usize, sample_rate: usize) -> Vec<i16> {

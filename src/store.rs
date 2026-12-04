@@ -1,4 +1,5 @@
 use crate::seams::AppConfig;
+use crate::srt::SubtitleStyle;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: i64 = 1;
 const APP_CONFIG_KEY: &str = "app_config";
+const SUBTITLE_STYLE_KEY: &str = "subtitle_style";
 
 /// Returns the default SQLite database path: `%APPDATA%\video-dubber\video-dubber.db`.
 pub fn default_db_path() -> PathBuf {
@@ -128,6 +130,41 @@ impl SettingsStore {
         }
     }
 
+    /// Saves the shared Subtitle Style used by the extension and the SRT export.
+    pub fn save_style(&self, style: &SubtitleStyle) -> Result<(), String> {
+        let json = serde_json::to_string(style)
+            .map_err(|e| format!("failed to serialize SubtitleStyle: {}", e))?;
+        self.conn
+            .execute(
+                "INSERT INTO app_settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at = excluded.updated_at",
+                params![SUBTITLE_STYLE_KEY, json, unix_timestamp_ms()],
+            )
+            .map_err(|e| format!("failed to save SubtitleStyle: {}", e))?;
+        Ok(())
+    }
+
+    /// Loads the shared Subtitle Style, falling back to defaults when absent or malformed.
+    pub fn load_style(&self) -> Result<SubtitleStyle, String> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = ?1",
+                params![SUBTITLE_STYLE_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to query SubtitleStyle: {}", e))?;
+
+        Ok(raw
+            .and_then(|json| serde_json::from_str::<SubtitleStyle>(&json).ok())
+            .unwrap_or_default()
+            .normalized())
+    }
+
     fn has_any_settings(&self) -> Result<bool, String> {
         let count: i64 = self
             .conn
@@ -211,4 +248,11 @@ impl SettingsStore {
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
+}
+
+/// Reads the shared Subtitle Style from the default store, defaulting on any failure.
+pub fn load_style_or_default() -> SubtitleStyle {
+    SettingsStore::open(&default_db_path())
+        .and_then(|store| store.load_style())
+        .unwrap_or_default()
 }

@@ -5,7 +5,7 @@ use video_dubber::engine::{
 };
 use video_dubber::seams::{
     AppConfig, AudioProcessor, CourseEvent, HttpError, LessonItem, LessonStage, NoopTranscriber,
-    Transcriber, Translator, TtsEngine,
+    PcmSink, Transcriber, Translator, TtsEngine,
 };
 use video_dubber::srt::{parse_srt_file, SrtEntry};
 use std::fs;
@@ -276,19 +276,51 @@ impl Translator for CountingFakeTranslator {
 
 struct FakeAudioOk;
 
+struct FsPcmSink {
+    out_path: PathBuf,
+    fail: bool,
+}
+
+impl PcmSink for FsPcmSink {
+    fn write(&mut self, _samples: &[i16]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), String> {
+        if let Some(parent) = self.out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if self.fail {
+            fs::write(&self.out_path, b"partial-corrupt-aac").map_err(|e| e.to_string())?;
+            return Err("simulated encode failure".to_string());
+        }
+        fs::write(&self.out_path, b"fake-m4a").map_err(|e| e.to_string())
+    }
+}
+
 impl AudioProcessor for FakeAudioOk {
-    fn decode_pcm_s16le(&self, _raw_bytes: &[u8], _atempo: Option<f32>) -> Result<Vec<i16>, String> {
+    fn decode_pcm_s16le(
+        &self,
+        _raw_bytes: &[u8],
+        _atempo: Option<f32>,
+        _cancel_flag: &AtomicBool,
+    ) -> Result<Vec<i16>, String> {
         Ok(vec![500i16; 4800])
     }
 
-    fn encode_m4a(&self, _pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(out_path, b"fake-m4a").map_err(|e| e.to_string())
+    fn open_m4a_encoder(&self, out_path: &Path) -> Result<Box<dyn PcmSink>, String> {
+        Ok(Box::new(FsPcmSink {
+            out_path: out_path.to_path_buf(),
+            fail: false,
+        }))
     }
 
-    fn probe_duration_ms(&self, _video_path: Option<&Path>, fallback_ms: u64) -> u64 {
+    fn probe_duration_ms(
+        &self,
+        _video_path: Option<&Path>,
+        fallback_ms: u64,
+        _cancel_flag: &AtomicBool,
+    ) -> u64 {
         fallback_ms
     }
 }
@@ -477,20 +509,28 @@ impl TtsEngine for OkTts {
 struct FailingEncodeAudio;
 
 impl AudioProcessor for FailingEncodeAudio {
-    fn decode_pcm_s16le(&self, _raw_bytes: &[u8], _atempo: Option<f32>) -> Result<Vec<i16>, String> {
+    fn decode_pcm_s16le(
+        &self,
+        _raw_bytes: &[u8],
+        _atempo: Option<f32>,
+        _cancel_flag: &AtomicBool,
+    ) -> Result<Vec<i16>, String> {
         Ok(vec![500i16; 4800])
     }
 
-    fn encode_m4a(&self, _pcm_samples: &[i16], out_path: &Path) -> Result<(), String> {
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        // Simulate partial/corrupt write before ffmpeg fails
-        fs::write(out_path, b"partial-corrupt-aac").map_err(|e| e.to_string())?;
-        Err("simulated encode failure".to_string())
+    fn open_m4a_encoder(&self, out_path: &Path) -> Result<Box<dyn PcmSink>, String> {
+        Ok(Box::new(FsPcmSink {
+            out_path: out_path.to_path_buf(),
+            fail: true,
+        }))
     }
 
-    fn probe_duration_ms(&self, _video_path: Option<&Path>, fallback_ms: u64) -> u64 {
+    fn probe_duration_ms(
+        &self,
+        _video_path: Option<&Path>,
+        fallback_ms: u64,
+        _cancel_flag: &AtomicBool,
+    ) -> u64 {
         fallback_ms
     }
 }

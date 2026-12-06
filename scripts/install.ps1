@@ -1,5 +1,59 @@
 $ErrorActionPreference = "Stop"
 
+function Add-ToUserPath {
+    param([Parameter(Mandatory = $true)][string]$Dir)
+
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $entries = @()
+    if ($userPath) {
+        $entries = $userPath -split ";" | Where-Object { $_ -and $_.Trim() -ne "" }
+    }
+    $alreadyInPath = $entries | Where-Object { $_.TrimEnd("\") -ieq $Dir.TrimEnd("\") }
+    if (-not $alreadyInPath) {
+        $newPath = (@($entries) + $Dir) -join ";"
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+        Write-Host "Added '$Dir' to User PATH." -ForegroundColor Green
+    }
+    if (-not (($env:Path -split ";") | Where-Object { $_.TrimEnd("\") -ieq $Dir.TrimEnd("\") })) {
+        $env:Path = "$env:Path;$Dir"
+    }
+}
+
+function Install-FfmpegIfMissing {
+    param([Parameter(Mandatory = $true)][string]$InstallDir)
+
+    $hasFfmpeg = (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $InstallDir "ffmpeg.exe"))
+    $hasFfprobe = (Get-Command ffprobe -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $InstallDir "ffprobe.exe"))
+    if ($hasFfmpeg -and $hasFfprobe) {
+        Write-Host "FFmpeg and FFprobe already available." -ForegroundColor DarkGray
+        return
+    }
+
+    $ffmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+    $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) ("ffmpeg-" + [System.Guid]::NewGuid().ToString("N") + ".zip")
+    $tempExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("ffmpeg-" + [System.Guid]::NewGuid().ToString("N"))
+
+    try {
+        Write-Host "Downloading FFmpeg & FFprobe..." -ForegroundColor Cyan
+        Invoke-WebRequest -Uri $ffmpegUrl -OutFile $tempZip -UseBasicParsing
+        Expand-Archive -Path $tempZip -DestinationPath $tempExtract -Force
+
+        $ffmpegExe = Get-ChildItem -Path $tempExtract -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+        $ffprobeExe = Get-ChildItem -Path $tempExtract -Filter "ffprobe.exe" -Recurse | Select-Object -First 1
+        if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "Could not find ffmpeg.exe and ffprobe.exe inside downloaded archive."
+        }
+
+        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+        Copy-Item -Path $ffmpegExe.FullName -Destination (Join-Path $InstallDir "ffmpeg.exe") -Force
+        Copy-Item -Path $ffprobeExe.FullName -Destination (Join-Path $InstallDir "ffprobe.exe") -Force
+        Write-Host "Installed ffmpeg.exe and ffprobe.exe to '$InstallDir'." -ForegroundColor Green
+    } finally {
+        Remove-Item -Force $tempZip -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $tempExtract -ErrorAction SilentlyContinue
+    }
+}
+
 function Install-VideoDubber {
     param(
         [string]$Version = $(if ($env:VIDEO_DUBBER_VERSION) { $env:VIDEO_DUBBER_VERSION } else { "latest" }),
@@ -32,9 +86,7 @@ function Install-VideoDubber {
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
         Expand-Archive -Path $tempZip -DestinationPath $InstallDir -Force
     } finally {
-        if (Test-Path $tempZip) {
-            Remove-Item -Force $tempZip -ErrorAction SilentlyContinue
-        }
+        Remove-Item -Force $tempZip -ErrorAction SilentlyContinue
     }
 
     $exePath = Join-Path $InstallDir "video-dubber.exe"
@@ -42,18 +94,8 @@ function Install-VideoDubber {
         throw "Installation failed: '$exePath' was not found after extraction."
     }
 
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $entries = @()
-    if ($userPath) {
-        $entries = $userPath -split ";" | Where-Object { $_ -and $_.Trim() -ne "" }
-    }
-    $alreadyInPath = $entries | Where-Object { $_.TrimEnd("\") -ieq $InstallDir.TrimEnd("\") }
-    if (-not $alreadyInPath) {
-        $newPath = (@($entries) + $InstallDir) -join ";"
-        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-        $env:Path = "$env:Path;$InstallDir"
-        Write-Host "Added '$InstallDir' to User PATH." -ForegroundColor Green
-    }
+    Install-FfmpegIfMissing -InstallDir $InstallDir
+    Add-ToUserPath -Dir $InstallDir
 
     $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
     if (Test-Path $startMenuDir) {
@@ -70,4 +112,6 @@ function Install-VideoDubber {
     Write-Host "Run 'video-dubber --help' in a new terminal, or launch Video Dubber from the Start Menu." -ForegroundColor Cyan
 }
 
-Install-VideoDubber
+if ($env:VIDEO_DUBBER_INSTALL_SKIP_RUN -ne "1") {
+    Install-VideoDubber
+}

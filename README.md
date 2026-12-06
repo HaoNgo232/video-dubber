@@ -10,18 +10,19 @@ Video Dubber has three modes: Desktop App, CLI, and YouTube Companion Extension.
 
 ### Desktop App
 
-1. Install FFmpeg and FFprobe in `PATH`, and install VLC Media Player for one-click playback.
-2. Install via PowerShell (downloads the latest Windows release into `%LOCALAPPDATA%\VideoDubber` and adds it to User `PATH`):
+1. Install via PowerShell (downloads the latest Windows release and portable FFmpeg/FFprobe if missing into `%LOCALAPPDATA%\VideoDubber`, and adds it to User `PATH`):
 
 ```powershell
 irm https://raw.githubusercontent.com/HaoNgo232/video-dubber/main/scripts/install.ps1 | iex
 ```
 
-Or download `video-dubber.exe` from Releases, or build from source:
+Or build from source (requires FFmpeg and FFprobe in `PATH`):
 
 ```bash
 cargo build --release
 ```
+
+Install VLC Media Player if you want one-click playback from the desktop app.
 
 3. Launch `video-dubber.exe`, open **Cài đặt** (Settings), and configure your [LLM Endpoint](#cue-and-translated-subtitle) URL and API key (or set `OPENAI_API_KEY` in the environment).
 4. Select a folder containing `.mp4`, `.mkv`, or `.webm` files and click **Chạy tất cả** (Run All) or **Chạy** on a single [Lesson](#lesson-and-source-subtitle).

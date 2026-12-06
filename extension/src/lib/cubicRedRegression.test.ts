@@ -159,7 +159,7 @@ describe('Cubic Dev AI RED regression tests', () => {
   it('scheduler_unique_request_ids_across_instances', async () => {
     const reqIds: string[] = []
     const dubBatch = vi.fn(async (req: DubBatchRequest) => {
-      reqIds.push(req.request_id)
+      if (req.request_id) reqIds.push(req.request_id)
       return makeFakeResponse(req)
     })
     const cancel = vi.fn(async () => undefined)

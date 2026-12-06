@@ -24,9 +24,28 @@ jobs:
       - name: Run cargo test
         run: cargo test
 
+  extension:
+    name: Extension (Typecheck, Test, Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: extension/package-lock.json
+      - name: Install extension dependencies
+        run: npm --prefix extension ci
+      - name: Typecheck extension
+        run: npm --prefix extension run typecheck
+      - name: Test extension
+        run: npm --prefix extension test
+      - name: Build extension
+        run: npm --prefix extension run build
+
   release:
     name: Build & Publish Release
-    needs: test
+    needs: [test, extension]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     steps:

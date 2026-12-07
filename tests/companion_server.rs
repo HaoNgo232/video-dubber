@@ -466,6 +466,7 @@ fn cli_parses_serve_and_port_flags_and_overrides_config() {
 struct MockDownloader {
     available: bool,
     calls: AtomicUsize,
+    subtitle_calls: AtomicUsize,
     delay: Duration,
     subtitle_srt: Option<String>,
 }
@@ -475,6 +476,7 @@ impl MockDownloader {
         Self {
             available,
             calls: AtomicUsize::new(0),
+            subtitle_calls: AtomicUsize::new(0),
             delay: Duration::ZERO,
             subtitle_srt: None,
         }
@@ -484,6 +486,7 @@ impl MockDownloader {
         Self {
             available,
             calls: AtomicUsize::new(0),
+            subtitle_calls: AtomicUsize::new(0),
             delay,
             subtitle_srt: None,
         }
@@ -493,6 +496,7 @@ impl MockDownloader {
         Self {
             available,
             calls: AtomicUsize::new(0),
+            subtitle_calls: AtomicUsize::new(0),
             delay: Duration::ZERO,
             subtitle_srt: Some(srt_content.to_string()),
         }
@@ -508,8 +512,18 @@ impl MediaAudioDownloader for MockDownloader {
         &self,
         _url: &str,
         out_dir: &Path,
-        _cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<AtomicBool>,
     ) -> Option<PathBuf> {
+        self.subtitle_calls.fetch_add(1, Ordering::SeqCst);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < self.delay {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return None;
+            }
+            let step = Duration::from_millis(10);
+            std::thread::sleep(step);
+            elapsed += step;
+        }
         let srt = self.subtitle_srt.as_ref()?;
         let srt_path = out_dir.join("subs.srt");
         std::fs::write(&srt_path, srt).ok()?;
@@ -633,7 +647,7 @@ fn health_endpoint_reports_yt_dlp_and_transcriber_capability_flags() {
 }
 
 #[test]
-fn transcribe_url_downloads_audio_and_returns_cues() {
+fn transcribe_url_returns_empty_cues_without_whisper_when_no_subtitles() {
     let downloader = Arc::new(MockDownloader::new(true));
     let transcriber = Arc::new(MockTranscriber::new(true));
     let server = CompanionServer::bind_with_deps(
@@ -662,15 +676,9 @@ fn transcribe_url_downloads_audio_and_returns_cues() {
     assert_eq!(body["video_id"], "dQw4w9WgXcQ");
     assert_eq!(body["language"], "en");
     assert_eq!(body["cancelled"], false);
-    assert_eq!(body["cues"].as_array().map(|a| a.len()), Some(2));
-    assert_eq!(body["cues"][0]["id"], "1");
-    assert_eq!(body["cues"][0]["start_ms"], 0);
-    assert_eq!(body["cues"][0]["end_ms"], 2100);
-    assert_eq!(body["cues"][0]["text"], "First spoken sentence.");
-    assert_eq!(body["cues"][1]["id"], "2");
-    assert_eq!(body["cues"][1]["text"], "Second spoken sentence.");
-    assert_eq!(downloader.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(transcriber.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(body["cues"].as_array().map(|a| a.len()), Some(0));
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(transcriber.calls.load(Ordering::SeqCst), 0);
 
     server.shutdown();
 }
@@ -759,7 +767,7 @@ fn transcribe_url_returns_actionable_503_when_yt_dlp_or_transcriber_missing() {
     assert_eq!(transcriber_ok.calls.load(Ordering::SeqCst), 0);
     server_no_ytdlp.shutdown();
 
-    // Missing Transcriber
+    // Missing Transcriber should NOT block yt-dlp subtitle fast path
     let downloader_ok = Arc::new(MockDownloader::new(true));
     let transcriber_missing = Arc::new(MockTranscriber::new(false));
     let server_no_stt = CompanionServer::bind_with_deps(
@@ -783,14 +791,9 @@ fn transcribe_url_returns_actionable_503_when_yt_dlp_or_transcriber_missing() {
         }))
         .send()
         .expect("request");
-    assert_eq!(resp_no_stt.status().as_u16(), 503);
+    assert_eq!(resp_no_stt.status().as_u16(), 200);
     let body_no_stt: Value = resp_no_stt.json().expect("JSON");
-    let stt_err = body_no_stt["error"].as_str().unwrap_or("");
-    assert!(
-        stt_err.to_lowercase().contains("transcriber"),
-        "expected error mentioning transcriber, got: {}",
-        stt_err
-    );
+    assert_eq!(body_no_stt["cues"].as_array().map(|a| a.len()), Some(0));
     assert_eq!(downloader_ok.calls.load(Ordering::SeqCst), 0);
     assert_eq!(transcriber_missing.calls.load(Ordering::SeqCst), 0);
     server_no_stt.shutdown();
@@ -825,12 +828,12 @@ fn transcribe_url_cancels_in_flight_download_via_cancel_endpoint() {
     });
 
     for _ in 0..40 {
-        if downloader.calls.load(Ordering::SeqCst) >= 1 {
+        if downloader.subtitle_calls.load(Ordering::SeqCst) >= 1 {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(downloader.calls.load(Ordering::SeqCst) >= 1);
+    assert!(downloader.subtitle_calls.load(Ordering::SeqCst) >= 1);
 
     let cancel_resp = Client::new()
         .post(format!("{}/api/cancel", base_url))

@@ -24,6 +24,7 @@ export default function PopupApp() {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS)
   const [portInput, setPortInput] = useState<string>(String(DEFAULT_COMPANION_PORT))
   const [conn, setConn] = useState<ConnectionState>({status: 'checking'})
+  const [showConnection, setShowConnection] = useState(false)
 
   const checkHealth = useCallback(async (port: number) => {
     setConn({status: 'checking'})
@@ -57,15 +58,9 @@ export default function PopupApp() {
     })
   }, [checkHealth])
 
-  const handleToggleDubbing = () => {
-    const next = !settings.dubbingEnabled
-    setSettings((prev) => ({...prev, dubbingEnabled: next}))
-    void saveSettings({dubbingEnabled: next})
-  }
-
-  const handleSelectMode = (mode: OverlayMode) => {
-    setSettings((prev) => ({...prev, overlayMode: mode}))
-    void saveSettings({overlayMode: mode})
+  const updatePartial = (partial: Partial<ExtensionSettings>) => {
+    setSettings((prev) => ({...prev, ...partial}))
+    void saveSettings(partial)
   }
 
   const handlePortSave = () => {
@@ -75,107 +70,196 @@ export default function PopupApp() {
         ? parsed
         : DEFAULT_COMPANION_PORT
     setPortInput(String(validPort))
-    setSettings((prev) => ({...prev, companionPort: validPort}))
-    void saveSettings({companionPort: validPort})
+    updatePartial({companionPort: validPort})
     void checkHealth(validPort)
   }
+
+  const handleResetSubtitleStyle = () => {
+    updatePartial({
+      overlayMode: DEFAULT_SETTINGS.overlayMode,
+      subtitleFontSizePx: DEFAULT_SETTINGS.subtitleFontSizePx,
+      subtitleBgOpacity: DEFAULT_SETTINGS.subtitleBgOpacity,
+      subtitleBottomOffsetPx: DEFAULT_SETTINGS.subtitleBottomOffsetPx
+    })
+  }
+
+  const previewViSize = Math.max(11, Math.round(settings.subtitleFontSizePx * 0.72))
+  const previewEnSize = Math.max(10, Math.round(settings.subtitleFontSizePx * 0.56))
 
   return (
     <main className="popup-root">
       <header className="popup-header">
-        <div>
+        <div className="header-left">
           <h1 className="popup-title">Video Dubber</h1>
-          <p className="popup-subtitle">YouTube Companion</p>
+          <span className={`status-badge status-${conn.status}`}>
+            {conn.status === 'connected'
+              ? 'Connected'
+              : conn.status === 'checking'
+                ? 'Checking…'
+                : 'Offline'}
+          </span>
         </div>
-        <span className={`status-badge status-${conn.status}`}>
-          {conn.status === 'connected'
-            ? 'Connected'
-            : conn.status === 'checking'
-              ? 'Checking…'
-              : 'Offline'}
-        </span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={settings.dubbingEnabled}
+          className={`toggle-btn ${settings.dubbingEnabled ? 'is-on' : ''}`}
+          onClick={() => updatePartial({dubbingEnabled: !settings.dubbingEnabled})}
+        >
+          {settings.dubbingEnabled ? 'On' : 'Paused'}
+        </button>
       </header>
 
+      {/* Live Subtitle Preview */}
+      <section className="preview-stage" aria-label="Subtitle preview">
+        <span className="preview-tag">
+          Preview • {settings.subtitleFontSizePx}px • Bottom {settings.subtitleBottomOffsetPx}px
+        </span>
+        {settings.overlayMode !== 'hidden' ? (
+          <div
+            className="preview-box"
+            style={{
+              background: `rgba(0, 0, 0, ${settings.subtitleBgOpacity / 100})`
+            }}
+          >
+            <div className="preview-vi" style={{fontSize: `${previewViSize}px`}}>
+              Tôi đã dành hơn 1.000 giờ dùng Claude
+            </div>
+            {settings.overlayMode === 'bilingual' ? (
+              <div className="preview-en" style={{fontSize: `${previewEnSize}px`}}>
+                I&apos;ve spent over 1,000 hours inside Claude
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <span className="preview-hidden">Subtitles hidden</span>
+        )}
+      </section>
+
+      {/* Subtitle Mode & Sliders */}
       <section className="popup-card">
-        <div className="row-between">
-          <span className="label">Dubbing &amp; Subtitles</span>
+        <div className="segmented">
+          {OVERLAY_MODES.map((m) => (
+            <button
+              key={m.value}
+              type="button"
+              className={`seg-btn ${settings.overlayMode === m.value ? 'is-active' : ''}`}
+              onClick={() => updatePartial({overlayMode: m.value})}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="slider-list">
+          <label className="slider-row">
+            <span className="slider-label">Font Size</span>
+            <input
+              type="range"
+              min={14}
+              max={32}
+              value={settings.subtitleFontSizePx}
+              onChange={(e) =>
+                updatePartial({subtitleFontSizePx: Number(e.target.value)})
+              }
+            />
+            <span className="slider-val">{settings.subtitleFontSizePx}px</span>
+          </label>
+
+          <label className="slider-row">
+            <span className="slider-label">Background</span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={settings.subtitleBgOpacity}
+              onChange={(e) =>
+                updatePartial({subtitleBgOpacity: Number(e.target.value)})
+              }
+            />
+            <span className="slider-val">{settings.subtitleBgOpacity}%</span>
+          </label>
+
+          <label className="slider-row">
+            <span className="slider-label">Bottom</span>
+            <input
+              type="range"
+              min={16}
+              max={160}
+              value={settings.subtitleBottomOffsetPx}
+              onChange={(e) =>
+                updatePartial({subtitleBottomOffsetPx: Number(e.target.value)})
+              }
+            />
+            <span className="slider-val">{settings.subtitleBottomOffsetPx}px</span>
+          </label>
+        </div>
+
+        <div className="card-actions">
           <button
             type="button"
-            role="switch"
-            aria-checked={settings.dubbingEnabled}
-            className={`toggle-btn ${settings.dubbingEnabled ? 'is-on' : ''}`}
-            onClick={handleToggleDubbing}
+            className="link-btn"
+            onClick={() => setShowConnection((v) => !v)}
           >
-            {settings.dubbingEnabled ? 'Enabled' : 'Paused'}
+            {showConnection ? 'Hide Companion ▴' : `Companion :${settings.companionPort} ▾`}
+          </button>
+          <button type="button" className="link-btn" onClick={handleResetSubtitleStyle}>
+            Reset style
           </button>
         </div>
+      </section>
 
-        <div className="field-group">
-          <span className="label">Overlay Mode</span>
-          <div className="segmented">
-            {OVERLAY_MODES.map((m) => (
-              <button
-                key={m.value}
-                type="button"
-                className={`seg-btn ${settings.overlayMode === m.value ? 'is-active' : ''}`}
-                onClick={() => handleSelectMode(m.value)}
-              >
-                {m.label}
+      {showConnection || conn.status === 'offline' ? (
+        <section className="popup-card">
+          <div className="field-group">
+            <label htmlFor="companion-port" className="label">
+              Companion Port (127.0.0.1)
+            </label>
+            <div className="port-row">
+              <input
+                id="companion-port"
+                type="number"
+                min={1}
+                max={65535}
+                value={portInput}
+                onChange={(e) => setPortInput(e.target.value)}
+                className="port-input"
+              />
+              <button type="button" className="secondary-btn" onClick={handlePortSave}>
+                Apply
               </button>
-            ))}
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => void checkHealth(settings.companionPort)}
+              >
+                Retry
+              </button>
+            </div>
           </div>
-        </div>
-      </section>
 
-      <section className="popup-card">
-        <div className="field-group">
-          <label htmlFor="companion-port" className="label">
-            Companion Port (127.0.0.1)
-          </label>
-          <div className="port-row">
-            <input
-              id="companion-port"
-              type="number"
-              min={1}
-              max={65535}
-              value={portInput}
-              onChange={(e) => setPortInput(e.target.value)}
-              className="port-input"
-            />
-            <button type="button" className="secondary-btn" onClick={handlePortSave}>
-              Apply
-            </button>
-            <button
-              type="button"
-              className="secondary-btn"
-              onClick={() => void checkHealth(settings.companionPort)}
-            >
-              Retry
-            </button>
-          </div>
-        </div>
-
-        {conn.status === 'connected' ? (
-          <dl className="health-meta">
-            <div>
-              <dt>Version</dt>
-              <dd>{conn.health.version}</dd>
-            </div>
-            <div>
-              <dt>Chat</dt>
-              <dd>{conn.health.chat_model}</dd>
-            </div>
-            <div>
-              <dt>TTS</dt>
-              <dd>{conn.health.tts_model}</dd>
-            </div>
-          </dl>
-        ) : conn.status === 'offline' ? (
-          <p className="error-hint">
-            Start desktop app with <code>--serve</code> on port {settings.companionPort}.
-          </p>
-        ) : null}
-      </section>
+          {conn.status === 'connected' ? (
+            <dl className="health-meta">
+              <div>
+                <dt>Version</dt>
+                <dd>{conn.health.version}</dd>
+              </div>
+              <div>
+                <dt>Chat</dt>
+                <dd>{conn.health.chat_model}</dd>
+              </div>
+              <div>
+                <dt>TTS</dt>
+                <dd>{conn.health.tts_model}</dd>
+              </div>
+            </dl>
+          ) : conn.status === 'offline' ? (
+            <p className="error-hint">
+              Start desktop app with <code>--serve</code> on port {settings.companionPort}.
+            </p>
+          ) : null}
+        </section>
+      ) : null}
     </main>
   )
 }

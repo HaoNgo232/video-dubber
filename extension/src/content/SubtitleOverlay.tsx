@@ -8,6 +8,9 @@ interface SubtitleOverlayProps {
   statusText: string | null
   ducked?: boolean
   dubbingEnabled?: boolean
+  fontSizePx?: number
+  bgOpacity?: number
+  bottomOffsetPx?: number
   onCycleMode: () => void
   onToggleDubbing?: () => void
 }
@@ -24,6 +27,9 @@ export function SubtitleOverlay({
   statusText,
   ducked = false,
   dubbingEnabled = true,
+  fontSizePx = 18,
+  bgOpacity = 74,
+  bottomOffsetPx = 68,
   onCycleMode,
   onToggleDubbing
 }: SubtitleOverlayProps) {
@@ -116,12 +122,27 @@ export function SubtitleOverlay({
       ) : null}
 
       {dubbingEnabled && mode !== 'hidden' && cue ? (
-        <div className="vd-subtitle-box" role="region" aria-label="Dubbed subtitles">
+        <div
+          className="vd-subtitle-box"
+          role="region"
+          aria-label="Dubbed subtitles"
+          style={{
+            bottom: `${bottomOffsetPx}px`,
+            background: `rgba(0, 0, 0, ${bgOpacity / 100})`
+          }}
+        >
           {cue.translated_text ? (
-            <div className="vd-line-translated">{cue.translated_text}</div>
+            <div className="vd-line-translated" style={{fontSize: `${fontSizePx}px`}}>
+              {cue.translated_text}
+            </div>
           ) : null}
           {mode === 'bilingual' ? (
-            <div className="vd-line-source">{cue.source_text}</div>
+            <div
+              className="vd-line-source"
+              style={{fontSize: `${Math.max(11, Math.round(fontSizePx * 0.78))}px`}}
+            >
+              {cue.source_text}
+            </div>
           ) : null}
         </div>
       ) : null}

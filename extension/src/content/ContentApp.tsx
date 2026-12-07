@@ -382,6 +382,9 @@ export default function ContentApp() {
       statusText={statusText}
       ducked={isDucked}
       dubbingEnabled={settings.dubbingEnabled}
+      fontSizePx={settings.subtitleFontSizePx}
+      bgOpacity={settings.subtitleBgOpacity}
+      bottomOffsetPx={settings.subtitleBottomOffsetPx}
       onCycleMode={handleCycleMode}
       onToggleDubbing={handleToggleDubbing}
     />

@@ -6,13 +6,24 @@ export interface ExtensionSettings {
   dubbingEnabled: boolean
   overlayMode: OverlayMode
   targetLang: string
+  subtitleFontSizePx: number
+  subtitleBgOpacity: number
+  subtitleBottomOffsetPx: number
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   companionPort: DEFAULT_COMPANION_PORT,
   dubbingEnabled: true,
   overlayMode: 'bilingual',
-  targetLang: 'vi'
+  targetLang: 'vi',
+  subtitleFontSizePx: 18,
+  subtitleBgOpacity: 74,
+  subtitleBottomOffsetPx: 68
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, Math.round(value)))
 }
 
 export async function getSettings(): Promise<ExtensionSettings> {
@@ -38,7 +49,25 @@ export async function getSettings(): Promise<ExtensionSettings> {
     targetLang:
       typeof stored.targetLang === 'string' && stored.targetLang.length > 0
         ? stored.targetLang
-        : DEFAULT_SETTINGS.targetLang
+        : DEFAULT_SETTINGS.targetLang,
+    subtitleFontSizePx: clampNumber(
+      stored.subtitleFontSizePx,
+      14,
+      32,
+      DEFAULT_SETTINGS.subtitleFontSizePx
+    ),
+    subtitleBgOpacity: clampNumber(
+      stored.subtitleBgOpacity,
+      0,
+      100,
+      DEFAULT_SETTINGS.subtitleBgOpacity
+    ),
+    subtitleBottomOffsetPx: clampNumber(
+      stored.subtitleBottomOffsetPx,
+      16,
+      160,
+      DEFAULT_SETTINGS.subtitleBottomOffsetPx
+    )
   }
 }
 
@@ -74,7 +103,10 @@ export function subscribeSettings(
       changes.companionPort ||
       changes.dubbingEnabled ||
       changes.overlayMode ||
-      changes.targetLang
+      changes.targetLang ||
+      changes.subtitleFontSizePx ||
+      changes.subtitleBgOpacity ||
+      changes.subtitleBottomOffsetPx
     ) {
       void getSettings().then(onChange)
     }

@@ -162,7 +162,6 @@ struct ServerState {
     translator: Arc<dyn Translator + Send + Sync>,
     tts: Arc<dyn TtsEngine + Send + Sync>,
     downloader: Arc<dyn MediaAudioDownloader + Send + Sync>,
-    transcriber: Arc<dyn Transcriber + Send + Sync>,
     yt_dlp_available: bool,
     transcriber_available: bool,
     shutdown: Arc<AtomicBool>,
@@ -215,7 +214,6 @@ impl CompanionServer {
             translator,
             tts,
             downloader,
-            transcriber,
             yt_dlp_available,
             transcriber_available,
             shutdown: shutdown.clone(),
@@ -718,18 +716,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
             stream,
             503,
             "Service Unavailable",
-            r#"{"error":"yt-dlp is not available. Install yt-dlp and ensure it is in PATH to transcribe videos without captions."}"#,
-        );
-        return;
-    }
-
-    if !state.transcriber.is_available(&state.cfg) {
-        log_companion_event("ERROR", "/api/transcribe-url", 503, started.elapsed().as_millis(), "transcriber_unavailable");
-        write_json_response(
-            stream,
-            503,
-            "Service Unavailable",
-            r#"{"error":"No transcriber is available. Install Local Whisper or configure an STT API endpoint and key in Settings."}"#,
+            r#"{"error":"yt-dlp is not available. Install yt-dlp and ensure it is in PATH to fetch video subtitles."}"#,
         );
         return;
     }
@@ -818,82 +805,26 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
         }
     }
 
-    let audio_path = match state
-        .downloader
-        .download_audio(req.url.trim(), &work_dir, &cancel_flag)
-    {
-        Ok(p) => p,
-        Err(err) => {
-            if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
-                log_companion_event("INFO", "/api/transcribe-url", 200, started.elapsed().as_millis(), "audio_whisper_fallback cancelled=true");
-                write_transcribe_cancelled(stream, req.video_id, req.language);
-                return;
-            }
-            log_companion_event("ERROR", "/api/transcribe-url", 502, started.elapsed().as_millis(), &format!("audio_whisper_fallback download_audio_error: {}", err));
-            let err_json = serde_json::json!({ "error": err }).to_string();
-            write_json_response(stream, 502, "Bad Gateway", &err_json);
-            return;
-        }
-    };
-
-    if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
-        write_transcribe_cancelled(stream, req.video_id, req.language);
-        return;
-    }
-
-    let entries = match state
-        .transcriber
-        .transcribe(&state.cfg, &audio_path, &cancel_flag)
-    {
-        Ok(e) => e,
-        Err(err) => {
-            if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
-                log_companion_event("INFO", "/api/transcribe-url", 200, started.elapsed().as_millis(), "audio_whisper_fallback cancelled=true");
-                write_transcribe_cancelled(stream, req.video_id, req.language);
-                return;
-            }
-            log_companion_event("ERROR", "/api/transcribe-url", 502, started.elapsed().as_millis(), &format!("audio_whisper_fallback download_audio_error: {}", err));
-            let err_json = serde_json::json!({ "error": err }).to_string();
-            write_json_response(stream, 502, "Bad Gateway", &err_json);
-            return;
-        }
-    };
-
     drop(_watcher);
 
     if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
+        log_companion_event("INFO", "/api/transcribe-url", 200, started.elapsed().as_millis(), "subtitle_fast_path cancelled=true");
         write_transcribe_cancelled(stream, req.video_id, req.language);
         return;
     }
 
-    let cues: Vec<TranscribeCueOutput> = entries
-        .into_iter()
-        .enumerate()
-        .map(|(i, e)| TranscribeCueOutput {
-            id: if e.index > 0 {
-                e.index.to_string()
-            } else {
-                (i + 1).to_string()
-            },
-            start_ms: e.start_ms,
-            end_ms: e.end_ms,
-            text: e.text,
-        })
-        .collect();
-
-    let cue_count = cues.len();
     let resp = TranscribeUrlResponse {
         video_id: req.video_id,
         language: req.language,
         cancelled: false,
-        cues,
+        cues: Vec::new(),
     };
     log_companion_event(
         "INFO",
         "/api/transcribe-url",
         200,
         started.elapsed().as_millis(),
-        &format!("audio_whisper_fallback cues={}", cue_count),
+        "subtitle_only_no_captions",
     );
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
     write_json_response(stream, 200, "OK", &json);

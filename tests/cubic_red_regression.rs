@@ -139,12 +139,12 @@ fn active_requests_same_key_does_not_clobber_other_request_cancel() {
         fn is_available(&self) -> bool {
             true
         }
-        fn download_audio(
+        fn download_subtitles(
             &self,
             _url: &str,
             _out_dir: &Path,
             cancel_flag: &Arc<AtomicBool>,
-        ) -> Result<PathBuf, String> {
+        ) -> Option<PathBuf> {
             let idx = self.call_count.fetch_add(1, Ordering::SeqCst);
             if idx == 0 {
                 // Request A: signal it has started, then wait until released, then check cancel_flag.
@@ -170,11 +170,19 @@ fn active_requests_same_key_does_not_clobber_other_request_cancel() {
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err("first finished".to_string())
+                None
             } else {
                 // Request B: finishes immediately, triggering ActiveRequestGuard::drop for the same key.
-                Err("second finished".to_string())
+                None
             }
+        }
+        fn download_audio(
+            &self,
+            _url: &str,
+            _out_dir: &Path,
+            _cancel_flag: &Arc<AtomicBool>,
+        ) -> Result<PathBuf, String> {
+            Err("unused".to_string())
         }
     }
 

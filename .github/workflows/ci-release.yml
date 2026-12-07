@@ -36,12 +36,12 @@ jobs:
           cache-dependency-path: extension/package-lock.json
       - name: Install extension dependencies
         run: npm --prefix extension ci
+      - name: Build extension
+        run: npm --prefix extension run build
       - name: Typecheck extension
         run: npm --prefix extension run typecheck
       - name: Test extension
         run: npm --prefix extension test
-      - name: Build extension
-        run: npm --prefix extension run build
 
   release:
     name: Build & Publish Release

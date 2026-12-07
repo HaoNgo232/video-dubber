@@ -2,7 +2,22 @@ import {CompanionClient} from './lib/companionClient'
 import type {BackgroundMessage} from './shared/messages'
 import {getSettings} from './shared/storage'
 
-const timedTextUrlByTab = new Map<string, string>()
+interface CapturedTimedTextEntry {
+  url: string
+  score: number
+}
+
+const timedTextUrlByTab = new Map<string, CapturedTimedTextEntry>()
+
+function scoreTimedTextUrl(url: URL): number {
+  const hasPot = Boolean(url.searchParams.get('pot'))
+  const hasPlayerClient =
+    Boolean(url.searchParams.get('cplayer')) || Boolean(url.searchParams.get('c'))
+  if (hasPot && hasPlayerClient) return 3
+  if (hasPot) return 2
+  if (hasPlayerClient) return 1
+  return 0
+}
 
 if (typeof chrome !== 'undefined' && chrome.webRequest?.onBeforeRequest) {
   chrome.webRequest.onBeforeRequest.addListener(
@@ -10,9 +25,14 @@ if (typeof chrome !== 'undefined' && chrome.webRequest?.onBeforeRequest) {
       if (details.tabId < 0 || !details.url.includes('/api/timedtext')) return
       try {
         const parsed = new URL(details.url)
-        if (!parsed.searchParams.get('pot')) return
+        const score = scoreTimedTextUrl(parsed)
+        if (score === 0) return
         const videoId = parsed.searchParams.get('v') ?? ''
-        timedTextUrlByTab.set(`${details.tabId}:${videoId}`, details.url)
+        const key = `${details.tabId}:${videoId}`
+        const existing = timedTextUrlByTab.get(key)
+        if (!existing || score >= existing.score) {
+          timedTextUrlByTab.set(key, {url: details.url, score})
+        }
       } catch {
         // Ignore malformed URLs.
       }
@@ -66,7 +86,7 @@ chrome.runtime.onMessage.addListener(
         const tabId = _sender.tab?.id
         const url =
           tabId != null
-            ? (timedTextUrlByTab.get(`${tabId}:${message.videoId}`) ?? null)
+            ? (timedTextUrlByTab.get(`${tabId}:${message.videoId}`)?.url ?? null)
             : null
         sendResponse({ok: true, data: url})
         return false

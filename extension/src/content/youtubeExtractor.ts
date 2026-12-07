@@ -115,17 +115,48 @@ export async function extractCaptionTracksForCurrentPage(): Promise<CaptionTrack
   return []
 }
 
-async function queryCapturedTimedTextUrl(videoId: string): Promise<string | null> {
+function scoreCapturedTimedTextUrl(
+  urlString: string,
+  videoId: string,
+  preferredLang?: string
+): number {
+  if (!urlString.includes('/api/timedtext')) return 0
+  try {
+    const parsed = new URL(urlString, 'https://www.youtube.com')
+    if (videoId && parsed.searchParams.get('v') !== videoId) return 0
+    const hasPot = Boolean(parsed.searchParams.get('pot'))
+    const hasPlayerClient =
+      Boolean(parsed.searchParams.get('cplayer')) || Boolean(parsed.searchParams.get('c'))
+    if (!hasPot && !hasPlayerClient) return 0
+    let score = (hasPot ? 4 : 0) + (hasPlayerClient ? 2 : 0)
+    if (preferredLang) {
+      const lang = (parsed.searchParams.get('lang') ?? '').toLowerCase()
+      const pref = preferredLang.toLowerCase()
+      if (lang === pref || lang.startsWith(`${pref}-`)) {
+        score += 1
+      }
+    }
+    return score
+  } catch {
+    return 0
+  }
+}
+
+async function queryCapturedTimedTextUrl(
+  videoId: string,
+  preferredLang?: string
+): Promise<string | null> {
+  let bestUrl: string | null = null
+  let bestScore = 0
+
   if (typeof performance !== 'undefined' && performance.getEntriesByType) {
     const entries = performance.getEntriesByType('resource')
     for (let i = entries.length - 1; i >= 0; i--) {
       const name = entries[i].name
-      if (
-        name.includes('/api/timedtext') &&
-        name.includes('pot=') &&
-        (!videoId || name.includes(`v=${videoId}`))
-      ) {
-        return name
+      const score = scoreCapturedTimedTextUrl(name, videoId, preferredLang)
+      if (score > bestScore) {
+        bestScore = score
+        bestUrl = name
       }
     }
   }
@@ -136,16 +167,24 @@ async function queryCapturedTimedTextUrl(videoId: string): Promise<string | null
         type: 'GET_TIMEDTEXT_URL',
         videoId
       })) as {ok?: boolean; data?: string | null} | undefined
-      if (res?.ok && res.data) return res.data
+      if (res?.ok && res.data) {
+        const score = scoreCapturedTimedTextUrl(res.data, videoId, preferredLang)
+        if (score > bestScore) {
+          bestUrl = res.data
+        }
+      }
     } catch {
       // Ignore messaging errors.
     }
   }
-  return null
+  return bestUrl
 }
 
-async function resolvePotTimedTextUrl(videoId: string): Promise<string | null> {
-  const existing = await queryCapturedTimedTextUrl(videoId)
+async function resolveTimedTextUrl(
+  videoId: string,
+  preferredLang?: string
+): Promise<string | null> {
+  const existing = await queryCapturedTimedTextUrl(videoId, preferredLang)
   if (existing) return existing
 
   const ccBtn = document.querySelector<HTMLButtonElement>('.ytp-subtitles-button')
@@ -160,7 +199,7 @@ async function resolvePotTimedTextUrl(videoId: string): Promise<string | null> {
   let captured: string | null = null
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 120))
-    captured = await queryCapturedTimedTextUrl(videoId)
+    captured = await queryCapturedTimedTextUrl(videoId, preferredLang)
     if (captured) break
   }
 
@@ -181,37 +220,43 @@ export async function fetchSegmentedCuesForVideo(
   const track = selectBestCaptionTrack(tracks, preferredLang)
   if (!track) return null
 
-  const videoId = new URLSearchParams(location.search).get('v') ?? ''
-  const potUrl = await resolvePotTimedTextUrl(videoId)
-  if (potUrl) {
-    logEvent('info', 'youtubeExtractor', `timedtext pot= hit for video ${videoId || 'unknown'}`)
+  const videoId = extractVideoId(location.href) ?? ''
+  const capturedUrl = await resolveTimedTextUrl(videoId, track.languageCode)
+  if (capturedUrl) {
+    logEvent('info', 'youtubeExtractor', `timedtext capture hit for video ${videoId || 'unknown'}`)
   } else {
-    logEvent('debug', 'youtubeExtractor', `timedtext pot= miss for video ${videoId || 'unknown'}, using track.baseUrl`)
+    logEvent('debug', 'youtubeExtractor', `timedtext capture miss for video ${videoId || 'unknown'}, using track.baseUrl`)
   }
-  const candidateBase = potUrl ?? (
-    track.baseUrl.startsWith('http')
-      ? track.baseUrl
-      : new URL(track.baseUrl, location.origin).toString()
-  )
-  const json3Url = buildJson3Url(candidateBase)
-  let rawText = ''
-  try {
-    const response = await fetch(json3Url, {credentials: 'include'})
-    if (!response.ok) {
-      logEvent('warn', 'youtubeExtractor', `timedtext fetch failed (${response.status})`)
-      return null
+  const fallbackBase = track.baseUrl.startsWith('http')
+    ? track.baseUrl
+    : new URL(track.baseUrl, location.origin).toString()
+  const candidates = capturedUrl && capturedUrl !== fallbackBase
+    ? [capturedUrl, fallbackBase]
+    : [fallbackBase]
+
+  for (const candidateBase of candidates) {
+    const json3Url = buildJson3Url(candidateBase)
+    let rawText = ''
+    try {
+      const response = await fetch(json3Url, {credentials: 'include'})
+      if (!response.ok) {
+        logEvent('warn', 'youtubeExtractor', `timedtext fetch failed (${response.status})`)
+        continue
+      }
+      rawText = await response.text()
+    } catch (err) {
+      logEvent('error', 'youtubeExtractor', `timedtext fetch error: ${String(err)}`)
+      continue
     }
-    rawText = await response.text()
-  } catch (err) {
-    logEvent('error', 'youtubeExtractor', `timedtext fetch error: ${String(err)}`)
-    return null
-  }
-  if (!rawText.trim()) {
-    return null
+    if (!rawText.trim()) {
+      continue
+    }
+
+    const payload: unknown = JSON.parse(rawText)
+    const events = parseJson3Events(payload)
+    const cues = segmentCaptionsIntoSentences(events)
+    return {track, cues}
   }
 
-  const payload: unknown = JSON.parse(rawText)
-  const events = parseJson3Events(payload)
-  const cues = segmentCaptionsIntoSentences(events)
-  return {track, cues}
+  return null
 }

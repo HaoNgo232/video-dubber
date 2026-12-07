@@ -99,4 +99,57 @@ describe('fetchSegmentedCuesForVideo', () => {
 
     await expect(fetchSegmentedCuesForVideo('en')).resolves.toBeNull()
   })
+
+  it('uses player-captured timedtext URL without pot= (e.g. c=WEB&cplayer=UNIPLAYER) over raw track.baseUrl', async () => {
+    setupDomAndLocation('/api/timedtext?v=vid123&lang=en')
+    const playerUrl =
+      'https://www.youtube.com/api/timedtext?v=vid123&lang=en&c=WEB&cplayer=UNIPLAYER&xorb=2'
+    vi.stubGlobal('performance', {
+      getEntriesByType: vi.fn(() => [{name: playerUrl}])
+    })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('cplayer=UNIPLAYER')) {
+        return {
+          ok: true,
+          text: async () => SAMPLE_JSON3
+        }
+      }
+      return {
+        ok: true,
+        text: async () => ''
+      }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await fetchSegmentedCuesForVideo('en')
+
+    expect(result).not.toBeNull()
+    expect(result?.cues).toHaveLength(1)
+    expect(result?.cues[0].text).toBe('Hello world.')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(String(fetchMock.mock.calls[0][0])).toContain('cplayer=UNIPLAYER')
+  })
+
+  it('falls back to track.baseUrl when captured URL returns empty 200 body', async () => {
+    setupDomAndLocation('/api/timedtext?v=vid123&lang=en&signature=fallback')
+    const stalePotUrl = 'https://www.youtube.com/api/timedtext?v=vid123&lang=en&pot=expired123'
+    vi.stubGlobal('performance', {
+      getEntriesByType: vi.fn(() => [{name: stalePotUrl}])
+    })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('pot=expired123')) {
+        return {ok: true, text: async () => ''}
+      }
+      return {ok: true, text: async () => SAMPLE_JSON3}
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await fetchSegmentedCuesForVideo('en')
+
+    expect(result).not.toBeNull()
+    expect(result?.cues[0].text).toBe('Hello world.')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
 })

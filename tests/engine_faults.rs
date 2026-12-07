@@ -139,6 +139,7 @@ impl Translator for FakeTranslator {
                     start_ms: c.start_ms,
                     end_ms: c.end_ms,
                     text: format!("[VI] {}", c.text),
+                    tts_text: None,
                 })
                 .collect()),
             TranslatorMode::Err(msg) => Err(msg.clone()),

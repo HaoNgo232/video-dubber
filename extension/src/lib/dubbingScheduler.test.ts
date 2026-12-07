@@ -196,4 +196,44 @@ describe('DubbingScheduler', () => {
     expect(dubBatchCalls.filter((r) => r.synthesize)).toHaveLength(0)
     expect(Array.from(scheduler.getCueById('c2')?.audioData ?? [])).toEqual([42, 43])
   })
+
+  it('forwards tts_text from translate batch to subsequent synthesize batch', async () => {
+    const dubBatchCalls: DubBatchRequest[] = []
+    const scheduler = new DubbingScheduler({
+      videoId: 'vid-tts-text',
+      targetLang: 'vi',
+      cues: makeCues(2, 10_000), // c0: 0..9.5s, c1: 10..19.5s
+      synthesisLookaheadMs: 5_000,
+      translateLookaheadMs: 25_000,
+      dubBatch: async (req) => {
+        dubBatchCalls.push(req)
+        return {
+          ...makeFakeResponse(req),
+          cues: req.cues.map((c) => ({
+            id: c.id,
+            start_ms: c.start_ms,
+            end_ms: c.end_ms,
+            source_text: c.text,
+            translated_text: c.translated_text ?? 'Dùng Claude API',
+            tts_text: c.tts_text ?? 'Dùng Clo-đờ ây-pi-ai',
+            audio_base64: req.synthesize ? 'SUQz' : null,
+            audio_mime: req.synthesize ? 'audio/mp3' : null,
+            error: null
+          }))
+        }
+      },
+      cancel: vi.fn(async () => undefined)
+    })
+
+    await scheduler.updatePlayhead(0)
+    await scheduler.updatePlayhead(8_000)
+
+    const synthC1 = dubBatchCalls.find(
+      (r) => r.synthesize && r.cues.some((c) => c.id === 'c1')
+    )
+    expect(synthC1?.cues.find((c) => c.id === 'c1')?.tts_text).toBe(
+      'Dùng Clo-đờ ây-pi-ai'
+    )
+    expect(scheduler.getCueById('c1')?.translated_text).toBe('Dùng Claude API')
+  })
 })

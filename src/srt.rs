@@ -7,6 +7,7 @@ pub struct SrtEntry {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    pub tts_text: Option<String>,
 }
 
 pub fn parse_timestamp_ms(ts: &str) -> Option<u64> {
@@ -74,6 +75,7 @@ pub fn parse_srt_str(raw: &str) -> Vec<SrtEntry> {
                 start_ms,
                 end_ms,
                 text,
+                tts_text: None,
             });
         }
     }

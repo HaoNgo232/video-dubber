@@ -102,6 +102,7 @@ fn bug2_http_translator_invalid_json_utf8_boundary_does_not_panic() {
         start_ms: 0,
         end_ms: 1000,
         text: "Hello".to_string(),
+        tts_text: None,
     }];
 
     let res = translator.translate_batch(&cfg, &cues);
@@ -138,12 +139,14 @@ fn bug7_http_translator_rejects_duplicate_and_missing_ids() {
             start_ms: 0,
             end_ms: 1000,
             text: "Hello".to_string(),
+            tts_text: None,
         },
         SrtEntry {
             index: 2,
             start_ms: 1000,
             end_ms: 2000,
             text: "Untranslated English cue".to_string(),
+            tts_text: None,
         },
     ];
 
@@ -205,12 +208,14 @@ fn bug10_merge_short_entries_does_not_shrink_end_ms_on_overlap() {
             start_ms: 1000,
             end_ms: 2500,
             text: "First".to_string(),
+            tts_text: None,
         },
         SrtEntry {
             index: 2,
             start_ms: 1500,
             end_ms: 2000,
             text: "Second".to_string(),
+            tts_text: None,
         },
     ];
 
@@ -267,6 +272,7 @@ impl Translator for CountingFakeTranslator {
                 start_ms: c.start_ms,
                 end_ms: c.end_ms,
                 text: format!("[VI] {}", c.text),
+                tts_text: None,
             })
             .collect();
         self.translated_count.fetch_add(1, Ordering::SeqCst);
@@ -667,6 +673,7 @@ fn resilience_1_translator_extracts_json_array_ignoring_prose() {
         start_ms: 0,
         end_ms: 1000,
         text: "Hello".to_string(),
+        tts_text: None,
     }];
 
     let res = translator.translate_batch(&cfg, &cues);
@@ -697,6 +704,7 @@ impl Translator for FlakyTranslator {
                 start_ms: c.start_ms,
                 end_ms: c.end_ms,
                 text: format!("[VI] {}", c.text),
+                tts_text: None,
             })
             .collect())
     }
@@ -819,6 +827,7 @@ fn resilience_4_translator_disables_reasoning_and_falls_back_on_400() {
         start_ms: 0,
         end_ms: 1000,
         text: "Hello".to_string(),
+        tts_text: None,
     }];
 
     let out = translator
@@ -894,6 +903,7 @@ impl Transcriber for FakeTranscriberOk {
             start_ms: 0,
             end_ms: 1500,
             text: "Transcribed English".to_string(),
+            tts_text: None,
         }])
     }
 }
@@ -1359,4 +1369,61 @@ fn ticket01_vieneu_tts_behavior_intact() {
     let out = engine.synthesize(&cfg, &cfg.tts_model, "Xin chao").unwrap();
     handle.join().unwrap();
     assert_eq!(out, b"RIFF_FAKE_WAV");
+}
+
+#[test]
+fn http_translator_parses_optional_tts_text_for_vietnamese_edge_tts() {
+    let translated_json = serde_json::json!([
+        {
+            "id": 1,
+            "text": "Tôi dùng Claude để chạy workflow",
+            "tts_text": "Tôi dùng Clo-đờ để chạy uốc-phờ-lâu"
+        },
+        {
+            "id": 2,
+            "text": "Xin chào mọi người"
+        }
+    ])
+    .to_string();
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": translated_json
+            }
+        }]
+    })
+    .to_string();
+
+    let (url, handle) = spawn_single_http_json_server(body);
+    let cfg = AppConfig {
+        tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
+        ..test_config_with_url(url)
+    };
+    let translator = HttpTranslator::new().expect("HttpTranslator::new");
+    let cues = vec![
+        SrtEntry {
+            index: 1,
+            start_ms: 0,
+            end_ms: 1000,
+            text: "I use Claude to run workflows".to_string(),
+            tts_text: None,
+        },
+        SrtEntry {
+            index: 2,
+            start_ms: 1000,
+            end_ms: 2000,
+            text: "Hello everyone".to_string(),
+            tts_text: None,
+        },
+    ];
+
+    let out = translator.translate_batch(&cfg, &cues).expect("translate_batch");
+    let _ = handle.join();
+    assert_eq!(out[0].text, "Tôi dùng Claude để chạy workflow");
+    assert_eq!(
+        out[0].tts_text.as_deref(),
+        Some("Tôi dùng Clo-đờ để chạy uốc-phờ-lâu")
+    );
+    assert_eq!(out[1].text, "Xin chào mọi người");
+    assert_eq!(out[1].tts_text, None);
 }

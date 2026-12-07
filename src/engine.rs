@@ -492,7 +492,8 @@ impl<'a> DubEngine<'a> {
                 };
             }
 
-            let clean_text = sanitize_tts_text(&entry.text);
+            let spoken_source = entry.tts_text.as_deref().unwrap_or(&entry.text);
+            let clean_text = sanitize_tts_text(spoken_source);
             let raw_bytes = match self.call_tts_with_fallback(
                 cfg,
                 &clean_text,

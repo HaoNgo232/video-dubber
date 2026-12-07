@@ -20,6 +20,7 @@ export interface HealthResponse {
 
 export interface DubBatchCueInput extends SubtitleCue {
   translated_text?: string
+  tts_text?: string
 }
 
 export interface DubBatchRequest {
@@ -36,6 +37,7 @@ export interface DubBatchCueResult {
   end_ms: number
   source_text: string
   translated_text: string
+  tts_text?: string | null
   audio_base64: string | null
   audio_mime: string | null
   error: string | null

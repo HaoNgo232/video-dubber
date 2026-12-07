@@ -66,6 +66,8 @@ pub struct DubBatchCueInput {
     pub text: String,
     #[serde(default)]
     pub translated_text: Option<String>,
+    #[serde(default)]
+    pub tts_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +101,8 @@ pub struct DubBatchCueResult {
     pub end_ms: u64,
     pub source_text: String,
     pub translated_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_text: Option<String>,
     pub audio_base64: Option<String>,
     pub audio_mime: Option<String>,
     pub error: Option<String>,
@@ -499,14 +503,21 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
 
     let _watcher = spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());
 
-    let mut translated_texts: Vec<Option<String>> = req
+    let mut translated_pairs: Vec<(Option<String>, Option<String>)> = req
         .cues
         .iter()
         .map(|c| {
-            c.translated_text
+            let tr = c
+                .translated_text
                 .as_ref()
                 .filter(|s| !s.trim().is_empty())
-                .cloned()
+                .cloned();
+            let tts = c
+                .tts_text
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
+            (tr, tts)
         })
         .collect();
 
@@ -514,7 +525,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         .cues
         .iter()
         .enumerate()
-        .filter(|(i, _)| translated_texts[*i].is_none())
+        .filter(|(i, _)| translated_pairs[*i].0.is_none())
         .map(|(i, c)| {
             (
                 i,
@@ -523,6 +534,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                     start_ms: c.start_ms,
                     end_ms: c.end_ms,
                     text: c.text.clone(),
+                    tts_text: None,
                 },
             )
         })
@@ -544,7 +556,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         ) {
             Ok(out) => {
                 for ((idx, _), tr) in chunk.iter().zip(out) {
-                    translated_texts[*idx] = Some(tr.text);
+                    translated_pairs[*idx] = (Some(tr.text), tr.tts_text);
                 }
             }
             Err((status, err)) => {
@@ -570,9 +582,9 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
     }
 
     let mut active_tts_model = state.cfg.tts_model.clone();
-    let mut cues = Vec::with_capacity(translated_texts.len());
+    let mut cues = Vec::with_capacity(translated_pairs.len());
     if !cancelled {
-        for (input, tr_text) in req.cues.into_iter().zip(translated_texts) {
+        for (input, (tr_text, tts_text)) in req.cues.into_iter().zip(translated_pairs) {
             let tr_text = tr_text.unwrap_or_default();
             if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
                 cancelled = true;
@@ -583,7 +595,8 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
             let mut cue_error = None;
 
             if req.synthesize {
-                let clean_text = sanitize_tts_text(&tr_text);
+                let spoken_source = tts_text.as_deref().unwrap_or(&tr_text);
+                let clean_text = sanitize_tts_text(spoken_source);
                 if !clean_text.is_empty() {
                     match synthesize_tts_with_fallback(
                         state.tts.as_ref(),
@@ -615,6 +628,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                 end_ms: input.end_ms,
                 source_text: input.text,
                 translated_text: tr_text,
+                tts_text,
                 audio_base64,
                 audio_mime,
                 error: cue_error,

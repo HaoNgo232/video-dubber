@@ -41,6 +41,7 @@ impl Translator for MockTranslator {
                 start_ms: c.start_ms,
                 end_ms: c.end_ms,
                 text: format!("[vi] {}", c.text),
+                tts_text: None,
             })
             .collect())
     }
@@ -591,12 +592,14 @@ impl Transcriber for MockTranscriber {
                 start_ms: 0,
                 end_ms: 2100,
                 text: "First spoken sentence.".to_string(),
+                tts_text: None,
             },
             SrtEntry {
                 index: 2,
                 start_ms: 2100,
                 end_ms: 4800,
                 text: "Second spoken sentence.".to_string(),
+                tts_text: None,
             },
         ])
     }
@@ -848,6 +851,70 @@ fn transcribe_url_cancels_in_flight_download_via_cancel_endpoint() {
     assert_eq!(body["cancelled"], true);
     assert_eq!(body["cues"].as_array().map(|a| a.len()), Some(0));
     assert_eq!(transcriber.calls.load(Ordering::SeqCst), 0);
+
+    server.shutdown();
+}
+
+#[test]
+fn dub_batch_synthesizes_using_tts_text_while_preserving_translated_text() {
+    struct RecordingTts {
+        inputs: std::sync::Mutex<Vec<String>>,
+    }
+    impl TtsEngine for RecordingTts {
+        fn synthesize(
+            &self,
+            _cfg: &AppConfig,
+            _model: &str,
+            text: &str,
+        ) -> Result<Vec<u8>, HttpError> {
+            self.inputs.lock().unwrap().push(text.to_string());
+            Ok(b"ID3_FAKE_MP3_BYTES".to_vec())
+        }
+    }
+
+    let cfg = test_config();
+    let translator = Arc::new(MockTranslator::new());
+    let tts = Arc::new(RecordingTts {
+        inputs: std::sync::Mutex::new(Vec::new()),
+    });
+    let server = CompanionServer::bind_with_deps(
+        "127.0.0.1:0",
+        cfg,
+        translator.clone(),
+        tts.clone(),
+        Arc::new(MockDownloader::new(false)),
+        Arc::new(MockTranscriber::new(false)),
+    )
+    .expect("bind companion server");
+    let base_url = format!("http://{}", server.addr());
+
+    let resp = Client::new()
+        .post(format!("{}/api/dub-batch", base_url))
+        .json(&serde_json::json!({
+            "video_id": "tts_text_test",
+            "target_lang": "vi",
+            "synthesize": true,
+            "cues": [{
+                "id": "c1",
+                "start_ms": 0,
+                "end_ms": 2000,
+                "text": "Use Claude API",
+                "translated_text": "Dùng Claude API",
+                "tts_text": "Dùng Clo-đờ ây-pi-ai"
+            }]
+        }))
+        .send()
+        .expect("dub-batch request");
+
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().expect("JSON");
+    assert_eq!(body["cues"][0]["translated_text"], "Dùng Claude API");
+    assert_eq!(body["cues"][0]["tts_text"], "Dùng Clo-đờ ây-pi-ai");
+    assert_eq!(translator.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        tts.inputs.lock().unwrap().as_slice(),
+        &["Dùng Clo-đờ ây-pi-ai".to_string()]
+    );
 
     server.shutdown();
 }

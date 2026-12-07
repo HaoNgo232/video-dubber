@@ -39,6 +39,7 @@ fn cue(index: usize, start_ms: u64, end_ms: u64, text: &str) -> SrtEntry {
         start_ms,
         end_ms,
         text: text.to_string(),
+        tts_text: None,
     }
 }
 

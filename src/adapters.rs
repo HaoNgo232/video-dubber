@@ -31,10 +31,18 @@ fn apply_no_window(cmd: &mut Command) {
 }
 use walkdir::WalkDir;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct BatchLine {
+#[derive(Debug, Serialize)]
+struct BatchInputLine {
     id: usize,
     text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchOutputLine {
+    id: usize,
+    text: String,
+    #[serde(default)]
+    tts_text: Option<String>,
 }
 
 fn strip_code_fences(s: &str) -> &str {
@@ -67,20 +75,35 @@ impl Translator for HttpTranslator {
             "{}/v1/chat/completions",
             cfg.ninerouter_url.trim_end_matches('/')
         );
-        let batch_input: Vec<BatchLine> = cues
+        let batch_input: Vec<BatchInputLine> = cues
             .iter()
             .enumerate()
-            .map(|(i, e)| BatchLine {
+            .map(|(i, e)| BatchInputLine {
                 id: i + 1,
                 text: e.text.clone(),
             })
             .collect();
 
-        let prompt = format!(
-            "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing (keep domain-specific and technical terms clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.\n\n{}",
-            cues.len(),
-            serde_json::to_string(&batch_input).unwrap()
-        );
+        let edge_voice = cfg
+            .tts_model
+            .strip_prefix("edge-tts/")
+            .unwrap_or("vi-VN-NamMinhNeural");
+        let needs_vi_phonetic = AppConfig::tts_mode(&cfg.tts_model) == TtsProviderMode::EdgeTts
+            && edge_voice.to_ascii_lowercase().starts_with("vi-vn");
+
+        let prompt = if needs_vi_phonetic {
+            format!(
+                "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing. Return ONLY a valid JSON array of objects matching the exact count ({}) and order, with keys:\n- \"id\": integer line id\n- \"text\": Vietnamese subtitle for display, keeping English technical terms, product names, and acronyms in their original English spelling (e.g. Claude, API, Docker, workflow)\n- \"tts_text\": (only when \"text\" contains English words, product names, or acronyms) the same Vietnamese sentence where those English words/acronyms are phonetically respelled into Vietnamese syllables with hyphens so a Vietnamese-only TTS voice reads them naturally (e.g. Claude -> Clo-đờ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai, AI -> ây-ai, Docker -> Đóc-cơ). Omit \"tts_text\" if there are no English terms.\n\n{}",
+                cues.len(),
+                serde_json::to_string(&batch_input).unwrap()
+            )
+        } else {
+            format!(
+                "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing (keep domain-specific and technical terms clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.\n\n{}",
+                cues.len(),
+                serde_json::to_string(&batch_input).unwrap()
+            )
+        };
 
         let send_chat = |disable_reasoning: bool| -> Result<reqwest::blocking::Response, String> {
             let mut body = json!({
@@ -137,7 +160,7 @@ impl Translator for HttpTranslator {
             (Some(start), Some(end)) if start < end => &cleaned[start..=end],
             _ => cleaned,
         };
-        let parsed: Vec<BatchLine> = serde_json::from_str(json_slice).map_err(|e| {
+        let parsed: Vec<BatchOutputLine> = serde_json::from_str(json_slice).map_err(|e| {
             let mut end = cleaned.len().min(200);
             while !cleaned.is_char_boundary(end) {
                 end -= 1;
@@ -167,6 +190,10 @@ impl Translator for HttpTranslator {
             }
             seen[item.id - 1] = true;
             out[item.id - 1].text = item.text;
+            out[item.id - 1].tts_text = item
+                .tts_text
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
         }
         if let Some(missing_idx) = seen.iter().position(|&s| !s) {
             return Err(format!(

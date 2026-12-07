@@ -6,6 +6,7 @@ export interface DisplayCue {
   end_ms: number
   source_text: string
   translated_text: string
+  tts_text?: string
 }
 
 /**

@@ -223,7 +223,11 @@ export class DubbingScheduler {
       const idx = this.cueIndexById.get(cue.id)
       const state = idx !== undefined ? this.cueStates[idx] : undefined
       return state?.translated_text
-        ? {...cue, translated_text: state.translated_text}
+        ? {
+            ...cue,
+            translated_text: state.translated_text,
+            ...(state.tts_text ? {tts_text: state.tts_text} : {})
+          }
         : cue
     })
 
@@ -259,6 +263,9 @@ export class DubbingScheduler {
         if (resCue.translated_text && resCue.translated_text !== state.translated_text) {
           state.translated_text = resCue.translated_text
           changed = true
+        }
+        if (resCue.tts_text && resCue.tts_text !== state.tts_text) {
+          state.tts_text = resCue.tts_text
         }
         if (resCue.error) {
           state.error = resCue.error

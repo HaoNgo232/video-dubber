@@ -57,13 +57,27 @@ export class DubbedAudioPlayer {
       this.userBaseRate = videoPlaybackRate
     }
 
-    if (!enabled || videoPaused || !cue || !cue.audioData) {
+    if (!enabled) {
       if (this.audio && !this.audio.paused) {
         this.audio.pause()
       }
       this.ducker?.setDucked(false)
-      if (!cue || !enabled) {
-        this.finishedCueId = null
+      this.finishedCueId = null
+      this.restoreVideoRate()
+      return
+    }
+
+    if (videoPaused) {
+      if (this.audio && !this.audio.paused) {
+        this.audio.pause()
+      }
+      this.ducker?.setDucked(false)
+      return
+    }
+
+    if (!cue) {
+      if (!this.audio || this.audio.paused) {
+        this.ducker?.setDucked(false)
         this.restoreVideoRate()
       }
       return
@@ -76,6 +90,7 @@ export class DubbedAudioPlayer {
     }
 
     if (this.currentCueId !== cue.id) {
+      if (this.audio && !this.audio.paused) return
       this.startCue(cue, nextCue, videoTimeMs)
       return
     }

@@ -76,15 +76,22 @@ export default function ContentApp() {
       const nextCue =
         activeIndex >= 0 && activeIndex + 1 < cuesList.length ? cuesList[activeIndex + 1] : null
       setActiveCue(active)
-      if (dubbingEnabled && active && !active.translated_text) {
+      const missingTranslation = active && !active.translated_text
+      const missingAudio = active && audioEnabled && !active.audioData && !active.error
+      if (dubbingEnabled && active && (missingTranslation || missingAudio)) {
         if (!video.paused) {
           pausedForBufferingRef.current = true
           video.pause()
           logEvent('info', 'ContentApp', `paused for buffering at cue ${active.id}`)
         }
-        const readyCount = cuesList.filter((c) => Boolean(c.translated_text)).length
+        if (missingAudio) {
+          void schedulerRef.current?.updatePlayhead(currentMs)
+        }
+        const readyCount = cuesList.filter(
+          (c) => Boolean(c.translated_text) && (!audioEnabled || Boolean(c.audioData) || Boolean(c.error))
+        ).length
         setStatusText(`Đang dịch & tạo giọng (${readyCount}/${cuesList.length} câu)…`)
-      } else if (dubbingEnabled && (!active || active.translated_text)) {
+      } else if (dubbingEnabled && !missingTranslation && !missingAudio) {
         if (pausedForBufferingRef.current) {
           pausedForBufferingRef.current = false
           logEvent('info', 'ContentApp', `resumed from buffering at cue ${active?.id ?? 'none'}`)
@@ -197,12 +204,13 @@ export default function ContentApp() {
             const video = getYouTubeVideoElement()
             if (video) {
               const currentMs = Math.round(video.currentTime * 1000)
+              const liveSettings = settingsRef.current
               syncPlaybackState(
                 video,
                 updated,
                 currentMs,
-                activeSettings.dubbingEnabled,
-                activeSettings.dubbingEnabled && activeSettings.voiceEnabled
+                liveSettings.dubbingEnabled,
+                liveSettings.dubbingEnabled && liveSettings.voiceEnabled
               )
             }
           },
@@ -354,10 +362,17 @@ export default function ContentApp() {
     if (settings.dubbingEnabled) {
       const video = getYouTubeVideoElement()
       if (video) {
-        void schedulerRef.current?.updatePlayhead(Math.round(video.currentTime * 1000))
+        const currentMs = Math.round(video.currentTime * 1000)
+        syncPlaybackState(
+          video,
+          cuesRef.current,
+          currentMs,
+          settings.dubbingEnabled,
+          settings.dubbingEnabled && settings.voiceEnabled
+        )
       }
     }
-  }, [settings.voiceEnabled, settings.dubbingEnabled])
+  }, [settings.voiceEnabled, settings.dubbingEnabled, syncPlaybackState])
 
   useEffect(() => {
     const STYLE_ID = 'vd-hide-yt-captions-style'

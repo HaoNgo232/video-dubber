@@ -130,6 +130,143 @@ describe('computeAdaptiveRates', () => {
   })
 })
 
+describe('DubbedAudioPlayer narration lifetime', () => {
+  function createMockAudio() {
+    const listeners = new Map<string, Array<() => void>>()
+    const audio = {
+      preservesPitch: false,
+      playbackRate: 1.0,
+      currentTime: 0,
+      duration: 8.0,
+      readyState: 0,
+      paused: false,
+      src: '',
+      play: vi.fn(async () => undefined),
+      pause: vi.fn(),
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        const list = listeners.get(event) ?? []
+        list.push(cb)
+        listeners.set(event, list)
+      })
+    }
+    return {audio, listeners}
+  }
+
+  function createCue(id: string, startMs: number, endMs: number) {
+    return {
+      id,
+      start_ms: startMs,
+      end_ms: endMs,
+      source_text: 'hello',
+      translated_text: 'xin chào',
+      status: 'ready' as const,
+      audioData: new Uint8Array([1, 2, 3]),
+      audioMime: 'audio/mp3',
+      ttsModel: null,
+      error: null
+    }
+  }
+
+  it('keeps narration playing when the display cue becomes null', () => {
+    const {audio} = createMockAudio()
+    const origAudio = globalThis.Audio
+    const origCreateObjectURL = URL.createObjectURL
+    const origRevokeObjectURL = URL.revokeObjectURL
+    globalThis.Audio = vi.fn(() => audio) as unknown as typeof Audio
+    URL.createObjectURL = vi.fn(() => 'blob:mock')
+    URL.revokeObjectURL = vi.fn()
+
+    try {
+      const ducker = new AudioDucker({
+        getCurrentTime: () => 0,
+        setTargetAtTime: vi.fn(),
+        resume: vi.fn(async () => undefined)
+      })
+      const player = new DubbedAudioPlayer(ducker)
+
+      player.sync({
+        cue: createCue('c1', 0, 3000),
+        videoTimeMs: 0,
+        videoPaused: false,
+        videoPlaybackRate: 1.0,
+        enabled: true
+      })
+      expect(ducker.isDucked()).toBe(true)
+
+      player.sync({
+        cue: null,
+        videoTimeMs: 3500,
+        videoPaused: false,
+        videoPlaybackRate: 1.0,
+        enabled: true
+      })
+
+      expect(audio.pause).not.toHaveBeenCalled()
+      expect(ducker.isDucked()).toBe(true)
+    } finally {
+      globalThis.Audio = origAudio
+      URL.createObjectURL = origCreateObjectURL
+      URL.revokeObjectURL = origRevokeObjectURL
+    }
+  })
+
+  it('lets the current narration finish when the next cue starts', () => {
+    const first = createMockAudio()
+    const second = createMockAudio()
+    const audioMocks = [first.audio, second.audio]
+    let audioIndex = 0
+    const audioCtor = vi.fn(() => audioMocks[audioIndex++])
+    const origAudio = globalThis.Audio
+    const origCreateObjectURL = URL.createObjectURL
+    const origRevokeObjectURL = URL.revokeObjectURL
+    globalThis.Audio = audioCtor as unknown as typeof Audio
+    URL.createObjectURL = vi.fn(() => 'blob:mock')
+    URL.revokeObjectURL = vi.fn()
+
+    try {
+      const player = new DubbedAudioPlayer(null)
+      const cueA = createCue('c1', 0, 3000)
+      const cueB = createCue('c2', 4500, 7000)
+
+      player.sync({
+        cue: cueA,
+        videoTimeMs: 0,
+        videoPaused: false,
+        videoPlaybackRate: 1.0,
+        enabled: true
+      })
+      expect(audioCtor).toHaveBeenCalledTimes(1)
+
+      player.sync({
+        cue: cueB,
+        videoTimeMs: 4500,
+        videoPaused: false,
+        videoPlaybackRate: 1.0,
+        enabled: true
+      })
+      expect(audioCtor).toHaveBeenCalledTimes(1)
+      expect(first.audio.pause).not.toHaveBeenCalled()
+
+      first.audio.paused = true
+      first.listeners.get('ended')?.forEach((cb) => cb())
+
+      player.sync({
+        cue: cueB,
+        videoTimeMs: 4600,
+        videoPaused: false,
+        videoPlaybackRate: 1.0,
+        enabled: true
+      })
+      expect(audioCtor).toHaveBeenCalledTimes(2)
+      expect(second.audio.play).toHaveBeenCalledTimes(1)
+    } finally {
+      globalThis.Audio = origAudio
+      URL.createObjectURL = origCreateObjectURL
+      URL.revokeObjectURL = origRevokeObjectURL
+    }
+  })
+})
+
 describe('DubbedAudioPlayer adaptive sync', () => {
   it('slows video temporarily when TTS exceeds max rate and restores on ended', () => {
     const listeners = new Map<string, Array<() => void>>()

@@ -4,6 +4,7 @@ import type {OverlayMode} from '../lib/subtitleSync'
 export interface ExtensionSettings {
   companionPort: number
   dubbingEnabled: boolean
+  voiceEnabled: boolean
   overlayMode: OverlayMode
   targetLang: string
   subtitleFontSizePx: number
@@ -14,6 +15,7 @@ export interface ExtensionSettings {
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   companionPort: DEFAULT_COMPANION_PORT,
   dubbingEnabled: true,
+  voiceEnabled: true,
   overlayMode: 'bilingual',
   targetLang: 'vi',
   subtitleFontSizePx: 18,
@@ -40,6 +42,10 @@ export async function getSettings(): Promise<ExtensionSettings> {
       typeof stored.dubbingEnabled === 'boolean'
         ? stored.dubbingEnabled
         : DEFAULT_SETTINGS.dubbingEnabled,
+    voiceEnabled:
+      typeof stored.voiceEnabled === 'boolean'
+        ? stored.voiceEnabled
+        : DEFAULT_SETTINGS.voiceEnabled,
     overlayMode:
       stored.overlayMode === 'bilingual' ||
       stored.overlayMode === 'translated' ||
@@ -102,6 +108,7 @@ export function subscribeSettings(
     if (
       changes.companionPort ||
       changes.dubbingEnabled ||
+      changes.voiceEnabled ||
       changes.overlayMode ||
       changes.targetLang ||
       changes.subtitleFontSizePx ||

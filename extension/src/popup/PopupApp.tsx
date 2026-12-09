@@ -138,6 +138,18 @@ export default function PopupApp() {
 
       {/* Subtitle Mode & Sliders */}
       <section className="popup-card">
+        <div className="slider-row">
+          <span className="slider-label">Voice</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.voiceEnabled}
+            className={`toggle-btn ${settings.voiceEnabled ? 'is-on' : ''}`}
+            onClick={() => updatePartial({voiceEnabled: !settings.voiceEnabled})}
+          >
+            {settings.voiceEnabled ? 'On' : 'Muted'}
+          </button>
+        </div>
         <div className="segmented">
           {OVERLAY_MODES.map((m) => (
             <button

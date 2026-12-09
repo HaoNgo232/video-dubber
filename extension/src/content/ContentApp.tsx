@@ -90,7 +90,11 @@ export default function ContentApp() {
         const readyCount = cuesList.filter(
           (c) => Boolean(c.translated_text) && (!audioEnabled || Boolean(c.audioData) || Boolean(c.error))
         ).length
-        setStatusText(`Đang dịch & tạo giọng (${readyCount}/${cuesList.length} câu)…`)
+        setStatusText(
+          audioEnabled
+            ? `Preparing audio (${readyCount}/${cuesList.length})…`
+            : `Translating subtitles (${readyCount}/${cuesList.length})…`
+        )
       } else if (dubbingEnabled && !missingTranslation && !missingAudio) {
         if (pausedForBufferingRef.current) {
           pausedForBufferingRef.current = false

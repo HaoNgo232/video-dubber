@@ -17,7 +17,7 @@ interface SubtitleOverlayProps {
 
 const MODE_LABELS: Record<OverlayMode, string> = {
   bilingual: 'Bilingual',
-  translated: 'VI Only',
+  translated: 'Vietnamese',
   hidden: 'Hidden'
 }
 
@@ -55,7 +55,8 @@ export function SubtitleOverlay({
             className="ytp-button vd-ytp-dub-btn"
             onClick={onToggleDubbing}
             aria-pressed={dubbingEnabled}
-            title={dubbingEnabled ? 'Video Dubber: On (click to turn off)' : 'Video Dubber: Off (click to dub)'}
+            aria-label={dubbingEnabled ? 'Turn dubbing off' : 'Turn dubbing on'}
+            title={dubbingEnabled ? 'Video Dubber: on' : 'Video Dubber: off'}
             style={{
               display: 'inline-flex',
               alignItems: 'center',
@@ -66,18 +67,11 @@ export function SubtitleOverlay({
             }}
           >
             <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
-              <rect
-                x="2"
-                y="2"
-                width="20"
-                height="20"
-                rx="6"
-                fill={dubbingEnabled ? '#0d9488' : 'rgba(255,255,255,0.22)'}
-              />
               <path
-                d="M7 10v4M10 7.5v9M13 6v12M16 8.5v7M19 10.5v3"
-                stroke="#ffffff"
-                strokeWidth="1.9"
+                d="M5 10v4M8.5 7.5v9M12 5.5v13M15.5 7.5v9M19 10v4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
                 strokeLinecap="round"
               />
             </svg>
@@ -102,16 +96,17 @@ export function SubtitleOverlay({
               className={`vd-dub-pill${dubbingEnabled ? ' is-active' : ''}`}
               onClick={onToggleDubbing}
               aria-pressed={dubbingEnabled}
-              title="Toggle Vietnamese dubbing"
+              title="Turn Vietnamese dubbing on or off"
             >
-              {dubbingEnabled ? 'Dubbing: On' : 'Dubbing: Off'}
+              {dubbingEnabled ? 'Dubbing on' : 'Dubbing off'}
             </button>
           ) : null}
           <button
             type="button"
             className="vd-mode-pill"
             onClick={onCycleMode}
-            title="Switch subtitle mode (Bilingual / Translated / Hidden)"
+            title="Switch subtitle mode"
+            aria-label={`Subtitle mode: ${MODE_LABELS[mode]}`}
           >
             {MODE_LABELS[mode]}
           </button>

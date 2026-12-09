@@ -14,9 +14,15 @@ type ConnectionState =
   | {status: 'connected'; health: HealthResponse}
   | {status: 'offline'; error: string}
 
+const CONNECTION_LABELS: Record<ConnectionState['status'], string> = {
+  checking: 'Checking',
+  connected: 'Connected',
+  offline: 'Offline'
+}
+
 const OVERLAY_MODES: Array<{value: OverlayMode; label: string}> = [
   {value: 'bilingual', label: 'Bilingual'},
-  {value: 'translated', label: 'VI Only'},
+  {value: 'translated', label: 'Vietnamese'},
   {value: 'hidden', label: 'Hidden'}
 ]
 
@@ -58,6 +64,10 @@ export default function PopupApp() {
     })
   }, [checkHealth])
 
+  useEffect(() => {
+    if (conn.status === 'offline') setShowConnection(true)
+  }, [conn.status])
+
   const updatePartial = (partial: Partial<ExtensionSettings>) => {
     setSettings((prev) => ({...prev, ...partial}))
     void saveSettings(partial)
@@ -84,38 +94,60 @@ export default function PopupApp() {
   }
 
   const previewViSize = Math.max(11, Math.round(settings.subtitleFontSizePx * 0.72))
-  const previewEnSize = Math.max(10, Math.round(settings.subtitleFontSizePx * 0.56))
+  const previewEnSize = Math.max(11, Math.round(settings.subtitleFontSizePx * 0.56))
+  const previewHidden = settings.overlayMode === 'hidden'
+  const previewTag = previewHidden
+    ? 'Preview · hidden'
+    : `Preview · ${settings.subtitleFontSizePx}px · scaled`
 
   return (
     <main className="popup-root">
       <header className="popup-header">
-        <div className="header-left">
+        <div className="brand">
+          <svg
+            className="brand-mark"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+          >
+            <path
+              d="M2 6.5v3M5 4.5v7M8 3v10M11 4.5v7M14 6.5v3"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          </svg>
           <h1 className="popup-title">Video Dubber</h1>
-          <span className={`status-badge status-${conn.status}`}>
-            {conn.status === 'connected'
-              ? 'Connected'
-              : conn.status === 'checking'
-                ? 'Checking…'
-                : 'Offline'}
-          </span>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={settings.dubbingEnabled}
-          className={`toggle-btn ${settings.dubbingEnabled ? 'is-on' : ''}`}
-          onClick={() => updatePartial({dubbingEnabled: !settings.dubbingEnabled})}
-        >
-          {settings.dubbingEnabled ? 'On' : 'Paused'}
-        </button>
+        <div className="header-actions">
+          <span
+            className={`status-badge status-${conn.status}`}
+            role="status"
+            aria-live="polite"
+          >
+            <span className="status-dot" aria-hidden="true" />
+            {CONNECTION_LABELS[conn.status]}
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.dubbingEnabled}
+            aria-label="Dubbing"
+            className={`toggle-btn ${settings.dubbingEnabled ? 'is-on' : ''}`}
+            onClick={() => updatePartial({dubbingEnabled: !settings.dubbingEnabled})}
+          >
+            {settings.dubbingEnabled ? 'On' : 'Paused'}
+          </button>
+        </div>
       </header>
 
-      {/* Live Subtitle Preview */}
       <section className="preview-stage" aria-label="Subtitle preview">
-        <span className="preview-tag">
-          Preview • {settings.subtitleFontSizePx}px • Bottom {settings.subtitleBottomOffsetPx}px
-        </span>
-        {settings.overlayMode !== 'hidden' ? (
+        <span className="preview-tag">{previewTag}</span>
+        {previewHidden ? (
+          <span className="preview-hidden">Subtitles hidden</span>
+        ) : (
           <div
             className="preview-box"
             style={{
@@ -123,49 +155,54 @@ export default function PopupApp() {
             }}
           >
             <div className="preview-vi" style={{fontSize: `${previewViSize}px`}}>
-              Tôi đã dành hơn 1.000 giờ dùng Claude
+              Hôm nay mình sẽ học cách thiết lập.
             </div>
             {settings.overlayMode === 'bilingual' ? (
               <div className="preview-en" style={{fontSize: `${previewEnSize}px`}}>
-                I&apos;ve spent over 1,000 hours inside Claude
+                Today we&apos;ll learn how to set it up.
               </div>
             ) : null}
           </div>
-        ) : (
-          <span className="preview-hidden">Subtitles hidden</span>
         )}
       </section>
 
-      {/* Subtitle Mode & Sliders */}
       <section className="popup-card">
-        <div className="slider-row">
+        <div className="toggle-row">
           <span className="slider-label">Voice</span>
           <button
             type="button"
             role="switch"
             aria-checked={settings.voiceEnabled}
-            className={`toggle-btn ${settings.voiceEnabled ? 'is-on' : ''}`}
+            aria-label="Voice"
+            className={`toggle-btn is-secondary ${settings.voiceEnabled ? 'is-on' : ''}`}
             onClick={() => updatePartial({voiceEnabled: !settings.voiceEnabled})}
           >
             {settings.voiceEnabled ? 'On' : 'Muted'}
           </button>
         </div>
-        <div className="segmented">
-          {OVERLAY_MODES.map((m) => (
-            <button
-              key={m.value}
-              type="button"
-              className={`seg-btn ${settings.overlayMode === m.value ? 'is-active' : ''}`}
-              onClick={() => updatePartial({overlayMode: m.value})}
-            >
-              {m.label}
-            </button>
-          ))}
+
+        <div className="field-group">
+          <span className="field-label" id="subtitle-mode-label">
+            Subtitle mode
+          </span>
+          <div className="segmented" role="group" aria-labelledby="subtitle-mode-label">
+            {OVERLAY_MODES.map((m) => (
+              <button
+                key={m.value}
+                type="button"
+                aria-pressed={settings.overlayMode === m.value}
+                className={`seg-btn ${settings.overlayMode === m.value ? 'is-active' : ''}`}
+                onClick={() => updatePartial({overlayMode: m.value})}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="slider-list">
           <label className="slider-row">
-            <span className="slider-label">Font Size</span>
+            <span className="slider-label">Font size</span>
             <input
               type="range"
               min={14}
@@ -193,7 +230,7 @@ export default function PopupApp() {
           </label>
 
           <label className="slider-row">
-            <span className="slider-label">Bottom</span>
+            <span className="slider-label">Bottom offset</span>
             <input
               type="range"
               min={16}
@@ -211,9 +248,29 @@ export default function PopupApp() {
           <button
             type="button"
             className="link-btn"
+            aria-expanded={showConnection}
+            aria-controls="companion-settings"
             onClick={() => setShowConnection((v) => !v)}
           >
-            {showConnection ? 'Hide Companion ▴' : `Companion :${settings.companionPort} ▾`}
+            {showConnection
+              ? 'Hide companion'
+              : `Companion · ${settings.companionPort}`}
+            <svg
+              className={`chevron ${showConnection ? 'is-open' : ''}`}
+              width="12"
+              height="12"
+              viewBox="0 0 12 12"
+              aria-hidden="true"
+            >
+              <path
+                d="M3 4.5 6 7.5 9 4.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
           <button type="button" className="link-btn" onClick={handleResetSubtitleStyle}>
             Reset style
@@ -221,11 +278,11 @@ export default function PopupApp() {
         </div>
       </section>
 
-      {showConnection || conn.status === 'offline' ? (
-        <section className="popup-card">
+      {showConnection ? (
+        <section className="popup-card" id="companion-settings">
           <div className="field-group">
-            <label htmlFor="companion-port" className="label">
-              Companion Port (127.0.0.1)
+            <label htmlFor="companion-port" className="field-label">
+              Companion port (127.0.0.1)
             </label>
             <div className="port-row">
               <input
@@ -267,7 +324,8 @@ export default function PopupApp() {
             </dl>
           ) : conn.status === 'offline' ? (
             <p className="error-hint">
-              Start desktop app with <code>--serve</code> on port {settings.companionPort}.
+              Start desktop app with <code>--serve</code> on port{' '}
+              {settings.companionPort}
             </p>
           ) : null}
         </section>

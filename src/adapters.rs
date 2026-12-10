@@ -1100,6 +1100,12 @@ where
     }
 }
 
+/// True when the LLM API probe failed and an automatic retry makes sense.
+/// Only the LLM endpoint is retried; missing FFmpeg/VLC/Whisper never triggers it.
+pub fn needs_api_retry(report: &EnvCheckReport) -> bool {
+    !report.ninerouter_ok
+}
+
 pub fn check_environment_with_managed_dir(
     cfg: &AppConfig,
     managed_dir: Option<&Path>,

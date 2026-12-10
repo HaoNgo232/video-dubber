@@ -2,8 +2,9 @@
 
 use clap::Parser;
 use video_dubber::adapters::{
-    check_environment, fetch_ninerouter_models, launch_vlc, open_folder_in_explorer, scan_course,
-    FfmpegAudioProcessor, HttpTranslator, HttpTtsEngine, HybridTranscriber,
+    check_environment, fetch_ninerouter_models, launch_vlc, needs_api_retry,
+    open_folder_in_explorer, scan_course, FfmpegAudioProcessor, HttpTranslator, HttpTtsEngine,
+    HybridTranscriber,
 };
 use video_dubber::cli::{apply_cli_overrides, run_cli_with_engine, CliArgs};
 use video_dubber::engine::DubEngine;
@@ -18,7 +19,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -540,29 +542,54 @@ fn main() {
     let stage_map: Arc<Mutex<HashMap<usize, LessonStage>>> = Arc::new(Mutex::new(HashMap::new()));
     let cancel_flag = Arc::new(AtomicBool::new(false));
 
+    let env_gen: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+
     let spawn_fetch_models = {
         let ui_weak = ui.as_weak();
         move |url: String, key: String, show_err_in_log: bool| {
             let ui_w = ui_weak.clone();
-            std::thread::spawn(move || match fetch_ninerouter_models(&url, &key) {
-                Ok(models) => {
-                    let count = models.len();
+            std::thread::spawn(move || {
+                let mut last_err = String::new();
+                for attempt in 0..5 {
+                    match fetch_ninerouter_models(&url, &key) {
+                        Ok(models) => {
+                            let count = models.len();
+                            let retried = attempt > 0;
+                            let ui_a = ui_w.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_a.upgrade() {
+                                    apply_models_to_ui(&ui, models);
+                                    if retried {
+                                        append_log(
+                                            &ui,
+                                            &format!(
+                                                "Đã tải {} model từ API (sau {} lần thử lại).",
+                                                count, attempt
+                                            ),
+                                        );
+                                    } else {
+                                        append_log(&ui, &format!("Đã tải {} model từ API.", count));
+                                    }
+                                }
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            last_err = err;
+                            if attempt + 1 < 5 {
+                                std::thread::sleep(Duration::from_secs(3));
+                            }
+                        }
+                    }
+                }
+                if show_err_in_log {
+                    let ui_e = ui_w.clone();
                     let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = ui_w.upgrade() {
-                            apply_models_to_ui(&ui, models);
-                            append_log(&ui, &format!("Đã tải {} model từ API.", count));
+                        if let Some(ui) = ui_e.upgrade() {
+                            append_log(&ui, &last_err);
+                            ui.set_active_tab(2);
                         }
                     });
-                }
-                Err(err) => {
-                    if show_err_in_log {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_w.upgrade() {
-                                append_log(&ui, &err);
-                                ui.set_active_tab(2);
-                            }
-                        });
-                    }
                 }
             });
         }
@@ -570,28 +597,50 @@ fn main() {
 
     let spawn_env_check = {
         let ui_weak = ui.as_weak();
-        move |check_cfg: AppConfig, log_ok: bool| {
+        let env_gen = env_gen.clone();
+        move |check_cfg: AppConfig, log_ok: bool, auto_retry: bool| {
             let ui_w = ui_weak.clone();
+            let gen = env_gen.clone();
+            let my_gen = gen.fetch_add(1, Ordering::Relaxed) + 1;
             std::thread::spawn(move || {
-                let report = check_environment(&check_cfg);
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_w.upgrade() {
-                        ui.set_has_local_whisper(report.has_local_whisper);
-                        if report.warnings.is_empty() {
-                            ui.set_env_warning(SharedString::from(""));
-                            if log_ok {
-                                append_log(&ui, "Kiểm tra môi trường: Tất cả thành phần (FFmpeg, VLC, API, TTS) đều sẵn sàng.");
-                            }
-                        } else {
-                            let joined = report.warnings.join("\n• ");
-                            let msg = format!("• {}", joined);
-                            ui.set_env_warning(SharedString::from(msg.as_str()));
-                            for w in &report.warnings {
-                                append_log(&ui, &format!("[Cảnh báo môi trường] {}", w));
+                let max_attempts = if auto_retry { 20 } else { 1 };
+                for attempt in 0..max_attempts {
+                    if gen.load(Ordering::Relaxed) != my_gen {
+                        return;
+                    }
+                    let report = check_environment(&check_cfg);
+                    let recovered = !needs_api_retry(&report);
+                    let attempt_no = attempt;
+                    let ui_c = ui_w.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_c.upgrade() {
+                            ui.set_has_local_whisper(report.has_local_whisper);
+                            if report.warnings.is_empty() {
+                                ui.set_env_warning(SharedString::from(""));
+                                if log_ok {
+                                    append_log(&ui, "Kiểm tra môi trường: Tất cả thành phần (FFmpeg, VLC, API, TTS) đều sẵn sàng.");
+                                } else if attempt_no > 0 {
+                                    append_log(&ui, "API đã sẵn sàng, đã tự kết nối lại.");
+                                }
+                            } else {
+                                let joined = report.warnings.join("\n• ");
+                                let msg = format!("• {}", joined);
+                                ui.set_env_warning(SharedString::from(msg.as_str()));
+                                if attempt_no == 0 {
+                                    for w in &report.warnings {
+                                        append_log(&ui, &format!("[Cảnh báo môi trường] {}", w));
+                                    }
+                                }
                             }
                         }
+                    });
+                    if recovered {
+                        return;
                     }
-                });
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                }
             });
         }
     };
@@ -599,7 +648,7 @@ fn main() {
     // Auto-scan course on startup + preflight environment check + fetch models
     record_recent_input_dir(&cfg.input_dir);
     perform_scan(&ui, &lessons_state);
-    spawn_env_check(cfg.clone(), false);
+    spawn_env_check(cfg.clone(), false, true);
     spawn_fetch_models(cfg.ninerouter_url.clone(), cfg.ninerouter_key.clone(), false);
 
     // Presets & Settings auto-save
@@ -612,7 +661,7 @@ fn main() {
                     ui.set_tts_model(SharedString::from(model));
                 }
                 let updated_cfg = read_cfg_from_ui(&ui);
-                spawn_env(updated_cfg, false);
+                spawn_env(updated_cfg, false, false);
             }
         });
     }
@@ -630,7 +679,7 @@ fn main() {
         ui.on_check_env_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let updated_cfg = read_cfg_from_ui(&ui);
-                spawn_env(updated_cfg, true);
+                spawn_env(updated_cfg, true, false);
             }
         });
     }
@@ -700,7 +749,7 @@ fn main() {
                                 ));
                                 append_log(&ui, "Đã cài Local Whisper thành công.");
                                 let updated_cfg = read_cfg_from_ui_no_save(&ui);
-                                spawn_env_bg(updated_cfg, true);
+                                spawn_env_bg(updated_cfg, true, false);
                             }
                             Err(err) => {
                                 let msg = format!("Cài Local Whisper: {}", err);
@@ -752,7 +801,7 @@ fn main() {
         ui.on_stt_provider_changed(move |_| {
             if let Some(ui) = ui_weak.upgrade() {
                 let updated_cfg = read_cfg_from_ui(&ui);
-                spawn_env(updated_cfg, false);
+                spawn_env(updated_cfg, false, false);
             }
         });
     }

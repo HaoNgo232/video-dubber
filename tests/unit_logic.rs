@@ -644,3 +644,55 @@ fn test_preflight_api_key_guard() {
     };
     assert!(check_preflight_api_key(&cfg_remote_with_key, &[&needs_translate]).is_ok());
 }
+
+#[test]
+fn test_needs_api_retry_when_llm_down_and_flaky_probe_recovers() {
+    use std::cell::Cell;
+    use video_dubber::adapters::{check_environment_with_probes, needs_api_retry};
+
+    let cfg = AppConfig {
+        ninerouter_url: "http://localhost:20128".to_string(),
+        ninerouter_key: "sk-test".to_string(),
+        tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
+        stt_provider: "local".to_string(),
+        ..Default::default()
+    };
+
+    // API down at startup -> retryable, banner warning present
+    let down = check_environment_with_probes(&cfg, true, true, true, true, |_url, _key| false);
+    assert!(needs_api_retry(&down), "LLM down must be retryable");
+    assert!(
+        down.warnings.iter().any(|w| w.contains("Không kết nối được API")),
+        "expected API warning, got {:?}",
+        down.warnings
+    );
+
+    // API up -> no retry
+    let up = check_environment_with_probes(&cfg, true, true, true, true, |_url, _key| true);
+    assert!(!needs_api_retry(&up), "LLM up must not retry");
+    assert!(up.warnings.is_empty(), "expected no warnings, got {:?}", up.warnings);
+
+    // Non-API problem (missing FFmpeg) with API up -> warn but do not retry
+    let no_ffmpeg =
+        check_environment_with_probes(&cfg, false, false, true, true, |_url, _key| true);
+    assert!(!no_ffmpeg.warnings.is_empty());
+    assert!(!needs_api_retry(&no_ffmpeg), "non-API warnings must not trigger API retry");
+
+    // Flaky probe (9router starts after the app): first attempt down, then up.
+    let calls = Cell::new(0usize);
+    let mut recovered = None;
+    for _attempt in 0..3 {
+        let report = check_environment_with_probes(&cfg, true, true, true, true, |_url, _key| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            n > 1
+        });
+        if !needs_api_retry(&report) {
+            recovered = Some(report);
+            break;
+        }
+    }
+    let recovered = recovered.expect("flaky probe should recover within retries");
+    assert!(recovered.ninerouter_ok);
+    assert!(recovered.warnings.is_empty(), "expected no warnings after recovery, got {:?}", recovered.warnings);
+}

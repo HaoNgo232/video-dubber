@@ -588,8 +588,11 @@ impl<'a> DubEngine<'a> {
                 };
             }
 
-            let spoken_source = entry.tts_text.as_deref().unwrap_or(&entry.text);
-            let clean_text = sanitize_tts_text(spoken_source);
+            // Final derivation safety net (covers entries loaded from a cached
+            // .vi.srt, which carries no Spoken Text): respell whatever foreign
+            // terms remain instead of voicing them raw. Wording is unchanged.
+            let spoken_source = derive_spoken_text(&entry.text, entry.tts_text.as_deref(), &[]);
+            let clean_text = sanitize_tts_text(&spoken_source);
             let raw_bytes = match self.call_tts_with_fallback(
                 cfg,
                 &clean_text,
@@ -997,6 +1000,291 @@ pub fn count_syllables(text: &str) -> usize {
         .sum()
 }
 
+/// One row of the Translation Brief's terminology table: how a foreign term
+/// is shown on screen and how it is respelled for speech.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BriefTerm {
+    pub displayed: String,
+    pub spoken: String,
+}
+
+fn clean_brief_cell(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c: char| {
+            matches!(c, '`' | '"' | '\'' | '*' | '#' | '>' | ':' | ',' | ';')
+        })
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_string()
+}
+
+fn strip_list_marker(s: &str) -> &str {
+    let mut out = s.trim_start();
+    loop {
+        if let Some(rest) = out
+            .strip_prefix('-')
+            .or_else(|| out.strip_prefix('*'))
+            .or_else(|| out.strip_prefix('•'))
+        {
+            out = rest.trim_start();
+            continue;
+        }
+        let digits: usize = out.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            let rest = &out[digits..];
+            if let Some(after) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+                out = after.trim_start();
+                continue;
+            }
+        }
+        return out;
+    }
+}
+
+/// Parse the terminology table out of a Translation Brief. The instructed
+/// row shape is "English term -> displayed form | spoken respelling";
+/// rows with only "displayed | spoken" are accepted too. Malformed lines
+/// are skipped: the brief is prose, so parsing must never fail.
+pub fn parse_brief_terminology(brief: &str) -> Vec<BriefTerm> {
+    let mut out: Vec<BriefTerm> = Vec::new();
+    let mut push = |displayed: String, spoken: String| {
+        if displayed.is_empty()
+            || spoken.is_empty()
+            || displayed.chars().count() > 40
+            || spoken.chars().count() > 60
+            || !displayed.chars().any(|c| c.is_alphanumeric())
+            || displayed.eq_ignore_ascii_case(&spoken)
+            || out
+                .iter()
+                .any(|t| t.displayed.to_lowercase() == displayed.to_lowercase())
+        {
+            return;
+        }
+        out.push(BriefTerm { displayed, spoken });
+    };
+    for raw_line in brief.lines() {
+        let line = strip_list_marker(raw_line.trim());
+        if let Some((lhs, rhs)) = line.split_once("->") {
+            if let Some((disp, spoken)) = rhs.split_once('|') {
+                push(clean_brief_cell(disp), clean_brief_cell(spoken));
+            } else {
+                push(clean_brief_cell(lhs), clean_brief_cell(rhs));
+            }
+        } else if let Some((disp, spoken)) = line.split_once('|') {
+            // Bare "displayed | spoken" rows only: short cells, no prose.
+            if disp.contains(':') || disp.split_whitespace().count() > 4 || spoken.split_whitespace().count() > 4 {
+                continue;
+            }
+            push(clean_brief_cell(disp), clean_brief_cell(spoken));
+        }
+    }
+    out
+}
+
+fn split_token_punct(token: &str) -> (&str, &str, &str) {
+    let start = token
+        .char_indices()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map(|(i, _)| i)
+        .unwrap_or(token.len());
+    let rest = &token[start..];
+    let core_len = rest
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    (&token[..start], &rest[..core_len], &rest[core_len..])
+}
+
+/// Case-insensitive whole-term replacement: the characters around the match
+/// must not be alphanumeric, so "Claude" inside "Claude-powered" (hyphen
+/// boundary) is replaced but inside "Claudes" is not.
+fn replace_term_ci(text: &str, displayed: &str, spoken: &str) -> String {
+    let hay: Vec<char> = text.chars().collect();
+    let needle: Vec<char> = displayed.chars().collect();
+    if needle.is_empty() || needle.len() > hay.len() {
+        return text.to_string();
+    }
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let needle_lower: Vec<char> = needle.iter().map(|&c| lower(c)).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < hay.len() {
+        let boundary_before = i == 0 || !hay[i - 1].is_alphanumeric();
+        let end = i + needle_lower.len();
+        let boundary_after = end >= hay.len() || !hay[end].is_alphanumeric();
+        if boundary_before
+            && boundary_after
+            && end <= hay.len()
+            && hay[i..end]
+                .iter()
+                .zip(needle_lower.iter())
+                .all(|(&c, &n)| lower(c) == n)
+        {
+            out.push_str(spoken);
+            i = end;
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn letter_respelling(c: char) -> &'static str {
+    match c.to_ascii_lowercase() {
+        'a' => "ây",
+        'b' => "bi",
+        'c' => "xi",
+        'd' => "di",
+        'e' => "i",
+        'f' => "ép",
+        'g' => "giê",
+        'h' => "hát",
+        'i' => "ai",
+        'j' => "dây",
+        'k' => "cây",
+        'l' => "lờ",
+        'm' => "em",
+        'n' => "en",
+        'o' => "o",
+        'p' => "pi",
+        'q' => "quy",
+        'r' => "rờ",
+        's' => "ét",
+        't' => "ti",
+        'u' => "u",
+        'v' => "vi",
+        'w' => "vê kép",
+        'x' => "ích",
+        'y' => "ai dài",
+        'z' => "dét",
+        _ => "",
+    }
+}
+
+fn acronym_respelling(core: &str) -> Option<String> {
+    if core.len() >= 2
+        && core.len() <= 8
+        && core.chars().all(|c| c.is_ascii_uppercase())
+    {
+        Some(
+            core.chars()
+                .map(letter_respelling)
+                .collect::<Vec<_>>()
+                .join("-"),
+        )
+    } else {
+        None
+    }
+}
+
+fn respell_acronyms_in_text(text: &str) -> String {
+    text.split_whitespace()
+        .map(|tok| {
+            let (pre, core, suf) = split_token_punct(tok);
+            match acronym_respelling(core) {
+                Some(resp) => format!("{pre}{resp}{suf}"),
+                None => tok.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Derive Spoken Text from Displayed Text: the wording is the displayed
+/// wording (or the translator's same-wording `tts_text`), with foreign
+/// terms respelled — from the brief terminology table where a term is
+/// listed, else from the translator's own respelling token-for-token,
+/// else by deterministic letter-name respelling for acronyms left in
+/// English spelling. Derivation never shortens the wording; only the
+/// repair loop may condense, and only on spoken overflow.
+pub fn derive_spoken_text(
+    displayed_text: &str,
+    model_tts_text: Option<&str>,
+    terms: &[BriefTerm],
+) -> String {
+    let model = model_tts_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let displayed_tokens: Vec<&str> = displayed_text.split_whitespace().collect();
+    let aligned_model: Option<Vec<&str>> = model.and_then(|m| {
+        let toks: Vec<&str> = m.split_whitespace().collect();
+        if !displayed_tokens.is_empty() && toks.len() == displayed_tokens.len() {
+            Some(toks)
+        } else {
+            None
+        }
+    });
+
+    let mut result = if let Some(mtoks) = aligned_model {
+        // Token-for-token: keep the translator's respelled token wherever
+        // it changed the displayed token; brief terms are swept below.
+        displayed_tokens
+            .iter()
+            .zip(mtoks.iter())
+            .map(|(d, m)| {
+                let (_, dcore, _) = split_token_punct(d);
+                let (_, mcore, _) = split_token_punct(m);
+                if !dcore.is_empty() && !mcore.eq_ignore_ascii_case(dcore) {
+                    (*m).to_string()
+                } else {
+                    (*d).to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        model.unwrap_or(displayed_text).to_string()
+    };
+
+    let mut sorted: Vec<&BriefTerm> = terms.iter().collect();
+    sorted.sort_by_key(|t| std::cmp::Reverse(t.displayed.chars().count()));
+    for term in sorted {
+        result = replace_term_ci(&result, &term.displayed, &term.spoken);
+    }
+    respell_acronyms_in_text(&result)
+}
+
+/// Foreign terms still left in English spelling in a spoken line: brief
+/// terms that were not respelled, plus all-caps acronyms. Deterministic
+/// catch for spoken lines that bypassed derivation.
+pub fn unrespoken_english_terms(spoken_text: &str, terms: &[BriefTerm]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |tok: String| {
+        if !out
+            .iter()
+            .any(|t| t.to_lowercase() == tok.to_lowercase())
+        {
+            out.push(tok);
+        }
+    };
+    for term in terms {
+        if replace_term_ci(spoken_text, &term.displayed, "\u{1}").contains('\u{1}') {
+            push(term.displayed.clone());
+        }
+    }
+    for tok in spoken_text.split_whitespace() {
+        let (_, core, _) = split_token_punct(tok);
+        if acronym_respelling(core).is_some() {
+            push(core.to_string());
+        }
+    }
+    out
+}
+
+/// Set an entry's Spoken Text (`tts_text`) to its derivation from its
+/// Displayed Text, when the derivation differs. Displayed Text is never
+/// modified here.
+pub fn apply_spoken_derivation(entry: &mut SrtEntry, terms: &[BriefTerm]) {
+    let derived = derive_spoken_text(&entry.text, entry.tts_text.as_deref(), terms);
+    if derived != entry.text {
+        entry.tts_text = Some(derived);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetCheck {
     pub display_chars: usize,
@@ -1144,21 +1432,23 @@ pub fn protected_tokens(source_text: &str, draft: &SrtEntry) -> Vec<String> {
     out
 }
 
-fn repair_preserves_protected(draft: &SrtEntry, candidate: &SrtEntry) -> bool {
-    let before = format!("{} {}", draft.text, draft.tts_text.as_deref().unwrap_or(""));
-    let after = format!("{} {}", candidate.text, candidate.tts_text.as_deref().unwrap_or(""));
-    let after_digits = digit_sequences(&after);
-    if digit_sequences(&before)
+/// The candidate becomes the new Spoken Text, so protected items (numbers,
+/// negations) must survive in the candidate spoken wording itself — their
+/// presence in the untouched Displayed Text does not count.
+fn repair_preserves_protected(draft: &SrtEntry, candidate_spoken: &str) -> bool {
+    let draft_spoken = draft.tts_text.as_deref().unwrap_or(&draft.text);
+    let candidate_digits = digit_sequences(candidate_spoken);
+    if digit_sequences(draft_spoken)
         .iter()
-        .any(|d| !after_digits.contains(d))
+        .any(|d| !candidate_digits.contains(d))
     {
         return false;
     }
-    let after_tokens = normalized_tokens(&after);
-    !normalized_tokens(&before)
+    let candidate_tokens = normalized_tokens(candidate_spoken);
+    !normalized_tokens(draft_spoken)
         .iter()
         .filter(|t| VIETNAMESE_NEGATIONS.contains(&t.as_str()))
-        .any(|t| !after_tokens.contains(t))
+        .any(|t| !candidate_tokens.contains(t))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1179,10 +1469,12 @@ pub struct BudgetRepair<'a> {
     pub cancel_flag: &'a AtomicBool,
 }
 
-/// Check every entry against its budget and repair only spoken overflows
-/// beyond the margin: minimal edit first, rewrite second, then stop —
-/// anything still over keeps its full original wording as a soft fail.
-/// Display overruns are soft signals and only get the lossless rewrap.
+/// Derive Spoken Text for every entry, check each against its budget, and
+/// repair only spoken overflows beyond the margin: minimal edit first,
+/// rewrite second, then stop — anything still over keeps its full wording
+/// as a soft fail. A repair candidate is adopted as condensed Spoken Text
+/// only; Displayed Text is canonical and is never shortened here. Display
+/// overruns are soft signals and only get the lossless rewrap.
 pub fn repair_over_budget(
     ctx: &BudgetRepair<'_>,
     translated: &mut [SrtEntry],
@@ -1212,6 +1504,23 @@ pub fn repair_over_budget(
             source.len()
         ));
         return outcomes;
+    }
+
+    // Spoken Text is derived from Displayed Text before any budget check:
+    // respelling changes syllable counts, and foreign terms left in English
+    // spelling are caught here instead of being voiced raw.
+    let brief_terms: Vec<BriefTerm> = brief.map(parse_brief_terminology).unwrap_or_default();
+    for entry in translated.iter_mut() {
+        apply_spoken_derivation(entry, &brief_terms);
+        let spoken = entry.tts_text.as_deref().unwrap_or(&entry.text);
+        let leftovers = unrespoken_english_terms(spoken, &brief_terms);
+        if !leftovers.is_empty() {
+            log(&format!(
+                "[spoken] cue {} term still in English spelling after derivation: {}",
+                entry.index,
+                leftovers.join(", ")
+            ));
+        }
     }
 
     let checks: Vec<BudgetCheck> = translated
@@ -1261,7 +1570,16 @@ pub fn repair_over_budget(
                 let positions = pending.clone();
                 for ((_, candidate), &i) in requests.iter().zip(candidates).zip(positions.iter()) {
                     outcomes[i].rounds += 1;
-                    if candidate.text.trim().is_empty() {
+                    // The candidate is adopted as condensed Spoken Text only.
+                    // Its spoken wording is its tts_text when present, else
+                    // its text (translators that shorten a single variant).
+                    let candidate_spoken = candidate
+                        .tts_text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(candidate.text.as_str());
+                    if candidate_spoken.trim().is_empty() {
                         log(&format!(
                             "[budget] cue {} repair rejected: empty candidate",
                             candidate.index
@@ -1269,7 +1587,7 @@ pub fn repair_over_budget(
                         still_pending.push(i);
                         continue;
                     }
-                    if !repair_preserves_protected(&translated[i], &candidate) {
+                    if !repair_preserves_protected(&translated[i], candidate_spoken) {
                         log(&format!(
                             "[budget] cue {} repair rejected: protected item dropped",
                             candidate.index
@@ -1278,8 +1596,18 @@ pub fn repair_over_budget(
                         continue;
                     }
                     let was_index = candidate.index;
+                    let displayed_full = translated[i].text.clone();
+                    let condensed_spoken =
+                        derive_spoken_text(&displayed_full, Some(candidate_spoken), &brief_terms);
                     translated[i] = candidate;
                     translated[i].index = was_index;
+                    translated[i].text = displayed_full;
+                    translated[i].tts_text =
+                        if condensed_spoken == translated[i].text {
+                            None
+                        } else {
+                            Some(condensed_spoken)
+                        };
                     if check_budgets(&translated[i], &budgets[i]).needs_spoken_repair {
                         still_pending.push(i);
                     } else {
@@ -1494,11 +1822,26 @@ pub fn merge_short_entries_for_tts(entries: &[SrtEntry]) -> Vec<SrtEntry> {
             let combined_dur = e.end_ms.saturating_sub(last.start_ms);
             if last_dur < 2000 && gap <= 1000 && combined_dur <= 12000 {
                 last.end_ms = last.end_ms.max(e.end_ms);
+                // Mirror the displayed join for Spoken Text so every merged
+                // part's respelled wording is voiced, not just the first cue's.
+                let merged_spoken = if last.tts_text.is_some() || e.tts_text.is_some() {
+                    let mut spoken =
+                        last.tts_text.clone().unwrap_or_else(|| last.text.clone());
+                    if !spoken.ends_with(['.', '!', '?', ',', ';']) {
+                        spoken.push(',');
+                    }
+                    spoken.push(' ');
+                    spoken.push_str(e.tts_text.as_deref().unwrap_or(&e.text).trim());
+                    Some(spoken)
+                } else {
+                    None
+                };
                 if !last.text.ends_with(['.', '!', '?', ',', ';']) {
                     last.text.push(',');
                 }
                 last.text.push(' ');
                 last.text.push_str(e.text.trim());
+                last.tts_text = merged_spoken;
                 continue;
             }
         }

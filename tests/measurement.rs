@@ -1,0 +1,540 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use video_dubber::engine::DubEngine;
+use video_dubber::measurement::{
+    aggregate_lessons, measure_display, measure_lesson_files, measure_spoken_fit,
+    measurement_sidecar_path, write_lesson_measurement, LessonMeasurement, UtteranceFitSample,
+};
+use video_dubber::seams::{AppConfig, AudioProcessor, LessonItem, Translator, TtsEngine};
+use video_dubber::srt::SrtEntry;
+
+fn entry(index: usize, start_ms: u64, end_ms: u64, text: &str) -> SrtEntry {
+    SrtEntry {
+        index,
+        start_ms,
+        end_ms,
+        text: text.to_string(),
+        tts_text: None,
+    }
+}
+
+fn translated(text: &str) -> SrtEntry {
+    entry(1, 0, 1000, text)
+}
+
+#[test]
+fn cps_counts_spaces_and_punctuation_per_event() {
+    // "abcd efgh." is 10 chars incl. the space and the dot: 10 chars / 0.5s = 20 CPS.
+    let fast = entry(1, 0, 500, "abcd efgh.");
+    let report = measure_display(&[], &[fast]);
+    assert_eq!(report.events, 1);
+    assert_eq!(
+        report.cps_violations, 1,
+        "20 CPS exceeds the VN 17 CPS limit"
+    );
+    assert_eq!(report.cps_pass_rate, 0.0);
+    assert_eq!(report.cps_max, Some(20.0));
+
+    // Same text over 1s is 10 CPS and passes.
+    let report = measure_display(&[], &[translated("abcd efgh.")]);
+    assert_eq!(report.cps_violations, 0);
+    assert_eq!(report.cps_pass_rate, 1.0);
+    assert_eq!(report.cps_p95, Some(10.0));
+}
+
+#[test]
+fn cps_p95_is_nearest_rank_over_event_values() {
+    // 20 events with CPS 1..=20 (n chars over 1s = n CPS). p95 nearest-rank = 19th value.
+    let events: Vec<SrtEntry> = (1..=20)
+        .map(|n| entry(n, 0, 1000, &"a".repeat(n)))
+        .collect();
+    let report = measure_display(&[], &events);
+    assert_eq!(report.cps_p95, Some(19.0));
+    assert_eq!(report.cps_max, Some(20.0));
+    // 17 of 20 events are <= 17 CPS.
+    assert_eq!(report.cps_pass_rate, 17.0 / 20.0);
+}
+
+#[test]
+fn chars_per_line_limit_is_42_and_lines_per_event_limit_is_2() {
+    let ok_line = "a".repeat(42);
+    let long_line = "a".repeat(43);
+    let two_lines = format!("{}\n{}", "b".repeat(40), "c".repeat(40));
+    let three_lines = "x\ny\nz".to_string();
+    let events = vec![
+        entry(1, 0, 5000, &ok_line),
+        entry(2, 0, 5000, &long_line),
+        entry(3, 0, 5000, &two_lines),
+        entry(4, 0, 5000, &three_lines),
+    ];
+    let report = measure_display(&[], &events);
+    assert_eq!(
+        report.chars_line_violations, 1,
+        "only the 43-char line violates"
+    );
+    assert_eq!(report.chars_per_line_pass_rate, 3.0 / 4.0);
+    assert_eq!(report.max_line_chars, 43);
+    assert_eq!(
+        report.lines_event_violations, 1,
+        "only the 3-line event violates"
+    );
+    assert_eq!(report.lines_per_event_pass_rate, 3.0 / 4.0);
+}
+
+#[test]
+fn empty_and_unchanged_leakage_are_counted_name_only_excluded() {
+    let source = vec![
+        entry(1, 0, 2000, "Hello world"),
+        entry(2, 2000, 4000, "Docker"),
+        entry(3, 4000, 6000, "Good morning"),
+    ];
+    let translated_entries = vec![
+        entry(1, 0, 2000, "Hello  world"), // whitespace-normalized identical
+        entry(2, 2000, 4000, "Docker"),    // name-only: excluded from unchanged
+        entry(3, 4000, 6000, ""),          // empty
+    ];
+    let report = measure_display(&source, &translated_entries);
+    assert_eq!(report.empty_count, 1);
+    assert_eq!(report.empty_rate, 1.0 / 3.0);
+    assert_eq!(report.unchanged_count, 1);
+    assert_eq!(report.unchanged_excluded_name_only, 1);
+    assert_eq!(report.unchanged_eligible, 2);
+    assert_eq!(report.unchanged_rate, 0.5);
+}
+
+#[test]
+fn duration_violations_are_attributed_to_source_translator_or_unattributed() {
+    // Source window 500ms is below the 5/6s minimum; translator kept the timings.
+    let source = vec![entry(1, 0, 500, "Hello world")];
+    let same_timings = vec![entry(1, 0, 500, "Xin chào")];
+    let report = measure_display(&source, &same_timings);
+    assert_eq!(report.duration_violations_source_inherited, 1);
+    assert_eq!(report.duration_violations_translator_caused, 0);
+    assert_eq!(report.duration_violations_unattributed, 0);
+
+    // Translator shrank a valid 2s source window to 400ms.
+    let source = vec![entry(1, 0, 2000, "Hello world")];
+    let shrunk = vec![entry(1, 0, 400, "Xin chào")];
+    let report = measure_display(&source, &shrunk);
+    assert_eq!(report.duration_violations_source_inherited, 0);
+    assert_eq!(report.duration_violations_translator_caused, 1);
+
+    // No aligned source: cannot blame either side.
+    let report = measure_display(&[], &shrunk);
+    assert_eq!(report.duration_violations_unattributed, 1);
+    assert_eq!(report.duration_violations_translator_caused, 0);
+
+    // An 8s window exceeds the 7s maximum wherever it came from.
+    let long_source = vec![entry(1, 0, 8000, "Hello world")];
+    let long_translated = vec![entry(1, 0, 8000, "Xin chào")];
+    let report = measure_display(&long_source, &long_translated);
+    assert_eq!(report.duration_violations_source_inherited, 1);
+}
+
+#[test]
+fn gap_violations_use_netflix_interval_and_are_attributed() {
+    // 200ms gap sits in the forbidden (2 frames, 0.5s) interval at 24fps.
+    let source = vec![
+        entry(1, 0, 1000, "First line"),
+        entry(2, 1200, 3200, "Second line"),
+    ];
+    let same = source.clone();
+    let report = measure_display(&source, &same);
+    assert_eq!(report.gap_pairs, 1);
+    assert_eq!(report.gap_violations_source_inherited, 1);
+    assert_eq!(report.gap_violations_translator_caused, 0);
+
+    // Translator moved the second event into the forbidden interval.
+    let ok_source = vec![
+        entry(1, 0, 1000, "First line"),
+        entry(2, 3000, 5000, "Second line"),
+    ];
+    let moved = vec![
+        entry(1, 0, 1000, "Dòng một"),
+        entry(2, 1200, 3200, "Dòng hai"),
+    ];
+    let report = measure_display(&ok_source, &moved);
+    assert_eq!(report.gap_violations_source_inherited, 0);
+    assert_eq!(report.gap_violations_translator_caused, 1);
+
+    // 600ms and 50ms gaps are both allowed by the profile.
+    let clean = vec![
+        entry(1, 0, 1000, "Một"),
+        entry(2, 1050, 3050, "Hai"),
+        entry(3, 3650, 5650, "Ba"),
+    ];
+    let report = measure_display(&[], &clean);
+    assert_eq!(report.gap_pairs, 2);
+    assert_eq!(report.gap_violations_source_inherited, 0);
+    assert_eq!(report.gap_violations_translator_caused, 0);
+    assert_eq!(report.gap_violations_unattributed, 0);
+}
+
+fn sample(
+    allowed_ms: f64,
+    raw_trimmed_ms: f64,
+    after_silence_ms: f64,
+    speed_factor_applied: f64,
+    final_ms: f64,
+    written_ms: f64,
+    max_speed: f64,
+) -> UtteranceFitSample {
+    UtteranceFitSample {
+        allowed_ms,
+        raw_trimmed_ms,
+        after_silence_ms,
+        speed_factor_applied,
+        final_ms,
+        written_ms,
+        max_speed,
+    }
+}
+
+#[test]
+fn spoken_fit_separates_natural_silence_atempo_overflow_and_truncation() {
+    let samples = vec![
+        // Fits at natural speed.
+        sample(1000.0, 800.0, 800.0, 1.0, 800.0, 800.0, 1.5),
+        // Only fits after internal-silence compression.
+        sample(1000.0, 1400.0, 900.0, 1.0, 900.0, 900.0, 1.5),
+        // Needs exactly the 1.5 cap; fits, nothing truncated.
+        sample(1000.0, 1500.0, 1500.0, 1.5, 1000.0, 1000.0, 1.5),
+        // Needs 2.0x but cap is 1.5x: overflows after cap and is cut at write.
+        sample(1000.0, 2000.0, 2000.0, 1.5, 1333.0, 1000.0, 1.5),
+    ];
+    let report = measure_spoken_fit(&samples);
+    assert_eq!(report.utterances, 4);
+    assert_eq!(report.fits_at_1_0, 1);
+    assert_eq!(report.fit_at_1_0_rate, 0.25);
+    assert_eq!(report.fits_after_silence, 2);
+    assert_eq!(report.after_silence_fit_rate, 0.5);
+    assert_eq!(report.atempo_applied_count, 2);
+    assert_eq!(report.speed_factor_mean, Some(1.25));
+    assert_eq!(report.speed_factor_p95, Some(1.5));
+    assert_eq!(report.speed_factor_max, Some(1.5));
+    assert_eq!(report.speed_factor_over_1_4_count, 2);
+    assert_eq!(report.overflow_after_cap_count, 1);
+    assert_eq!(report.overflow_after_cap_rate, 0.25);
+    assert_eq!(report.truncated_count, 1);
+    assert_eq!(report.truncated_rate, 0.25);
+}
+
+#[test]
+fn spoken_fit_truncation_without_cap_does_not_count_as_overflow() {
+    // 0.5% over the window: below the engine's 1.02 speed-up trigger, so no
+    // atempo is applied and the tail is cut at write — truncation, not overflow-after-cap.
+    let samples = vec![sample(1000.0, 1005.0, 1005.0, 1.0, 1005.0, 1000.0, 1.5)];
+    let report = measure_spoken_fit(&samples);
+    assert_eq!(report.truncated_count, 1);
+    assert_eq!(report.overflow_after_cap_count, 0);
+    assert_eq!(report.atempo_applied_count, 0);
+}
+
+#[test]
+fn aggregation_weights_by_events_and_utterances_without_blending() {
+    let lesson_a = LessonMeasurement {
+        title: "A".to_string(),
+        display: measure_display(&[], &[entry(1, 0, 1000, &"a".repeat(10))]),
+        spoken: Some(measure_spoken_fit(&[sample(
+            1000.0, 800.0, 800.0, 1.0, 800.0, 800.0, 1.5,
+        )])),
+    };
+    let lesson_b = LessonMeasurement {
+        title: "B".to_string(),
+        display: measure_display(
+            &[],
+            &[
+                entry(1, 0, 1000, &"a".repeat(20)),
+                entry(2, 0, 1000, &"a".repeat(20)),
+                entry(3, 0, 1000, &"a".repeat(10)),
+            ],
+        ),
+        spoken: Some(measure_spoken_fit(&[
+            sample(1000.0, 1500.0, 1500.0, 1.5, 1000.0, 1000.0, 1.5),
+            sample(1000.0, 1500.0, 1500.0, 1.5, 1000.0, 1000.0, 1.5),
+            sample(1000.0, 1500.0, 1500.0, 1.5, 1000.0, 1000.0, 1.5),
+        ])),
+    };
+    let aggregate = aggregate_lessons(&[lesson_a, lesson_b]);
+    assert_eq!(aggregate.lessons, 2);
+    // Display aggregates over events: 2 of 4 pass, not the mean of lesson rates.
+    assert_eq!(aggregate.display.events, 4);
+    assert_eq!(aggregate.display.cps_pass_rate, 0.5);
+    // Percentile recomputed from merged samples [10, 20, 20, 10].
+    assert_eq!(aggregate.display.cps_p95, Some(20.0));
+    // Spoken aggregates over utterances, kept separate from display.
+    let spoken = aggregate.spoken.expect("spoken aggregate present");
+    assert_eq!(spoken.utterances, 4);
+    assert_eq!(spoken.speed_factor_mean, Some(1.375));
+    assert_eq!(spoken.fit_at_1_0_rate, 0.25);
+}
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+fn temp_root(name: &str) -> PathBuf {
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "video_dubber_measurement_{}_{}_{}",
+        name,
+        std::process::id(),
+        id
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn write_srt_file(path: &std::path::Path, entries: &[SrtEntry]) {
+    let mut content = String::new();
+    for e in entries {
+        let ts = |ms: u64| {
+            format!(
+                "00:{:02}:{:02},{:03}",
+                ms / 60_000,
+                (ms / 1000) % 60,
+                ms % 1000
+            )
+        };
+        content.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            e.index,
+            ts(e.start_ms),
+            ts(e.end_ms),
+            e.text
+        ));
+    }
+    fs::write(path, content).unwrap();
+}
+
+#[test]
+fn lesson_files_measurement_reads_display_offline_and_spoken_from_sidecar() {
+    let root = temp_root("files");
+    let source_path = root.join("lesson.srt");
+    let translated_path = root.join("lesson.vi.srt");
+    write_srt_file(
+        &source_path,
+        &[
+            entry(1, 0, 2000, "Hello world"),
+            entry(2, 3000, 5000, "Good morning"),
+        ],
+    );
+    write_srt_file(
+        &translated_path,
+        &[
+            entry(1, 0, 2000, "Xin chào thế giới"),
+            entry(2, 3000, 5000, "Chào buổi sáng"),
+        ],
+    );
+
+    // No sidecar yet: spoken stays None, display is measured from the files.
+    let measured =
+        measure_lesson_files("lesson", &source_path, &translated_path).expect("measure from files");
+    assert_eq!(measured.display.events, 2);
+    assert!(measured.spoken.is_none());
+
+    // Sidecar written by a synthesis run supplies the spoken-fit report.
+    let sidecar = measurement_sidecar_path(&translated_path);
+    let recorded = LessonMeasurement {
+        title: "lesson".to_string(),
+        display: measured.display.clone(),
+        spoken: Some(measure_spoken_fit(&[sample(
+            1000.0, 800.0, 800.0, 1.0, 800.0, 800.0, 1.5,
+        )])),
+    };
+    write_lesson_measurement(&sidecar, &recorded).expect("write sidecar");
+
+    let measured = measure_lesson_files("lesson", &source_path, &translated_path)
+        .expect("measure with sidecar");
+    let spoken = measured.spoken.expect("spoken from sidecar");
+    assert_eq!(spoken.utterances, 1);
+    assert_eq!(spoken.fit_at_1_0_rate, 1.0);
+    assert_eq!(measured.display.events, 2);
+
+    // A corrupt sidecar must not break the offline display measurement.
+    fs::write(&sidecar, "not json").unwrap();
+    let measured = measure_lesson_files("lesson", &source_path, &translated_path)
+        .expect("measure despite corrupt sidecar");
+    assert!(measured.spoken.is_none());
+    assert_eq!(measured.display.events, 2);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+struct LongTextTranslator {
+    text: String,
+}
+
+impl Translator for LongTextTranslator {
+    fn translate_batch(
+        &self,
+        _cfg: &AppConfig,
+        cues: &[SrtEntry],
+    ) -> Result<Vec<SrtEntry>, String> {
+        Ok(cues
+            .iter()
+            .map(|c| SrtEntry {
+                text: self.text.clone(),
+                ..c.clone()
+            })
+            .collect())
+    }
+
+    fn translate_batch_with_brief(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+        _brief: Option<&str>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.translate_batch(cfg, cues)
+    }
+
+    fn generate_brief(
+        &self,
+        _cfg: &AppConfig,
+        _title: &str,
+        _opening_cues: &[SrtEntry],
+    ) -> Result<String, String> {
+        Ok("brief".to_string())
+    }
+}
+
+/// One fake byte stands for 1ms of loud audio at natural speed (48 samples),
+/// so utterance lengths are directly controlled by the fake TTS output size.
+const MS_PER_BYTE: usize = 48;
+
+struct SizedTts;
+
+impl TtsEngine for SizedTts {
+    fn synthesize(
+        &self,
+        _cfg: &AppConfig,
+        _model: &str,
+        text: &str,
+    ) -> Result<Vec<u8>, video_dubber::seams::HttpError> {
+        // 10 bytes per character: a 400-char cue synthesizes to 4000ms.
+        Ok(vec![200u8; text.chars().count() * 10])
+    }
+}
+
+struct SizedAudio;
+
+impl AudioProcessor for SizedAudio {
+    fn decode_pcm_s16le(&self, raw: &[u8], atempo: Option<f32>) -> Result<Vec<i16>, String> {
+        let natural = raw.len() * MS_PER_BYTE;
+        let scaled = match atempo {
+            Some(factor) if factor > 0.0 => (natural as f64 / factor as f64) as usize,
+            _ => natural,
+        };
+        Ok(vec![20_000i16; scaled])
+    }
+
+    fn encode_m4a(&self, _pcm: &[i16], out: &std::path::Path) -> Result<(), String> {
+        fs::write(out, b"fake").map_err(|e| e.to_string())
+    }
+
+    fn probe_duration_ms(&self, _video: Option<&std::path::Path>, fallback: u64) -> u64 {
+        fallback
+    }
+}
+
+fn engine_lesson(root: &std::path::Path, name: &str) -> LessonItem {
+    let input_dir = root.join("input");
+    fs::create_dir_all(&input_dir).unwrap();
+    let srt_path = input_dir.join(format!("{}.srt", name));
+    let cues: Vec<SrtEntry> = (1..=3usize)
+        .map(|i| {
+            entry(
+                i,
+                ((i - 1) * 3000) as u64,
+                ((i - 1) * 3000 + 2000) as u64,
+                &format!("English line {}", i),
+            )
+        })
+        .collect();
+    write_srt_file(&srt_path, &cues);
+    LessonItem {
+        rel_title: name.to_string(),
+        srt_path,
+        video_path: None,
+        out_srt_path: root.join("output").join(format!("{}.vi.srt", name)),
+        out_audio_path: root.join("output").join(format!("{}.vi.m4a", name)),
+        has_source_srt: true,
+        has_srt_vi: false,
+        has_audio_vi: false,
+        last_error: None,
+    }
+}
+
+fn engine_cfg() -> AppConfig {
+    AppConfig {
+        ninerouter_url: "http://127.0.0.1:0".to_string(),
+        ninerouter_key: "test-key".to_string(),
+        chat_model: "fake-chat".to_string(),
+        tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
+        max_speed: 1.25,
+        ..AppConfig::default()
+    }
+}
+
+fn run_engine(root: &std::path::Path, name: &str, only_translate: bool) -> LessonItem {
+    let lesson = engine_lesson(root, name);
+    let translator = LongTextTranslator {
+        text: "a".repeat(400),
+    };
+    let tts = SizedTts;
+    let audio = SizedAudio;
+    let engine = DubEngine::new(&translator, &tts, &audio);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut log = |_msg: &str| {};
+    let result = engine.process_lesson(&engine_cfg(), &lesson, only_translate, &cancel, &mut log);
+    assert!(
+        result.error.is_none(),
+        "engine run failed: {:?}",
+        result.error
+    );
+    lesson
+}
+
+#[test]
+fn engine_records_real_spoken_fit_outcomes_into_sidecar() {
+    let root = temp_root("engine-full");
+    let lesson = run_engine(&root, "full", false);
+    let sidecar = measurement_sidecar_path(&lesson.out_srt_path);
+    let raw = fs::read_to_string(&sidecar).expect("sidecar written by synthesis run");
+    let recorded: LessonMeasurement = serde_json::from_str(&raw).expect("sidecar parses");
+    assert_eq!(recorded.display.events, 3);
+    let spoken = recorded.spoken.expect("spoken report recorded");
+    // 400 chars -> 4000ms of speech. Windows (next start, or last end + 2000ms
+    // fallback, minus the engine's 30ms cushion) are 2970/2970/3970ms. The
+    // first two overflow the 1.25 cap; the last is only 0.8% over, below the
+    // engine's 1.02 atempo trigger, so it is cut at write without atempo.
+    assert_eq!(spoken.utterances, 3);
+    assert_eq!(spoken.atempo_applied_count, 2);
+    assert_eq!(spoken.overflow_after_cap_count, 2);
+    assert_eq!(spoken.truncated_count, 3);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn engine_translate_only_writes_display_only_sidecar() {
+    let root = temp_root("engine-translate");
+    let lesson = run_engine(&root, "translate-only", true);
+    let sidecar = measurement_sidecar_path(&lesson.out_srt_path);
+    let raw = fs::read_to_string(&sidecar).expect("sidecar written by translate-only run");
+    let recorded: LessonMeasurement = serde_json::from_str(&raw).expect("sidecar parses");
+    assert_eq!(recorded.display.events, 3);
+    assert!(recorded.spoken.is_none());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn empty_input_reports_zero_rates_and_no_percentiles() {
+    let report = measure_display(&[], &[]);
+    assert_eq!(report.events, 0);
+    assert_eq!(report.cps_pass_rate, 0.0);
+    assert_eq!(report.cps_p95, None);
+    assert_eq!(report.cps_max, None);
+    assert_eq!(report.chars_per_line_p95, None);
+}

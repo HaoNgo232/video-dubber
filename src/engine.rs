@@ -2,6 +2,10 @@ use crate::seams::{
     AppConfig, AudioProcessor, CourseEvent, LessonItem, LessonResult, LessonStage,
     NoopTranscriber, Transcriber, Translator, TtsEngine,
 };
+use crate::measurement::{
+    measure_display, measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement,
+    LessonMeasurement, SpokenFitReport, UtteranceFitSample,
+};
 use crate::srt::{is_valid_srt_artifact, parse_srt_file, write_srt_file, SrtEntry};
 use std::collections::VecDeque;
 use std::fs;
@@ -137,6 +141,12 @@ impl<'a> DubEngine<'a> {
                         match self.translate_lesson(cfg, lesson, cancel_flag, &mut log_fn) {
                             Ok(vi_entries) => {
                                 if only_translate {
+                                    self.record_lesson_measurement(
+                                        lesson,
+                                        &vi_entries,
+                                        None,
+                                        &mut log_fn,
+                                    );
                                     let res = LessonResult {
                                         title: lesson.rel_title.clone(),
                                         status: "translated".to_string(),
@@ -244,8 +254,23 @@ impl<'a> DubEngine<'a> {
                         });
                     };
 
-                    let res =
-                        self.synthesize_lesson(cfg, lesson, &vi_entries, cancel_flag, &mut log_fn);
+                    let mut fit_samples: Vec<UtteranceFitSample> = Vec::new();
+                    let res = self.synthesize_lesson(
+                        cfg,
+                        lesson,
+                        &vi_entries,
+                        cancel_flag,
+                        &mut log_fn,
+                        &mut fit_samples,
+                    );
+                    if res.status == "done" && !fit_samples.is_empty() {
+                        self.record_lesson_measurement(
+                            lesson,
+                            &vi_entries,
+                            Some(measure_spoken_fit(&fit_samples)),
+                            &mut log_fn,
+                        );
+                    }
                     let stage = if res.status == "cancelled" {
                         LessonStage::Cancelled
                     } else if let Some(err) = &res.error {
@@ -325,6 +350,27 @@ impl<'a> DubEngine<'a> {
         Ok(())
     }
 
+    fn record_lesson_measurement(
+        &self,
+        lesson: &LessonItem,
+        vi_entries: &[SrtEntry],
+        spoken: Option<SpokenFitReport>,
+        log: &mut dyn FnMut(&str),
+    ) {
+        let source_entries = parse_srt_file(&lesson.srt_path).unwrap_or_default();
+        let measurement = LessonMeasurement {
+            title: lesson.rel_title.clone(),
+            display: measure_display(&source_entries, vi_entries),
+            spoken,
+        };
+        if let Err(err) = write_lesson_measurement(
+            &measurement_sidecar_path(&lesson.out_srt_path),
+            &measurement,
+        ) {
+            log(&format!("  Không ghi được báo cáo đo lường: {}", err));
+        }
+    }
+
     pub fn process_lesson(
         &self,
         cfg: &AppConfig,
@@ -359,6 +405,7 @@ impl<'a> DubEngine<'a> {
         };
 
         if only_translate {
+            self.record_lesson_measurement(lesson, &vi_entries, None, log);
             return LessonResult {
                 title: lesson.rel_title.clone(),
                 status: "translated".to_string(),
@@ -380,7 +427,24 @@ impl<'a> DubEngine<'a> {
             };
         }
 
-        self.synthesize_lesson(cfg, lesson, &vi_entries, cancel_flag, log)
+        let mut fit_samples: Vec<UtteranceFitSample> = Vec::new();
+        let result = self.synthesize_lesson(
+            cfg,
+            lesson,
+            &vi_entries,
+            cancel_flag,
+            log,
+            &mut fit_samples,
+        );
+        if result.status == "done" && !fit_samples.is_empty() {
+            self.record_lesson_measurement(
+                lesson,
+                &vi_entries,
+                Some(measure_spoken_fit(&fit_samples)),
+                log,
+            );
+        }
+        result
     }
 
     fn translate_lesson(
@@ -451,6 +515,7 @@ impl<'a> DubEngine<'a> {
         vi_entries: &[SrtEntry],
         cancel_flag: &Arc<AtomicBool>,
         log: &mut dyn FnMut(&str),
+        fit_samples: &mut Vec<UtteranceFitSample>,
     ) -> LessonResult {
         let mut active_tts_model = cfg.tts_model.clone();
         if crate::srt::is_valid_audio_artifact(&lesson.out_audio_path) {
@@ -542,6 +607,9 @@ impl<'a> DubEngine<'a> {
             };
 
             let mut trimmed = trim_pcm_silence(&decoded).to_vec();
+            let raw_trimmed_ms = trimmed.len() as f64 * 1000.0 / SAMPLE_RATE as f64;
+            let mut after_silence_ms = raw_trimmed_ms;
+            let mut speed_factor_applied = 1.0f64;
             let next_start_ms = if i + 1 < utterances.len() {
                 utterances[i + 1].start_ms
             } else {
@@ -555,6 +623,7 @@ impl<'a> DubEngine<'a> {
 
             if trimmed.len() > allowed_samples {
                 trimmed = compress_internal_silence(&trimmed, allowed_samples, SAMPLE_RATE);
+                after_silence_ms = trimmed.len() as f64 * 1000.0 / SAMPLE_RATE as f64;
             }
 
             let dur_ms = (trimmed.len() as f64 * 1000.0) / SAMPLE_RATE as f64;
@@ -565,6 +634,7 @@ impl<'a> DubEngine<'a> {
                         Ok(fast_decoded) => {
                             let fast_trimmed = trim_pcm_silence(&fast_decoded);
                             trimmed = compress_internal_silence(fast_trimmed, allowed_samples, SAMPLE_RATE);
+                            speed_factor_applied = factor as f64;
                         }
                         Err(err) => {
                             return LessonResult {
@@ -585,6 +655,16 @@ impl<'a> DubEngine<'a> {
                 .len()
                 .min(timeline.len().saturating_sub(start_sample))
                 .min(allowed_samples);
+
+            fit_samples.push(UtteranceFitSample {
+                allowed_ms,
+                raw_trimmed_ms,
+                after_silence_ms,
+                speed_factor_applied,
+                final_ms: trimmed.len() as f64 * 1000.0 / SAMPLE_RATE as f64,
+                written_ms: write_len as f64 * 1000.0 / SAMPLE_RATE as f64,
+                max_speed: max_speed as f64,
+            });
 
             if write_len > 0 {
                 apply_edge_fade(&mut trimmed[..write_len], FADE_SAMPLES);

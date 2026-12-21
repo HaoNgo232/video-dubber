@@ -1,0 +1,62 @@
+# Golden Set (ticket 05)
+
+Frozen English→Vietnamese cue set for the paired brief on/off experiment.
+Builder: `tools/build_golden.py`. Harness: `src/golden.rs`, CLI flags
+`--cli --golden <file> [--golden-split dev|regression|all] [--golden-limit N]
+[--mqm-labels <file>] [--judge-labels <file>]`.
+
+## Source and license
+
+- Dataset: TED2020 v1 raw XML from OPUS
+  (`https://object.pouta.csc.fi/OPUS-TED2020/v1/raw/en.zip` and `vi.zip`),
+  grouped by talk and aligned by segment id.
+- License: TED talks carry the original sources' license (CC BY-NC-ND 4.0
+  for TED2020). The golden JSON is therefore **not committed to git**.
+  Rebuild it locally (internal, non-commercial measurement use):
+
+```bash
+python tools/build_golden.py --out golden.json
+# optional: --cache <dir> --seed 42 --total 300
+```
+
+The builder downloads the zips if missing and is deterministic: same seed
+and same source zips produce a byte-identical file (verified by SHA-256).
+
+## Frozen set shape
+
+- 300 cues (210 dev / 90 regression), split by whole talk before any tuning.
+- Strata in both splits: `fast_speech`, `must_condense`,
+  `terms_numbers_names`, `register_humour`, `repetitions`,
+  `impossible_window`, plus `general` filler.
+- Lessons are contiguous 10-cue excerpts of a talk, so brief generation
+  sees a genuine opening run. Each cue carries: source text, one literal
+  Vietnamese display reference, neighbour context, a must-keep list
+  (numbers, acronyms, names extracted from the source), and timings.
+- TED2020 ships no timings. Windows are synthesized deterministically from
+  source length and stratum (e.g. natural ≈15 CPS, fast ≈22 CPS,
+  impossible ≈45 CPS), then laid out sequentially per lesson. Display-CPS
+  strata are reproducible by construction, not measured from video.
+
+## Paired experiment and verdict rules
+
+- Arm A: no brief. Arm B: one frozen brief per lesson (generated once,
+  hashed with SHA-256 in the report, handed only to arm B).
+- Deterministic, no human needed: display report (ticket 04), must-keep
+  hit rate, glossary adherence against the frozen briefs.
+- Human MQM (major/minor/critical, stage-tagged
+  planner/translator/condense/tts_fit/source) decides the claim: paired
+  bootstrap 95% CI on majors/100 cues must exclude zero **and** ticket-04
+  display guardrails must not regress. Without human labels the verdict is
+  `blocked_on_human_labels` — that step is not fabricated.
+- An LLM judge may be supplied as labels JSON, but it is a soft signal
+  only until calibrated against human majors (precision/recall ≥ 0.8 to
+  gate). Same-family judge bias is assumed until calibration proves
+  otherwise.
+- Arm C (brief + repair) belongs to the later repair ticket; ticket 05
+  implements A/B only.
+- Spoken fit is not scored by this harness (no TTS in the golden path);
+  the verdict records `unavailable_no_tts_in_golden_harness`. The
+  companion path likewise does not record spoken-fit samples yet —
+  follow-up, not ticket 05 scope.
+- A run of ≤100 cues is a smoke run: it may gate only gross breakage
+  (`smoke_gross_breakage`), never a quality claim.

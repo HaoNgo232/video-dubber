@@ -1,4 +1,7 @@
 target/
+# Golden set data (CC BY-NC-ND source; rebuild via tools/build_golden.py)
+golden.json
+*.golden.json
 *.log
 *.config.json
 Cargo.lock

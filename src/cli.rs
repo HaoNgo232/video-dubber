@@ -94,6 +94,29 @@ pub struct CliArgs {
     /// Use together with --cli.
     #[arg(long)]
     pub measure: bool,
+
+    /// Run the paired golden-set experiment (arm A no brief vs arm B frozen
+    /// brief) over a frozen golden JSON file and print a JSON report.
+    /// Use together with --cli. Endpoint/model come from config/env/flags;
+    /// nothing is hardcoded here.
+    #[arg(long)]
+    pub golden: Option<String>,
+
+    /// Golden split to run: all, dev, or regression (default all)
+    #[arg(long)]
+    pub golden_split: Option<String>,
+
+    /// Cap the number of golden cues per arm (smoke runs)
+    #[arg(long)]
+    pub golden_limit: Option<usize>,
+
+    /// Human MQM labels JSON (stage-tagged majors/minors) for the verdict
+    #[arg(long)]
+    pub mqm_labels: Option<String>,
+
+    /// LLM-judge MQM labels JSON; soft signal only unless calibrated
+    #[arg(long)]
+    pub judge_labels: Option<String>,
 }
 
 pub fn apply_cli_overrides(cfg: &mut AppConfig, args: &CliArgs) {
@@ -169,6 +192,78 @@ pub struct CliSummary {
 pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
     let mut cfg = AppConfig::load();
     apply_cli_overrides(&mut cfg, args);
+
+    if let Some(golden_path) = &args.golden {
+        use crate::golden::{
+            load_golden_set, load_mqm_labels, run_paired_experiment, GoldenRunOptions, SplitFilter,
+        };
+        let split = match args.golden_split.as_deref() {
+            None | Some("all") => SplitFilter::All,
+            Some("dev") => SplitFilter::Dev,
+            Some("regression") => SplitFilter::Regression,
+            Some(other) => {
+                eprintln!("unknown --golden-split '{other}' (expected all, dev, or regression)");
+                return 1;
+            }
+        };
+        let set = match load_golden_set(std::path::Path::new(golden_path)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let human = match &args.mqm_labels {
+            Some(p) => match load_mqm_labels(std::path::Path::new(p)) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            },
+            None => None,
+        };
+        let judge = match &args.judge_labels {
+            Some(p) => match load_mqm_labels(std::path::Path::new(p)) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            },
+            None => None,
+        };
+        let translator = match crate::adapters::HttpTranslator::new() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("HTTP translator init failed: {e}");
+                return 1;
+            }
+        };
+        let report = match run_paired_experiment(
+            &translator,
+            &cfg,
+            &set,
+            GoldenRunOptions {
+                split,
+                limit_cues: args.golden_limit.or(args.limit),
+                ..GoldenRunOptions::default()
+            },
+            human.as_deref(),
+            judge.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("golden run failed: {e}");
+                return 1;
+            }
+        };
+        if report.smoke_gross_breakage == Some(true) {
+            eprintln!("golden smoke run: GROSS BREAKAGE detected");
+        }
+        println!("{}", serde_json::to_string(&report).unwrap());
+        return 0;
+    }
 
     let mut lessons = scan_course(
         PathBuf::from(&cfg.input_dir).as_path(),

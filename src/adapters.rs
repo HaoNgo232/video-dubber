@@ -1,8 +1,8 @@
 use crate::engine::protected_tokens;
 use crate::seams::{
-    AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, MediaAudioDownloader,
-    RepairRequest, RepairStage, Transcriber, Translator, TtsEngine, TtsProviderMode,
-    UtteranceBudget,
+    AppConfig, AudioProcessor, CriticFinding, CriticRequest, EnvCheckReport,
+    GuidedRetranslationRequest, HttpError, LessonItem, MediaAudioDownloader, RepairRequest,
+    RepairStage, Transcriber, Translator, TtsEngine, TtsProviderMode, UtteranceBudget,
 };
 use crate::srt::{is_valid_audio_artifact, is_valid_srt_artifact, parse_srt_str, SrtEntry};
 use reqwest::blocking::Client;
@@ -66,6 +66,123 @@ struct RepairInputLine {
     window_ms: u64,
     spoken_syllables: usize,
     must_keep: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CriticInputLine {
+    id: usize,
+    source: String,
+    draft_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_tts_text: Option<String>,
+    flags: Vec<String>,
+    window_ms: u64,
+    spoken_syllables: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct GuidedInputLine {
+    id: usize,
+    source: String,
+    draft_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_tts_text: Option<String>,
+    hint: String,
+    must_keep: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CriticOutputLine {
+    id: usize,
+    category: String,
+    evidence: String,
+    hint: String,
+}
+
+fn brief_block(brief: Option<&str>) -> String {
+    match brief {
+        Some(b) if !b.trim().is_empty() => {
+            format!("\nTRANSLATION BRIEF (apply to every line below):\n{}\n", b.trim())
+        }
+        _ => String::new(),
+    }
+}
+
+fn build_critic_prompt(brief: Option<&str>, requests: &[CriticRequest]) -> String {
+    let lines: Vec<CriticInputLine> = requests
+        .iter()
+        .enumerate()
+        .map(|(i, req)| CriticInputLine {
+            id: i + 1,
+            source: req.source_text.clone(),
+            draft_text: req.draft.text.clone(),
+            draft_tts_text: req
+                .draft
+                .tts_text
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            flags: req.flags.iter().map(|f| f.as_str().to_string()).collect(),
+            window_ms: req.budget.window_ms,
+            spoken_syllables: req.budget.spoken_syllables,
+        })
+        .collect();
+    format!(
+        "You are a skeptical critic auditing flagged Vietnamese dub lines against their English source. Audit ONLY the lines below and ONLY the categories listed in each line's \"flags\" (over_budget, dropped_never_drop, terminology, respelling).\nRules:\n- Default to no defect. Report a defect only when you can quote the exact offending text: \"evidence\" must copy a verbatim substring of that line's source, draft_text, or draft_tts_text.\n- \"hint\" is a single one-line correction hint for the translator (no line breaks).\n- Return ONLY a valid JSON array of objects with keys \"id\", \"category\", \"evidence\", and \"hint\", matching the exact count ({}) and order. Return [] when no flagged line has a confirmed defect.\n{}\nLines to audit:\n{}",
+        requests.len(),
+        brief_block(brief),
+        serde_json::to_string(&lines).unwrap()
+    )
+}
+
+fn build_guided_prompt(brief: Option<&str>, requests: &[GuidedRetranslationRequest]) -> String {
+    let lines: Vec<GuidedInputLine> = requests
+        .iter()
+        .enumerate()
+        .map(|(i, req)| GuidedInputLine {
+            id: i + 1,
+            source: req.source_text.clone(),
+            draft_text: req.draft.text.clone(),
+            draft_tts_text: req
+                .draft
+                .tts_text
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            hint: req.hint.clone(),
+            must_keep: protected_tokens(&req.source_text, &req.draft),
+        })
+        .collect();
+    format!(
+        "Rewrite each Vietnamese dub line below, applying its one-line \"hint\" exactly once.\nRules:\n- \"text\" is the displayed subtitle: keep every meaning in full, keep English technical terms, product names, and acronyms in their original English spelling, and never drop any \"must_keep\" item (negations, numbers, names).\n- \"tts_text\" is the same sentence for speech: phonetically respell every English word left in the draft (e.g. Docker -> Đóc-cơ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai) so a Vietnamese-only TTS voice reads it naturally. Omit \"tts_text\" only when the line needs no respelling and no shortening.\n- Return ONLY a valid JSON array of objects with keys \"id\", \"text\", and \"tts_text\", matching the exact count ({}) and order.\n{}\nLines to rewrite:\n{}",
+        requests.len(),
+        brief_block(brief),
+        serde_json::to_string(&lines).unwrap()
+    )
+}
+
+fn parse_critic_output(content: &str, count: usize) -> Result<Vec<CriticFinding>, String> {
+    let cleaned = strip_code_fences(content);
+    let json_slice = match (cleaned.find('['), cleaned.rfind(']')) {
+        (Some(start), Some(end)) if start < end => &cleaned[start..=end],
+        _ => cleaned,
+    };
+    let parsed: Vec<CriticOutputLine> = serde_json::from_str(json_slice)
+        .map_err(|e| format!("Failed to parse critic JSON: {e}"))?;
+    let mut out = Vec::with_capacity(parsed.len());
+    for item in parsed {
+        if item.id < 1 || item.id > count {
+            return Err(format!(
+                "Out-of-range critic id {} in response (expected 1..={count})",
+                item.id
+            ));
+        }
+        out.push(CriticFinding {
+            id: item.id,
+            category: item.category,
+            evidence: item.evidence,
+            hint: item.hint,
+        });
+    }
+    Ok(out)
 }
 
 fn build_batch_prompt(
@@ -388,6 +505,43 @@ impl Translator for HttpTranslator {
         let raw = self.chat_text(
             cfg,
             "You shorten Vietnamese dub lines to fit speaking time. Output valid JSON array only.",
+            &prompt,
+        )?;
+        let drafts: Vec<SrtEntry> = requests.iter().map(|r| r.draft.clone()).collect();
+        parse_batch_output(&raw, &drafts)
+    }
+
+    fn critique_batch(
+        &self,
+        cfg: &AppConfig,
+        brief: Option<&str>,
+        requests: &[CriticRequest],
+    ) -> Result<Vec<CriticFinding>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prompt = build_critic_prompt(brief, requests);
+        let raw = self.chat_text(
+            cfg,
+            "You are a skeptical critic of Vietnamese dub lines. Output valid JSON array only.",
+            &prompt,
+        )?;
+        parse_critic_output(&raw, requests.len())
+    }
+
+    fn guided_retranslate_batch(
+        &self,
+        cfg: &AppConfig,
+        brief: Option<&str>,
+        requests: &[GuidedRetranslationRequest],
+    ) -> Result<Vec<SrtEntry>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prompt = build_guided_prompt(brief, requests);
+        let raw = self.chat_text(
+            cfg,
+            "You rewrite Vietnamese dub lines from one-line correction hints. Output valid JSON array only.",
             &prompt,
         )?;
         let drafts: Vec<SrtEntry> = requests.iter().map(|r| r.draft.clone()).collect();
@@ -1836,4 +1990,62 @@ pub fn fetch_ninerouter_models_with_retry(
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seams::{CriticKind, GuidedRetranslationRequest, UtteranceBudget};
+
+    fn draft(text: &str) -> SrtEntry {
+        SrtEntry {
+            index: 1,
+            start_ms: 0,
+            end_ms: 4000,
+            text: text.to_string(),
+            tts_text: None,
+        }
+    }
+
+    #[test]
+    fn critic_prompt_defaults_to_no_defect_and_demands_quoted_evidence() {
+        let requests = vec![CriticRequest {
+            source_text: "I use Docker today".to_string(),
+            draft: draft("Tôi dùng Docker hôm nay"),
+            budget: UtteranceBudget {
+                window_ms: 4000,
+                display_chars: 84,
+                spoken_syllables: 18,
+            },
+            flags: vec![CriticKind::Respelling],
+        }];
+        let prompt = build_critic_prompt(None, &requests);
+        assert!(prompt.contains("Default to no defect"), "{prompt}");
+        assert!(prompt.contains("verbatim substring"), "{prompt}");
+        assert!(prompt.contains("respelling"), "{prompt}");
+    }
+
+    #[test]
+    fn critic_output_parses_findings_and_rejects_out_of_range_ids() {
+        let raw = r#"[{"id":1,"category":"respelling","evidence":"Docker","hint":"Respell Docker as Đóc-cơ"}]"#;
+        let findings = parse_critic_output(raw, 1).expect("valid critic output");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence, "Docker");
+        let bad = r#"[{"id":2,"category":"respelling","evidence":"Docker","hint":"x"}]"#;
+        assert!(parse_critic_output(bad, 1).is_err());
+    }
+
+    #[test]
+    fn guided_prompt_carries_hint_and_must_keep_items() {
+        let requests = vec![GuidedRetranslationRequest {
+            source_text: "Use 42 samples, do not drop Docker".to_string(),
+            draft: draft("Dùng mẫu hôm nay"),
+            hint: "Restore the number 42".to_string(),
+            flags: vec![CriticKind::DroppedNeverDrop],
+        }];
+        let prompt = build_guided_prompt(None, &requests);
+        assert!(prompt.contains("Restore the number 42"), "{prompt}");
+        assert!(prompt.contains("\"must_keep\""), "{prompt}");
+        assert!(prompt.contains("42"), "{prompt}");
+    }
 }

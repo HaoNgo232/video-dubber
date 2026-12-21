@@ -40,6 +40,12 @@ Integration branch `feat/dubbing-brief-budget` at `eab6658` (2026-12-22) contain
 - The golden harness has no spoken-fit guardrail, because the harness has no TTS. Its verdict records `unavailable_no_tts_in_golden_harness`.
 - The budget soft-fail flag is outcome and log only so far.
 
+## Status update as of 2026-12-22 - ticket 06 implemented on its ticket branch
+
+- On 2026-12-22, ticket 06 (critic pass and measurement suite completion) was implemented on branch `ticket/06-critic-pass` at commit `6994322`, based on integration tip `eab6658`. Not merged into `feat/dubbing-brief-budget` as of 2026-12-22; a merger integrates it later. Source: [06: Critic pass and measurement suite completion](../../.scratch/dubbing-brief-budget/issues/06-critic-pass.md).
+- As of `6994322` on branch `ticket/06-critic-pass` (2026-12-22): the critic/adaptor pass audits only deterministically flagged utterances (over-budget, dropped never-drop items, terminology, respelling including unknown mixed-case English terms left raw), skeptical re-verification requires a flagged category plus quoted offending text, and guided retranslation is bounded to one hint round-trip per flagged item. Golden now runs arm C (brief + repair) with similarity and term-consistency soft signals (paired CIs, never gating alone) and a publishable A/B/C verdict that stays blocked without human MQM labels. Soft-fail cues are recorded in desktop measurement sidecars/aggregates and companion responses, and the companion path records spoken-fit samples. Human MQM labels still do not exist as of 2026-12-22, so no quality claim is published from soft signals.
+- Verification at `6994322` (2026-12-22): `cargo clippy --all-targets -- -D warnings` exit 0; `cargo test` green except the known `cubic_red_regression` flake (`transcribe_url_rejects_non_youtube_url` failed once under full-suite load, passed on single-test rerun); extension `npm run typecheck`, `npm test` (46 passed), and `npm run build` all exit 0.
+
 ## Update rule
 
 - When the delegated report-back arrived, this page was to receive a new dated entry naming the report date and, for any claim about code, the commit it was true at in the form used above. Until that report arrived, the ticket 01 outcome claim on this page remained TBD, as recorded on 2026-12-21.

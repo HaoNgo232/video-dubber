@@ -273,7 +273,9 @@ fn repair_touches_only_cues_beyond_margin_and_fixes_with_minimal_edit() {
 
     assert_eq!(translated[0].text, SHORT_VI);
     assert_eq!(translated[1].text, borderline_vi);
-    assert_eq!(translated[2].text, REPAIRED_VI);
+    // Repair condensation lands on Spoken Text only; Displayed stays full.
+    assert_eq!(translated[2].text, over_vi);
+    assert_eq!(translated[2].tts_text.as_deref(), Some(REPAIRED_VI));
     let requests = translator.repair_requests.lock().unwrap().clone();
     assert_eq!(requests, vec![(3, RepairStage::MinimalEdit)]);
     assert!(outcomes[2].repaired);
@@ -300,7 +302,8 @@ fn repair_rejects_candidate_that_drops_protected_number_then_rewrites() {
     let outcomes = repair_over_budget(&BudgetRepair { translator: &translator, cfg: &AppConfig::default(), brief: None, source: &source, budgets: &budgets, cancel_flag: &cancel }, &mut translated, &mut |_| {},
     );
 
-    assert_eq!(translated[0].text, REPAIRED_VI);
+    assert_eq!(translated[0].text, long_vi, "displayed keeps full wording");
+    assert_eq!(translated[0].tts_text.as_deref(), Some(REPAIRED_VI));
     let requests = translator.repair_requests.lock().unwrap().clone();
     assert_eq!(
         requests,
@@ -412,7 +415,10 @@ fn engine_passes_budgets_and_repairs_only_overflowing_cue() {
     assert_eq!(result.status, "translated", "error: {:?}", result.error);
 
     let out = parse_srt_file(&item.out_srt_path).unwrap();
-    assert_eq!(out[0].text, REPAIRED_VI);
+    // The .vi.srt holds Displayed Text: full wording, never the condensation.
+    // (Condensed Spoken Text is in-memory only; see repair requests below.)
+    let expected_display = LONG_VI.repeat(5);
+    assert_eq!(out[0].text, expected_display.trim());
     assert_eq!(out[1].text, SHORT_VI);
 
     let requests = translator.repair_requests.lock().unwrap().clone();
@@ -520,11 +526,111 @@ fn companion_shares_budget_and_repair_seam() {
     let val: serde_json::Value = serde_json::from_str(&resp.1).expect("json response");
     let cues = val["cues"].as_array().expect("cues array");
     assert_eq!(cues.len(), 2);
-    assert_eq!(cues[0]["translated_text"], REPAIRED_VI);
+    let expected_display = LONG_VI.repeat(5);
+    assert_eq!(cues[0]["translated_text"], expected_display.trim());
+    assert_eq!(cues[0]["tts_text"], REPAIRED_VI);
     assert_eq!(cues[1]["translated_text"], SHORT_VI);
 
     let requests = translator.repair_requests.lock().unwrap().clone();
     assert_eq!(requests, vec![(1, RepairStage::MinimalEdit)]);
+}
+
+struct DockerEchoTranslator;
+
+impl Translator for DockerEchoTranslator {
+    fn translate_batch(&self, _cfg: &AppConfig, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
+        Ok(cues.to_vec())
+    }
+
+    fn translate_batch_with_budgets(
+        &self,
+        _cfg: &AppConfig,
+        cues: &[SrtEntry],
+        _brief: Option<&str>,
+        _budgets: &[UtteranceBudget],
+    ) -> Result<Vec<SrtEntry>, String> {
+        // Model leaves the English term in the displayed text and gives no
+        // tts_text: derivation must respell from the brief table.
+        Ok(cues
+            .iter()
+            .map(|c| entry(c.index, c.start_ms, c.end_ms, "Tôi dùng Docker hôm nay"))
+            .collect())
+    }
+
+    fn generate_brief(
+        &self,
+        _cfg: &AppConfig,
+        _title: &str,
+        _opening_cues: &[SrtEntry],
+    ) -> Result<String, String> {
+        Ok("Style: neutral.\nTerminology:\n- Docker -> Docker | Đóc-cơ\nNever drop: negations, numbers, names.".to_string())
+    }
+}
+
+struct RecordingTts {
+    inputs: Mutex<Vec<String>>,
+}
+
+impl TtsEngine for RecordingTts {
+    fn synthesize(
+        &self,
+        _cfg: &AppConfig,
+        _model: &str,
+        text: &str,
+    ) -> Result<Vec<u8>, video_dubber::seams::HttpError> {
+        self.inputs.lock().unwrap().push(text.to_string());
+        Ok(vec![1, 2, 3])
+    }
+}
+
+#[test]
+fn companion_applies_same_spoken_derivation_before_synthesis() {
+    let translator: Arc<dyn Translator + Send + Sync> = Arc::new(DockerEchoTranslator);
+    let tts = Arc::new(RecordingTts {
+        inputs: Mutex::new(Vec::new()),
+    });
+    let tts_trait: Arc<dyn TtsEngine + Send + Sync> = tts.clone();
+    let downloader = Arc::new(companion_test_downloader());
+    let server = CompanionServer::bind_with_deps(
+        "127.0.0.1:0",
+        engine_cfg(),
+        translator,
+        tts_trait,
+        downloader,
+        Arc::new(video_dubber::seams::NoopTranscriber),
+    )
+    .expect("bind companion");
+    let host = format!("http://{}", server.addr());
+
+    let body = serde_json::json!({
+        "video_id": "vid-spoken-1",
+        "title": "Spoken Test",
+        "cues": [
+            {"id":"c1","start_ms":0,"end_ms":4000,"text":"I use Docker today"},
+            {"id":"c2","start_ms":5000,"end_ms":9000,"text":"Open the API",
+             "translated_text":"Mở API lên","tts_text":null}
+        ],
+        "synthesize": true
+    })
+    .to_string();
+    let resp = post_json(&host, "/api/dub-batch", &body);
+    server.shutdown();
+
+    let val: serde_json::Value = serde_json::from_str(&resp.1).expect("json response");
+    let cues = val["cues"].as_array().expect("cues array");
+    assert_eq!(cues[0]["translated_text"], "Tôi dùng Docker hôm nay");
+    assert_eq!(cues[0]["tts_text"], "Tôi dùng Đóc-cơ hôm nay");
+    assert_eq!(cues[1]["translated_text"], "Mở API lên");
+
+    let inputs = tts.inputs.lock().unwrap().clone();
+    assert_eq!(
+        inputs,
+        vec![
+            "Tôi dùng Đóc-cơ hôm nay".to_string(),
+            "Mở ây-pi-ai lên".to_string()
+        ],
+        "synthesis must voice derived spoken text, never raw English spelling"
+    );
 }
 
 fn companion_test_downloader() -> UnavailableDownloader {
@@ -702,6 +808,10 @@ fn http_translator_prompt_carries_budgets_to_model() {
     assert!(prompt.contains("Style: neutral."), "prompt: {prompt}");
     assert!(prompt.contains("\"spoken_syllables\":13"), "prompt: {prompt}");
     assert!(prompt.contains("\"display_chars\":50"), "prompt: {prompt}");
+    assert!(
+        prompt.contains("never cut meaning") && prompt.contains("soft reading-speed"),
+        "display budget must be framed as a soft signal: {prompt}"
+    );
 }
 
 #[test]
@@ -724,8 +834,11 @@ fn http_translator_without_budgets_keeps_legacy_prompt_shape() {
 #[test]
 fn http_repair_prompt_carries_must_keep_items_and_applies_result() {
     let server = CapturedServer::spawn(|_| {
-        "[{\"id\":1,\"text\":\"Số 42 không đổi.\",\"tts_text\":\"Số 42 không đổi.\"}]"
-            .to_string()
+        let draft = LONG_VI.repeat(2);
+        format!(
+            "[{{\"id\":1,\"text\":{},\"tts_text\":\"Số 42 không đổi.\"}}]",
+            serde_json::to_string(&draft).unwrap()
+        )
     });
     let translator = HttpTranslator::new().unwrap();
     let cfg = cfg_for(&server.base_url);
@@ -741,7 +854,10 @@ fn http_repair_prompt_carries_must_keep_items_and_applies_result() {
         .repair_batch(&cfg, Some("Never drop: negations, numbers, names."), &requests)
         .expect("repair");
 
-    assert_eq!(out[0].text, REPAIRED_VI);
+    // The repair contract: displayed text returns unchanged, the shortened
+    // wording comes back as Spoken Text (tts_text).
+    assert_eq!(out[0].text, LONG_VI.repeat(2));
+    assert_eq!(out[0].tts_text.as_deref(), Some(REPAIRED_VI));
     assert_eq!(out[0].start_ms, draft.start_ms);
     assert_eq!(out[0].index, draft.index);
 
@@ -753,6 +869,14 @@ fn http_repair_prompt_carries_must_keep_items_and_applies_result() {
     assert!(
         prompt.to_lowercase().contains("smallest edit"),
         "prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("exactly unchanged"),
+        "repair must keep displayed text unchanged: {prompt}"
+    );
+    assert!(
+        !prompt.contains("display_chars"),
+        "repair no longer shortens for the display soft signal: {prompt}"
     );
 
     let _: HashMap<String, String> = HashMap::new();

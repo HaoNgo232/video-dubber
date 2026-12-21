@@ -1,8 +1,9 @@
 use crate::adapters::{HybridTranscriber, YtDlpDownloader};
 use crate::engine::{
-    budgets_for_entries, count_syllables, make_translation_brief, repair_over_budget, BudgetRepair,
-    sanitize_tts_text, synthesize_tts_with_fallback, translate_batch_with_retry_and_budgets,
-    wav_duration_secs, BRIEF_OPENING_CUES, DEFAULT_SYLLABLES_PER_SEC,
+    budgets_for_entries, count_syllables, derive_spoken_text, make_translation_brief,
+    parse_brief_terminology, repair_over_budget, BudgetRepair, sanitize_tts_text,
+    synthesize_tts_with_fallback, translate_batch_with_retry_and_budgets, wav_duration_secs,
+    BRIEF_OPENING_CUES, DEFAULT_SYLLABLES_PER_SEC,
 };
 use crate::seams::{
     AppConfig, MediaAudioDownloader, NoopTranscriber, SyllableRateCache, Transcriber,
@@ -633,6 +634,12 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
     }
 
     let mut active_tts_model = state.cfg.tts_model.clone();
+    // Same derivation policy as the desktop path, applied again at synthesis
+    // so client-supplied spoken text cannot voice raw English spelling.
+    let brief_terms: Vec<crate::engine::BriefTerm> = brief
+        .as_deref()
+        .map(parse_brief_terminology)
+        .unwrap_or_default();
     let mut cues = Vec::with_capacity(translated_pairs.len());
     if !cancelled {
         for (input, (tr_text, tts_text)) in req.cues.into_iter().zip(translated_pairs) {
@@ -646,8 +653,8 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
             let mut cue_error = None;
 
             if req.synthesize {
-                let spoken_source = tts_text.as_deref().unwrap_or(&tr_text);
-                let clean_text = sanitize_tts_text(spoken_source);
+                let spoken_source = derive_spoken_text(&tr_text, tts_text.as_deref(), &brief_terms);
+                let clean_text = sanitize_tts_text(&spoken_source);
                 if !clean_text.is_empty() {
                     match synthesize_tts_with_fallback(
                         state.tts.as_ref(),

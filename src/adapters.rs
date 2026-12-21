@@ -64,7 +64,6 @@ struct RepairInputLine {
     #[serde(skip_serializing_if = "Option::is_none")]
     draft_tts_text: Option<String>,
     window_ms: u64,
-    display_chars: usize,
     spoken_syllables: usize,
     must_keep: Vec<String>,
 }
@@ -111,21 +110,21 @@ fn build_batch_prompt(
         && edge_voice.to_ascii_lowercase().starts_with("vi-vn");
 
     let budget_section = if budgets.is_some() {
-        "\nLength budgets: fit every line to its budget — its spoken Vietnamese text must be at most \"spoken_syllables\" syllables (what gets read aloud in \"window_ms\" milliseconds) and its displayed text at most \"display_chars\" characters. Keep every meaning: never drop negations, numbers, names, or anything the lesson hinges on; shorten by trimming filler words and tightening phrasing instead."
+        "\nLength budgets: \"display_chars\" is a soft reading-speed signal for the displayed text — never cut meaning to meet it; the displayed text must preserve every meaning in full. \"spoken_syllables\" is the speaking budget for the spoken text (what gets read aloud in \"window_ms\" milliseconds); keep the spoken wording the same as the displayed text except for respelling foreign terms — a later repair step shortens it only if it overflows. Never drop negations, numbers, names, or anything the lesson hinges on; tighten phrasing instead of dropping meaning."
     } else {
         ""
     };
 
     let base_prompt = if needs_vi_phonetic {
         format!(
-            "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing. Return ONLY a valid JSON array of objects matching the exact count ({}) and order, with keys:\n- \"id\": integer line id\n- \"text\": Vietnamese subtitle for display, keeping English technical terms, product names, and acronyms in their original English spelling (e.g. Claude, API, Docker, workflow)\n- \"tts_text\": (only when \"text\" contains English words, product names, or acronyms) the same Vietnamese sentence where those English words/acronyms are phonetically respelled into Vietnamese syllables with hyphens so a Vietnamese-only TTS voice reads them naturally (e.g. Claude -> Clo-đờ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai, AI -> ây-ai, Docker -> Đóc-cơ). Omit \"tts_text\" if there are no English terms.{}\n\n{}",
+            "Translate the following video subtitle lines into natural Vietnamese suitable for voiceover dubbing, preserving every meaning in full. Return ONLY a valid JSON array of objects matching the exact count ({}) and order, with keys:\n- \"id\": integer line id\n- \"text\": Vietnamese subtitle for display, keeping English technical terms, product names, and acronyms in their original English spelling (e.g. Claude, API, Docker, workflow)\n- \"tts_text\": (only when \"text\" contains English words, product names, or acronyms) the same Vietnamese sentence where those English words/acronyms are phonetically respelled into Vietnamese syllables with hyphens so a Vietnamese-only TTS voice reads them naturally (e.g. Claude -> Clo-đờ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai, AI -> ây-ai, Docker -> Đóc-cơ). Omit \"tts_text\" if there are no English terms.{}\n\n{}",
             cues.len(),
             budget_section,
             batch_input_json
         )
     } else {
         format!(
-            "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing (keep domain-specific and technical terms clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.{}\n\n{}",
+            "Translate the following video subtitle lines into natural Vietnamese suitable for voiceover dubbing, preserving every meaning in full (keep domain-specific and technical terms clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.{}\n\n{}",
             cues.len(),
             budget_section,
             batch_input_json
@@ -375,13 +374,12 @@ impl Translator for HttpTranslator {
                     .clone()
                     .filter(|s| !s.trim().is_empty()),
                 window_ms: req.budget.window_ms,
-                display_chars: req.budget.display_chars,
                 spoken_syllables: req.budget.spoken_syllables,
                 must_keep: protected_tokens(&req.source_text, &req.draft),
             })
             .collect();
         let prompt = format!(
-            "These Vietnamese dub lines are too long to speak inside their time window. Shorten each one so its spoken Vietnamese text fits its \"spoken_syllables\" budget (and its displayed text fits \"display_chars\").\nRules:\n- {}\n- Never drop meaning: keep every item listed in \"must_keep\" (negations, numbers, names) and anything the lesson hinges on.\n- Keep English technical terms in the displayed \"text\" with their original spelling; when a line has \"draft_tts_text\", return \"tts_text\" in the same phonetic respelling style.\n- Return ONLY a valid JSON array of objects with keys \"id\" and \"text\" (plus \"tts_text\" only when needed), matching the exact count ({}) and order.\n{}\nLines to repair:\n{}",
+            "These Vietnamese dub lines are too long to speak inside their time window. Shorten only the spoken text of each line so it fits its \"spoken_syllables\" budget.\nRules:\n- {}\n- The displayed \"text\" is canonical: return it exactly unchanged. Put the shortened wording only in \"tts_text\", with foreign terms phonetically respelled as in \"draft_tts_text\" when present.\n- Never drop meaning in the spoken text: keep every item listed in \"must_keep\" (negations, numbers, names) and anything the lesson hinges on.\n- Return ONLY a valid JSON array of objects with keys \"id\", \"text\" (unchanged), and \"tts_text\" (the shortened spoken text), matching the exact count ({}) and order.\n{}\nLines to repair:\n{}",
             stage_instruction,
             requests.len(),
             brief_block,

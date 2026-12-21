@@ -69,8 +69,104 @@ impl HttpTranslator {
     }
 }
 
+impl HttpTranslator {
+    fn chat_text(&self, cfg: &AppConfig, system: &str, user: &str) -> Result<String, String> {
+        let url = format!(
+            "{}/v1/chat/completions",
+            cfg.ninerouter_url.trim_end_matches('/')
+        );
+        let send = |disable_reasoning: bool| -> Result<reqwest::blocking::Response, String> {
+            let mut body = json!({
+                "model": cfg.chat_model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user}
+                ],
+                "temperature": 0.2,
+                "stream": false
+            });
+            if disable_reasoning {
+                body["reasoning_effort"] = json!("none");
+            }
+            let mut req = self.client.post(&url).json(&body);
+            if !cfg.ninerouter_key.trim().is_empty() {
+                req = req.bearer_auth(cfg.ninerouter_key.trim());
+            }
+            req.send()
+                .map_err(|e| format!("LLM chat request failed: {}", e))
+        };
+
+        let mut resp = send(true)?;
+        if resp.status().as_u16() == 400 {
+            let err_txt = resp.text().unwrap_or_default();
+            let retry_resp = send(false)?;
+            if retry_resp.status().is_success() {
+                resp = retry_resp;
+            } else {
+                let status = retry_resp.status();
+                let retry_err = retry_resp.text().unwrap_or_default();
+                return Err(format!(
+                    "LLM chat HTTP {}: {} (initial 400: {})",
+                    status, retry_err, err_txt
+                ));
+            }
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().unwrap_or_default();
+            return Err(format!("LLM chat HTTP {}: {}", status, err_txt));
+        }
+        let resp_json: serde_json::Value = resp
+            .json()
+            .map_err(|e| format!("Invalid chat JSON response: {}", e))?;
+        resp_json["choices"][0]["message"]["content"]
+            .as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| "Missing choices[0].message.content in chat response".to_string())
+    }
+}
+
 impl Translator for HttpTranslator {
     fn translate_batch(&self, cfg: &AppConfig, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
+        self.translate_batch_with_brief(cfg, cues, None)
+    }
+
+    fn generate_brief(
+        &self,
+        cfg: &AppConfig,
+        title: &str,
+        opening_cues: &[SrtEntry],
+    ) -> Result<String, String> {
+        if title.trim().is_empty() && opening_cues.is_empty() {
+            return Err("Translation Brief needs a title or opening cues".to_string());
+        }
+        let mut opening = String::new();
+        for (i, cue) in opening_cues.iter().enumerate() {
+            let _ = writeln!(opening, "{}. {}", i + 1, cue.text.trim());
+        }
+        let prompt = format!(
+            "Write a Translation Brief for dubbing this video into natural Vietnamese voice-over.\nTitle: {}\nOpening subtitle lines (English):\n{}\nReturn ONLY the brief as plain text with exactly these sections:\nStyle: register, tone, and audience in one or two sentences.\nTerminology: one line per recurring English term or name, formatted as \"English term -> displayed form | spoken respelling\" where the displayed form keeps the term readable on screen and the spoken respelling is how a Vietnamese-only TTS voice should pronounce it (hyphenated Vietnamese syllables). Only include terms that actually appear in the title or opening lines.\nNever drop: the meanings that must survive in every line (negations, numbers, names, and anything the lesson hinges on), as a short comma-separated list.",
+            title.trim(),
+            opening.trim_end()
+        );
+        let raw = self.chat_text(
+            cfg,
+            "You write short translation briefs for a Vietnamese dubbing translator. Output the brief only.",
+            &prompt,
+        )?;
+        let brief = strip_code_fences(&raw).trim().to_string();
+        if brief.is_empty() {
+            return Err("LLM returned an empty Translation Brief".to_string());
+        }
+        Ok(brief)
+    }
+
+    fn translate_batch_with_brief(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+        brief: Option<&str>,
+    ) -> Result<Vec<SrtEntry>, String> {
         let url = format!(
             "{}/v1/chat/completions",
             cfg.ninerouter_url.trim_end_matches('/')
@@ -91,7 +187,7 @@ impl Translator for HttpTranslator {
         let needs_vi_phonetic = AppConfig::tts_mode(&cfg.tts_model) == TtsProviderMode::EdgeTts
             && edge_voice.to_ascii_lowercase().starts_with("vi-vn");
 
-        let prompt = if needs_vi_phonetic {
+        let base_prompt = if needs_vi_phonetic {
             format!(
                 "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing. Return ONLY a valid JSON array of objects matching the exact count ({}) and order, with keys:\n- \"id\": integer line id\n- \"text\": Vietnamese subtitle for display, keeping English technical terms, product names, and acronyms in their original English spelling (e.g. Claude, API, Docker, workflow)\n- \"tts_text\": (only when \"text\" contains English words, product names, or acronyms) the same Vietnamese sentence where those English words/acronyms are phonetically respelled into Vietnamese syllables with hyphens so a Vietnamese-only TTS voice reads them naturally (e.g. Claude -> Clo-đờ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai, AI -> ây-ai, Docker -> Đóc-cơ). Omit \"tts_text\" if there are no English terms.\n\n{}",
                 cues.len(),
@@ -103,6 +199,15 @@ impl Translator for HttpTranslator {
                 cues.len(),
                 serde_json::to_string(&batch_input).unwrap()
             )
+        };
+
+        let prompt = match brief {
+            Some(b) if !b.trim().is_empty() => format!(
+                "TRANSLATION BRIEF (apply to every line below):\n{}\n\n{}",
+                b.trim(),
+                base_prompt
+            ),
+            _ => base_prompt,
         };
 
         let send_chat = |disable_reasoning: bool| -> Result<reqwest::blocking::Response, String> {

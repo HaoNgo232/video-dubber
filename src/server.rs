@@ -1,5 +1,8 @@
 use crate::adapters::{HybridTranscriber, YtDlpDownloader};
-use crate::engine::{sanitize_tts_text, synthesize_tts_with_fallback, translate_batch_with_retry};
+use crate::engine::{
+    make_translation_brief, sanitize_tts_text, synthesize_tts_with_fallback,
+    translate_batch_with_retry, BRIEF_OPENING_CUES,
+};
 use crate::seams::{
     AppConfig, MediaAudioDownloader, NoopTranscriber, Transcriber, Translator, TtsEngine,
     TtsProviderMode,
@@ -73,6 +76,8 @@ pub struct DubBatchCueInput {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DubBatchRequest {
     pub video_id: String,
+    #[serde(default)]
+    pub title: String,
     #[serde(default)]
     pub request_id: Option<String>,
     #[serde(default = "default_target_lang")]
@@ -540,6 +545,22 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
         })
         .collect();
 
+    let brief = if to_translate.is_empty() {
+        None
+    } else {
+        let opening: Vec<SrtEntry> = to_translate
+            .iter()
+            .take(BRIEF_OPENING_CUES)
+            .map(|(_, e)| e.clone())
+            .collect();
+        make_translation_brief(
+            state.translator.as_ref(),
+            &state.cfg,
+            &req.title,
+            &opening,
+        )
+    };
+
     let mut cancelled = false;
     for chunk in to_translate.chunks(30) {
         if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
@@ -551,6 +572,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
             state.translator.as_ref(),
             &state.cfg,
             &entries,
+            brief.as_deref(),
             200,
             &cancel_flag,
         ) {

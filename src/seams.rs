@@ -278,6 +278,24 @@ pub trait Translator: Sync {
         cfg: &AppConfig,
         cues: &[SrtEntry],
     ) -> Result<Vec<SrtEntry>, String>;
+
+    fn translate_batch_with_brief(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+        _brief: Option<&str>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.translate_batch(cfg, cues)
+    }
+
+    fn generate_brief(
+        &self,
+        _cfg: &AppConfig,
+        _title: &str,
+        _opening_cues: &[SrtEntry],
+    ) -> Result<String, String> {
+        Err("Translation Brief generation is not supported by this translator".to_string())
+    }
 }
 
 /// Seam 2: Speech synthesis provider.

@@ -403,6 +403,13 @@ impl<'a> DubEngine<'a> {
             Err(err) => return Err(("error".to_string(), 0, err)),
         };
 
+        let brief = make_translation_brief(
+            self.translator,
+            cfg,
+            &lesson.rel_title,
+            &src_entries,
+        );
+
         let mut translated = Vec::with_capacity(src_entries.len());
         let batch_size = 30;
         for (batch_idx, chunk) in src_entries.chunks(batch_size).enumerate() {
@@ -417,6 +424,7 @@ impl<'a> DubEngine<'a> {
                 self.translator,
                 cfg,
                 chunk,
+                brief.as_deref(),
                 self.retry_delay_ms,
                 cancel_flag,
             ) {
@@ -750,10 +758,29 @@ pub fn synthesize_tts_with_fallback(
     Err(last_err)
 }
 
+pub const BRIEF_OPENING_CUES: usize = 60;
+
+pub fn make_translation_brief(
+    translator: &dyn Translator,
+    cfg: &AppConfig,
+    title: &str,
+    entries: &[SrtEntry],
+) -> Option<String> {
+    if entries.is_empty() && title.trim().is_empty() {
+        return None;
+    }
+    let opening = &entries[..entries.len().min(BRIEF_OPENING_CUES)];
+    match translator.generate_brief(cfg, title, opening) {
+        Ok(b) if !b.trim().is_empty() => Some(b.trim().to_string()),
+        _ => None,
+    }
+}
+
 pub fn translate_batch_with_retry(
     translator: &dyn Translator,
     cfg: &AppConfig,
     chunk: &[SrtEntry],
+    brief: Option<&str>,
     retry_delay_ms: u64,
     cancel_flag: &AtomicBool,
 ) -> Result<Vec<SrtEntry>, (String, String)> {
@@ -768,7 +795,7 @@ pub fn translate_batch_with_retry(
         {
             return Err(("cancelled".to_string(), "Đã dừng theo yêu cầu".to_string()));
         }
-        match translator.translate_batch(cfg, chunk) {
+        match translator.translate_batch_with_brief(cfg, chunk, brief) {
             Ok(out) if out.len() == chunk.len() => return Ok(out),
             Ok(out) => {
                 last_err = format!(

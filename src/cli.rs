@@ -1,5 +1,8 @@
 use crate::adapters::scan_course;
 use crate::engine::DubEngine;
+use crate::measurement::{
+    aggregate_lessons, measure_lesson_files, AggregateMeasurement, LessonMeasurement,
+};
 use crate::seams::{AppConfig, CourseEvent, LessonItem, LessonResult, LessonStage};
 use clap::Parser;
 use serde::Serialize;
@@ -85,6 +88,12 @@ pub struct CliArgs {
     /// Start silently in the system tray without showing the main window
     #[arg(long)]
     pub tray: bool,
+
+    /// Measure existing .vi.srt artifacts offline (no model calls) and print
+    /// a JSON report: per-Lesson display/spoken checks plus an aggregate.
+    /// Use together with --cli.
+    #[arg(long)]
+    pub measure: bool,
 }
 
 pub fn apply_cli_overrides(cfg: &mut AppConfig, args: &CliArgs) {
@@ -127,6 +136,29 @@ pub fn apply_cli_overrides(cfg: &mut AppConfig, args: &CliArgs) {
 }
 
 #[derive(Serialize)]
+pub struct MeasureSummary {
+    pub lessons: Vec<LessonMeasurement>,
+    pub aggregate: AggregateMeasurement,
+}
+
+/// Offline measurement over already-emitted artifacts. Lessons without a
+/// parseable `.vi.srt` are skipped; spoken fit comes from each Lesson's
+/// recorded sidecar when present.
+pub fn measure_lessons(lessons: &[LessonItem]) -> MeasureSummary {
+    let measured: Vec<LessonMeasurement> = lessons
+        .iter()
+        .filter_map(|lesson| {
+            measure_lesson_files(&lesson.rel_title, &lesson.srt_path, &lesson.out_srt_path).ok()
+        })
+        .collect();
+    let aggregate = aggregate_lessons(&measured);
+    MeasureSummary {
+        lessons: measured,
+        aggregate,
+    }
+}
+
+#[derive(Serialize)]
 pub struct CliSummary {
     pub total: usize,
     pub succeeded: usize,
@@ -146,6 +178,16 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
     if let Some(pat) = &args.filter {
         let pat_low = pat.to_lowercase();
         lessons.retain(|l| l.rel_title.to_lowercase().contains(&pat_low));
+    }
+
+    if args.measure {
+        let summary = measure_lessons(&lessons);
+        if summary.lessons.is_empty() {
+            eprintln!("No measurable lessons (no .vi.srt artifacts) in {}", cfg.output_dir);
+            return 1;
+        }
+        println!("{}", serde_json::to_string(&summary).unwrap());
+        return 0;
     }
 
     let total = args

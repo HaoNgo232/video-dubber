@@ -1,11 +1,12 @@
 use crate::adapters::{HybridTranscriber, YtDlpDownloader};
 use crate::engine::{
-    make_translation_brief, sanitize_tts_text, synthesize_tts_with_fallback,
-    translate_batch_with_retry, BRIEF_OPENING_CUES,
+    budgets_for_entries, count_syllables, make_translation_brief, repair_over_budget, BudgetRepair,
+    sanitize_tts_text, synthesize_tts_with_fallback, translate_batch_with_retry_and_budgets,
+    wav_duration_secs, BRIEF_OPENING_CUES, DEFAULT_SYLLABLES_PER_SEC,
 };
 use crate::seams::{
-    AppConfig, MediaAudioDownloader, NoopTranscriber, Transcriber, Translator, TtsEngine,
-    TtsProviderMode,
+    AppConfig, MediaAudioDownloader, NoopTranscriber, SyllableRateCache, Transcriber,
+    Translator, TtsEngine, TtsProviderMode,
 };
 use crate::srt::SrtEntry;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -175,6 +176,7 @@ struct ServerState {
     transcriber_available: bool,
     shutdown: Arc<AtomicBool>,
     active_requests: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
+    syllable_rates: SyllableRateCache,
 }
 
 pub struct CompanionServer {
@@ -227,6 +229,7 @@ impl CompanionServer {
             transcriber_available,
             shutdown: shutdown.clone(),
             active_requests: Mutex::new(HashMap::new()),
+            syllable_rates: SyllableRateCache::new(),
         });
 
         let accept_thread = std::thread::spawn(move || {
@@ -568,15 +571,41 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
             break;
         }
         let entries: Vec<SrtEntry> = chunk.iter().map(|(_, e)| e.clone()).collect();
-        match translate_batch_with_retry(
+        let syllables_per_sec = state
+            .syllable_rates
+            .rate_for(&state.cfg.tts_model, DEFAULT_SYLLABLES_PER_SEC);
+        let budgets = budgets_for_entries(&entries, syllables_per_sec);
+        match translate_batch_with_retry_and_budgets(
             state.translator.as_ref(),
             &state.cfg,
             &entries,
             brief.as_deref(),
+            &budgets,
             200,
             &cancel_flag,
         ) {
-            Ok(out) => {
+            Ok(mut out) => {
+                let repair_ctx = BudgetRepair {
+                    translator: state.translator.as_ref(),
+                    cfg: &state.cfg,
+                    brief: brief.as_deref(),
+                    source: &entries,
+                    budgets: &budgets,
+                    cancel_flag: &cancel_flag,
+                };
+                repair_over_budget(
+                    &repair_ctx,
+                    &mut out,
+                    &mut |msg| {
+                        log_companion_event(
+                            "INFO",
+                            "/api/dub-batch",
+                            200,
+                            started.elapsed().as_millis(),
+                            msg,
+                        )
+                    },
+                );
                 for ((idx, _), tr) in chunk.iter().zip(out) {
                     translated_pairs[*idx] = (Some(tr.text), tr.tts_text);
                 }
@@ -630,6 +659,13 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                         &mut |_| {},
                     ) {
                         Ok(bytes) => {
+                            if let Some(secs) = wav_duration_secs(&bytes) {
+                                state.syllable_rates.record(
+                                    &state.cfg.tts_model,
+                                    count_syllables(&clean_text) as f64,
+                                    secs,
+                                );
+                            }
                             audio_mime = Some(detect_audio_mime(&bytes).to_string());
                             audio_base64 = Some(encode_base64(&bytes));
                         }

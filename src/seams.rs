@@ -1,9 +1,10 @@
 use crate::srt::SrtEntry;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -67,6 +68,82 @@ pub const DEFAULT_COMPANION_PORT: u16 = 17890;
 
 fn default_companion_port() -> u16 {
     DEFAULT_COMPANION_PORT
+}
+
+/// Vietnamese adult displayed-subtitle reading speed (characters per second).
+pub const DISPLAY_CHARS_PER_SEC: f64 = 17.0;
+pub const DISPLAY_MAX_LINE_CHARS: usize = 42;
+pub const DISPLAY_MAX_LINES: usize = 2;
+
+/// Time and text budgets one translated Utterance must fit before synthesis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtteranceBudget {
+    pub window_ms: u64,
+    pub display_chars: usize,
+    pub spoken_syllables: usize,
+}
+
+impl UtteranceBudget {
+    pub fn for_window(window_ms: u64, syllables_per_sec: f64) -> Self {
+        let secs = window_ms as f64 / 1000.0;
+        let display_cap = (DISPLAY_MAX_LINE_CHARS * DISPLAY_MAX_LINES) as f64;
+        let display_chars = ((secs * DISPLAY_CHARS_PER_SEC).floor() as usize).min(display_cap as usize);
+        let spoken_syllables = ((secs * syllables_per_sec).floor() as usize).max(1);
+        Self {
+            window_ms,
+            display_chars,
+            spoken_syllables,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairStage {
+    MinimalEdit,
+    Rewrite,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepairRequest {
+    pub source_text: String,
+    pub draft: SrtEntry,
+    pub budget: UtteranceBudget,
+    pub stage: RepairStage,
+}
+
+/// Measured speak rates (syllables/sec) per TTS voice, calibrated from this
+/// app's own synthesized utterances and reused for later budget checks.
+#[derive(Debug, Default)]
+pub struct SyllableRateCache {
+    totals: Mutex<HashMap<String, (f64, f64)>>,
+}
+
+impl SyllableRateCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, model: &str, syllables: f64, seconds: f64) {
+        if syllables <= 0.0 || seconds < 0.2 {
+            return;
+        }
+        let mut totals = self.totals.lock().unwrap();
+        let entry = totals.entry(model.to_string()).or_insert((0.0, 0.0));
+        entry.0 += syllables;
+        entry.1 += seconds;
+    }
+
+    pub fn rate_for(&self, model: &str, fallback: f64) -> f64 {
+        self.measured_rate(model).unwrap_or(fallback)
+    }
+
+    pub fn measured_rate(&self, model: &str) -> Option<f64> {
+        let totals = self.totals.lock().unwrap();
+        match totals.get(model) {
+            Some((syllables, seconds)) if *seconds > 0.0 => Some(syllables / seconds),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +372,25 @@ pub trait Translator: Sync {
         _opening_cues: &[SrtEntry],
     ) -> Result<String, String> {
         Err("Translation Brief generation is not supported by this translator".to_string())
+    }
+
+    fn translate_batch_with_budgets(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+        brief: Option<&str>,
+        _budgets: &[UtteranceBudget],
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.translate_batch_with_brief(cfg, cues, brief)
+    }
+
+    fn repair_batch(
+        &self,
+        _cfg: &AppConfig,
+        _brief: Option<&str>,
+        _requests: &[RepairRequest],
+    ) -> Result<Vec<SrtEntry>, String> {
+        Err("budget repair is not supported by this translator".to_string())
     }
 }
 

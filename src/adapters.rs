@@ -1,6 +1,8 @@
+use crate::engine::protected_tokens;
 use crate::seams::{
     AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, MediaAudioDownloader,
-    Transcriber, Translator, TtsEngine, TtsProviderMode,
+    RepairRequest, RepairStage, Transcriber, Translator, TtsEngine, TtsProviderMode,
+    UtteranceBudget,
 };
 use crate::srt::{is_valid_audio_artifact, is_valid_srt_artifact, parse_srt_str, SrtEntry};
 use reqwest::blocking::Client;
@@ -43,6 +45,151 @@ struct BatchOutputLine {
     text: String,
     #[serde(default)]
     tts_text: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct BudgetBatchInputLine {
+    id: usize,
+    text: String,
+    window_ms: u64,
+    display_chars: usize,
+    spoken_syllables: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct RepairInputLine {
+    id: usize,
+    source: String,
+    draft_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_tts_text: Option<String>,
+    window_ms: u64,
+    display_chars: usize,
+    spoken_syllables: usize,
+    must_keep: Vec<String>,
+}
+
+fn build_batch_prompt(
+    cfg: &AppConfig,
+    cues: &[SrtEntry],
+    brief: Option<&str>,
+    budgets: Option<&[UtteranceBudget]>,
+) -> String {
+    let batch_input_json = match budgets {
+        Some(budgets) if budgets.len() == cues.len() => {
+            let lines: Vec<BudgetBatchInputLine> = cues
+                .iter()
+                .enumerate()
+                .map(|(i, e)| BudgetBatchInputLine {
+                    id: i + 1,
+                    text: e.text.clone(),
+                    window_ms: budgets[i].window_ms,
+                    display_chars: budgets[i].display_chars,
+                    spoken_syllables: budgets[i].spoken_syllables,
+                })
+                .collect();
+            serde_json::to_string(&lines).unwrap()
+        }
+        _ => {
+            let lines: Vec<BatchInputLine> = cues
+                .iter()
+                .enumerate()
+                .map(|(i, e)| BatchInputLine {
+                    id: i + 1,
+                    text: e.text.clone(),
+                })
+                .collect();
+            serde_json::to_string(&lines).unwrap()
+        }
+    };
+
+    let edge_voice = cfg
+        .tts_model
+        .strip_prefix("edge-tts/")
+        .unwrap_or("vi-VN-NamMinhNeural");
+    let needs_vi_phonetic = AppConfig::tts_mode(&cfg.tts_model) == TtsProviderMode::EdgeTts
+        && edge_voice.to_ascii_lowercase().starts_with("vi-vn");
+
+    let budget_section = if budgets.is_some() {
+        "\nLength budgets: fit every line to its budget — its spoken Vietnamese text must be at most \"spoken_syllables\" syllables (what gets read aloud in \"window_ms\" milliseconds) and its displayed text at most \"display_chars\" characters. Keep every meaning: never drop negations, numbers, names, or anything the lesson hinges on; shorten by trimming filler words and tightening phrasing instead."
+    } else {
+        ""
+    };
+
+    let base_prompt = if needs_vi_phonetic {
+        format!(
+            "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing. Return ONLY a valid JSON array of objects matching the exact count ({}) and order, with keys:\n- \"id\": integer line id\n- \"text\": Vietnamese subtitle for display, keeping English technical terms, product names, and acronyms in their original English spelling (e.g. Claude, API, Docker, workflow)\n- \"tts_text\": (only when \"text\" contains English words, product names, or acronyms) the same Vietnamese sentence where those English words/acronyms are phonetically respelled into Vietnamese syllables with hyphens so a Vietnamese-only TTS voice reads them naturally (e.g. Claude -> Clo-đờ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai, AI -> ây-ai, Docker -> Đóc-cơ). Omit \"tts_text\" if there are no English terms.{}\n\n{}",
+            cues.len(),
+            budget_section,
+            batch_input_json
+        )
+    } else {
+        format!(
+            "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing (keep domain-specific and technical terms clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.{}\n\n{}",
+            cues.len(),
+            budget_section,
+            batch_input_json
+        )
+    };
+
+    match brief {
+        Some(b) if !b.trim().is_empty() => format!(
+            "TRANSLATION BRIEF (apply to every line below):\n{}\n\n{}",
+            b.trim(),
+            base_prompt
+        ),
+        _ => base_prompt,
+    }
+}
+
+fn parse_batch_output(content: &str, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
+    let cleaned = strip_code_fences(content);
+    let json_slice = match (cleaned.find('['), cleaned.rfind(']')) {
+        (Some(start), Some(end)) if start < end => &cleaned[start..=end],
+        _ => cleaned,
+    };
+    let parsed: Vec<BatchOutputLine> = serde_json::from_str(json_slice).map_err(|e| {
+        let mut end = cleaned.len().min(200);
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!(
+            "Failed to parse translated JSON: {} | raw: {}",
+            e,
+            &cleaned[..end]
+        )
+    })?;
+
+    let mut seen = vec![false; cues.len()];
+    let mut out = cues.to_vec();
+    for item in parsed {
+        if item.id < 1 || item.id > cues.len() {
+            return Err(format!(
+                "Out-of-range cue id {} in translation response (expected 1..={})",
+                item.id,
+                cues.len()
+            ));
+        }
+        if seen[item.id - 1] {
+            return Err(format!(
+                "Duplicate cue id {} in translation response",
+                item.id
+            ));
+        }
+        seen[item.id - 1] = true;
+        out[item.id - 1].text = item.text;
+        out[item.id - 1].tts_text = item
+            .tts_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if let Some(missing_idx) = seen.iter().position(|&s| !s) {
+        return Err(format!(
+            "Missing cue id {} in translation response",
+            missing_idx + 1
+        ));
+    }
+    Ok(out)
 }
 
 fn strip_code_fences(s: &str) -> &str {
@@ -167,147 +314,88 @@ impl Translator for HttpTranslator {
         cues: &[SrtEntry],
         brief: Option<&str>,
     ) -> Result<Vec<SrtEntry>, String> {
-        let url = format!(
-            "{}/v1/chat/completions",
-            cfg.ninerouter_url.trim_end_matches('/')
-        );
-        let batch_input: Vec<BatchInputLine> = cues
+        let prompt = build_batch_prompt(cfg, cues, brief, None);
+        let raw = self.chat_text(
+            cfg,
+            "You are a professional Vietnamese subtitle translator. Output valid JSON array only.",
+            &prompt,
+        )?;
+        parse_batch_output(&raw, cues)
+    }
+
+    fn translate_batch_with_budgets(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+        brief: Option<&str>,
+        budgets: &[UtteranceBudget],
+    ) -> Result<Vec<SrtEntry>, String> {
+        let prompt = build_batch_prompt(cfg, cues, brief, Some(budgets));
+        let raw = self.chat_text(
+            cfg,
+            "You are a professional Vietnamese subtitle translator. Output valid JSON array only.",
+            &prompt,
+        )?;
+        parse_batch_output(&raw, cues)
+    }
+
+    fn repair_batch(
+        &self,
+        cfg: &AppConfig,
+        brief: Option<&str>,
+        requests: &[RepairRequest],
+    ) -> Result<Vec<SrtEntry>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stage_instruction = match requests[0].stage {
+            RepairStage::MinimalEdit => {
+                "Make the smallest edit that fits the budget: delete filler words and tighten phrasing, keeping the draft's sentence structure and wording as much as possible."
+            }
+            RepairStage::Rewrite => {
+                "You may rephrase the Vietnamese sentence from the source meaning, as long as every must_keep item survives and the line fits its budget."
+            }
+        };
+        let brief_block = match brief {
+            Some(b) if !b.trim().is_empty() => {
+                format!("\nTRANSLATION BRIEF (apply to every line below):\n{}\n", b.trim())
+            }
+            _ => String::new(),
+        };
+        let lines: Vec<RepairInputLine> = requests
             .iter()
             .enumerate()
-            .map(|(i, e)| BatchInputLine {
+            .map(|(i, req)| RepairInputLine {
                 id: i + 1,
-                text: e.text.clone(),
+                source: req.source_text.clone(),
+                draft_text: req.draft.text.clone(),
+                draft_tts_text: req
+                    .draft
+                    .tts_text
+                    .clone()
+                    .filter(|s| !s.trim().is_empty()),
+                window_ms: req.budget.window_ms,
+                display_chars: req.budget.display_chars,
+                spoken_syllables: req.budget.spoken_syllables,
+                must_keep: protected_tokens(&req.source_text, &req.draft),
             })
             .collect();
-
-        let edge_voice = cfg
-            .tts_model
-            .strip_prefix("edge-tts/")
-            .unwrap_or("vi-VN-NamMinhNeural");
-        let needs_vi_phonetic = AppConfig::tts_mode(&cfg.tts_model) == TtsProviderMode::EdgeTts
-            && edge_voice.to_ascii_lowercase().starts_with("vi-vn");
-
-        let base_prompt = if needs_vi_phonetic {
-            format!(
-                "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing. Return ONLY a valid JSON array of objects matching the exact count ({}) and order, with keys:\n- \"id\": integer line id\n- \"text\": Vietnamese subtitle for display, keeping English technical terms, product names, and acronyms in their original English spelling (e.g. Claude, API, Docker, workflow)\n- \"tts_text\": (only when \"text\" contains English words, product names, or acronyms) the same Vietnamese sentence where those English words/acronyms are phonetically respelled into Vietnamese syllables with hyphens so a Vietnamese-only TTS voice reads them naturally (e.g. Claude -> Clo-đờ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai, AI -> ây-ai, Docker -> Đóc-cơ). Omit \"tts_text\" if there are no English terms.\n\n{}",
-                cues.len(),
-                serde_json::to_string(&batch_input).unwrap()
-            )
-        } else {
-            format!(
-                "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing (keep domain-specific and technical terms clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.\n\n{}",
-                cues.len(),
-                serde_json::to_string(&batch_input).unwrap()
-            )
-        };
-
-        let prompt = match brief {
-            Some(b) if !b.trim().is_empty() => format!(
-                "TRANSLATION BRIEF (apply to every line below):\n{}\n\n{}",
-                b.trim(),
-                base_prompt
-            ),
-            _ => base_prompt,
-        };
-
-        let send_chat = |disable_reasoning: bool| -> Result<reqwest::blocking::Response, String> {
-            let mut body = json!({
-                "model": cfg.chat_model,
-                "messages": [
-                    {"role": "system", "content": "You are a professional Vietnamese subtitle translator. Output valid JSON array only."},
-                    {"role": "user", "content": prompt}
-                ],
-                "temperature": 0.2,
-                "stream": false
-            });
-            if disable_reasoning {
-                body["reasoning_effort"] = json!("none");
-            }
-            let mut req = self.client.post(&url).json(&body);
-            if !cfg.ninerouter_key.trim().is_empty() {
-                req = req.bearer_auth(cfg.ninerouter_key.trim());
-            }
-            req.send()
-                .map_err(|e| format!("LLM chat request failed: {}", e))
-        };
-
-        let mut resp = send_chat(true)?;
-        if resp.status().as_u16() == 400 {
-            // Some models/providers reject reasoning_effort="none" (e.g. thinkingCanDisable=false)
-            let err_txt = resp.text().unwrap_or_default();
-            let retry_resp = send_chat(false)?;
-            if retry_resp.status().is_success() {
-                resp = retry_resp;
-            } else {
-                let status = retry_resp.status();
-                let retry_err = retry_resp.text().unwrap_or_default();
-                return Err(format!(
-                    "LLM chat HTTP {}: {} (initial 400: {})",
-                    status, retry_err, err_txt
-                ));
-            }
-        }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_txt = resp.text().unwrap_or_default();
-            return Err(format!("LLM chat HTTP {}: {}", status, err_txt));
-        }
-
-        let resp_json: serde_json::Value = resp
-            .json()
-            .map_err(|e| format!("Invalid chat JSON response: {}", e))?;
-        let content = resp_json["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| "Missing choices[0].message.content in chat response".to_string())?;
-
-        let cleaned = strip_code_fences(content);
-        let json_slice = match (cleaned.find('['), cleaned.rfind(']')) {
-            (Some(start), Some(end)) if start < end => &cleaned[start..=end],
-            _ => cleaned,
-        };
-        let parsed: Vec<BatchOutputLine> = serde_json::from_str(json_slice).map_err(|e| {
-            let mut end = cleaned.len().min(200);
-            while !cleaned.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!(
-                "Failed to parse translated JSON: {} | raw: {}",
-                e,
-                &cleaned[..end]
-            )
-        })?;
-
-        let mut seen = vec![false; cues.len()];
-        let mut out = cues.to_vec();
-        for item in parsed {
-            if item.id < 1 || item.id > cues.len() {
-                return Err(format!(
-                    "Out-of-range cue id {} in translation response (expected 1..={})",
-                    item.id,
-                    cues.len()
-                ));
-            }
-            if seen[item.id - 1] {
-                return Err(format!(
-                    "Duplicate cue id {} in translation response",
-                    item.id
-                ));
-            }
-            seen[item.id - 1] = true;
-            out[item.id - 1].text = item.text;
-            out[item.id - 1].tts_text = item
-                .tts_text
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-        }
-        if let Some(missing_idx) = seen.iter().position(|&s| !s) {
-            return Err(format!(
-                "Missing cue id {} in translation response",
-                missing_idx + 1
-            ));
-        }
-        Ok(out)
+        let prompt = format!(
+            "These Vietnamese dub lines are too long to speak inside their time window. Shorten each one so its spoken Vietnamese text fits its \"spoken_syllables\" budget (and its displayed text fits \"display_chars\").\nRules:\n- {}\n- Never drop meaning: keep every item listed in \"must_keep\" (negations, numbers, names) and anything the lesson hinges on.\n- Keep English technical terms in the displayed \"text\" with their original spelling; when a line has \"draft_tts_text\", return \"tts_text\" in the same phonetic respelling style.\n- Return ONLY a valid JSON array of objects with keys \"id\" and \"text\" (plus \"tts_text\" only when needed), matching the exact count ({}) and order.\n{}\nLines to repair:\n{}",
+            stage_instruction,
+            requests.len(),
+            brief_block,
+            serde_json::to_string(&lines).unwrap()
+        );
+        let raw = self.chat_text(
+            cfg,
+            "You shorten Vietnamese dub lines to fit speaking time. Output valid JSON array only.",
+            &prompt,
+        )?;
+        let drafts: Vec<SrtEntry> = requests.iter().map(|r| r.draft.clone()).collect();
+        parse_batch_output(&raw, &drafts)
     }
+
 }
 
 const EDGE_TTS_TRUSTED_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";

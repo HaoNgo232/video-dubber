@@ -6,6 +6,10 @@
 - **Allowed Window**: The time span from a Utterance's start timestamp up to the next Utterance's start timestamp (minus a safety margin), within which the synthesized speech must finish without overlapping.
 - **Dubbed Track**: The synthesized, timestamp-aligned Vietnamese audio file (`.vi.m4a`) produced for a Lesson.
 - **Translated Subtitle**: The Vietnamese subtitle file (`.vi.srt`) preserving the original Cue timestamps for on-screen display.
+- **Voice-Over Narration**: Synthesized speech played over the original audio, timed to fit alongside the source speech; unlike lip-sync dubbing it does not match the speaker's mouth movements.
+- **Displayed Text**: The canonical translation variant shown on screen in the Translated Subtitle. It preserves meaning in full; display limits such as characters per second are soft signals, not reasons to cut meaning.
+- **Spoken Text**: The translation variant rendered aloud by synthesis, derived from the Displayed Text. Normally it adds only phonetic respelling of foreign terms; it condenses the wording only when the Utterance overflows its Allowed Window after repair attempts.
+- **Translation Brief**: A prose style prompt generated once per Lesson from the title and the opening segments, orienting the translation of the rest of the Lesson. It carries a terminology table giving each term's displayed form and spoken respelling.
 - **Fallback Voice**: The secondary speech synthesis voice automatically activated when the primary voice fails or hits rate limits.
 - **Source Subtitle**: The timed subtitle file (`.srt`) in the video's original language, either supplied alongside the video or generated via transcription.
 - **Transcriber**: The speech-to-text component that generates a Source Subtitle from a video's audio track when no Source Subtitle exists.

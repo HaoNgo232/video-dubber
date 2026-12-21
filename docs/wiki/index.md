@@ -14,7 +14,7 @@ This wiki is a historical record. On 2026-12-21, the user established these page
 
 ## Implementation status
 
-- [Implementation Status](implementation-status.md) — Dated status as of 2026-12-22. Tickets 01 to 05 are merged at `eab6658`, ticket 06 is in progress in a separate worktree, and known limitations are listed.
+- [Implementation Status](implementation-status.md) — Dated status as of 2026-12-22. Tickets 01 to 06 are merged at `521aafd`, and known limitations are listed.
 
 ## Sources
 

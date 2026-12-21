@@ -52,11 +52,22 @@ and same source zips produce a byte-identical file (verified by SHA-256).
   only until calibrated against human majors (precision/recall ≥ 0.8 to
   gate). Same-family judge bias is assumed until calibration proves
   otherwise.
-- Arm C (brief + repair) belongs to the later repair ticket; ticket 05
-  implements A/B only.
+- Arm C (brief + repair) was deferred by ticket 05 and implemented in
+  ticket 06: it runs the briefed arm B output through the same
+  deterministic budgets and spoken-overflow repair as the product path,
+  offline and without TTS. The report carries `arm_c` next to `arm_a` /
+  `arm_b`, human MQM majors/criticals/CI for C vs A and C vs B, plus
+  `brief_improvement_claimed` / `repair_improvement_claimed` /
+  `architecture_improvement_claimed` booleans (the primary `verdict`
+  field keeps the ticket-05 B-vs-A meaning; without human labels every
+  claim stays false and the verdict stays blocked).
+- Soft signals with paired CIs, reported but never gating on their own:
+  chrF-style displayed similarity to the reference translation
+  (`similarity`) and brief-term rendering consistency across occurrences
+  within a lesson (`term_consistency`), each for all three arms.
 - Spoken fit is not scored by this harness (no TTS in the golden path);
-  the verdict records `unavailable_no_tts_in_golden_harness`. The
-  companion path likewise does not record spoken-fit samples yet —
-  follow-up, not ticket 05 scope.
+  the verdict records `unavailable_no_tts_in_golden_harness`. Since
+  ticket 06 the companion path does record spoken-fit samples per
+  synthesized cue in `DubBatchResponse.spoken_fit`.
 - A run of ≤100 cues is a smoke run: it may gate only gross breakage
   (`smoke_gross_breakage`), never a quality claim.

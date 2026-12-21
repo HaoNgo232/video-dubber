@@ -111,6 +111,66 @@ pub struct RepairRequest {
     pub stage: RepairStage,
 }
 
+/// Deterministic defect category flagged before the critic pass audits an
+/// utterance. The critic may only confirm categories that were flagged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CriticKind {
+    OverBudget,
+    DroppedNeverDrop,
+    Terminology,
+    Respelling,
+}
+
+impl CriticKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CriticKind::OverBudget => "over_budget",
+            CriticKind::DroppedNeverDrop => "dropped_never_drop",
+            CriticKind::Terminology => "terminology",
+            CriticKind::Respelling => "respelling",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "over_budget" | "budget" => Some(CriticKind::OverBudget),
+            "dropped_never_drop" | "dropped" | "never_drop" => Some(CriticKind::DroppedNeverDrop),
+            "terminology" | "glossary" => Some(CriticKind::Terminology),
+            "respelling" | "respell" | "spelling" => Some(CriticKind::Respelling),
+            _ => None,
+        }
+    }
+}
+
+/// One flagged utterance handed to the critic audit.
+#[derive(Debug, Clone)]
+pub struct CriticRequest {
+    pub source_text: String,
+    pub draft: SrtEntry,
+    pub budget: UtteranceBudget,
+    pub flags: Vec<CriticKind>,
+}
+
+/// One proposed defect from the critic audit. `id` is the 1-based position
+/// of the request inside the audited batch, `evidence` must quote concrete
+/// offending text from the cue, and `hint` is a one-line correction hint.
+#[derive(Debug, Clone)]
+pub struct CriticFinding {
+    pub id: usize,
+    pub category: String,
+    pub evidence: String,
+    pub hint: String,
+}
+
+/// One verified defect handed back for guided retranslation.
+#[derive(Debug, Clone)]
+pub struct GuidedRetranslationRequest {
+    pub source_text: String,
+    pub draft: SrtEntry,
+    pub hint: String,
+    pub flags: Vec<CriticKind>,
+}
+
 /// Measured speak rates (syllables/sec) per TTS voice, calibrated from this
 /// app's own synthesized utterances and reused for later budget checks.
 #[derive(Debug, Default)]
@@ -391,6 +451,24 @@ pub trait Translator: Sync {
         _requests: &[RepairRequest],
     ) -> Result<Vec<SrtEntry>, String> {
         Err("budget repair is not supported by this translator".to_string())
+    }
+
+    fn critique_batch(
+        &self,
+        _cfg: &AppConfig,
+        _brief: Option<&str>,
+        _requests: &[CriticRequest],
+    ) -> Result<Vec<CriticFinding>, String> {
+        Err("critic pass is not supported by this translator".to_string())
+    }
+
+    fn guided_retranslate_batch(
+        &self,
+        _cfg: &AppConfig,
+        _brief: Option<&str>,
+        _requests: &[GuidedRetranslationRequest],
+    ) -> Result<Vec<SrtEntry>, String> {
+        Err("guided retranslation is not supported by this translator".to_string())
     }
 }
 

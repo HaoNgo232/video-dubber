@@ -1,9 +1,13 @@
+use crate::engine::{
+    budgets_for_entries, repair_over_budget, BudgetRepair, DEFAULT_SYLLABLES_PER_SEC,
+};
 use crate::measurement::DisplayReport;
 use crate::seams::{AppConfig, Translator};
 use crate::srt::SrtEntry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 
 pub const GOLDEN_BATCH_SIZE: usize = 30;
 pub const SCHEMA_VERSION: u32 = 1;
@@ -87,6 +91,7 @@ pub enum SplitFilter {
 pub enum ArmKind {
     A,
     B,
+    C,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,14 +188,152 @@ pub struct MqmSummary {
     pub cues_paired: usize,
     pub majors_per_100_a: f64,
     pub majors_per_100_b: f64,
+    pub majors_per_100_c: f64,
     pub critical_a: usize,
     pub critical_b: usize,
+    pub critical_c: usize,
     pub paired_ci95_per_100: Option<(f64, f64)>,
+    /// A minus C majors per 100 cues: positive means C improves on A.
+    pub paired_ci95_c_vs_a_per_100: Option<(f64, f64)>,
+    /// B minus C majors per 100 cues: positive means repair improves on B.
+    pub paired_ci95_c_vs_b_per_100: Option<(f64, f64)>,
     pub guardrail_regression: bool,
     pub guardrail_notes: Vec<String>,
     pub spoken_guardrail: String,
     pub stage_counts_major_a: BTreeMap<String, usize>,
     pub stage_counts_major_b: BTreeMap<String, usize>,
+    pub stage_counts_major_c: BTreeMap<String, usize>,
+    /// Publishable claim flags: CI excludes zero, display guardrails hold,
+    /// and criticals do not regress for that comparison.
+    pub brief_improvement_claimed: bool,
+    pub repair_improvement_claimed: bool,
+    pub architecture_improvement_claimed: bool,
+}
+
+/// Paired soft signal over the three arms (reference similarity and term
+/// consistency): arm means, paired deltas with bootstrap CIs. These never
+/// gate a verdict on their own; `soft_only` stays true until calibrated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SoftSignalSummary {
+    pub arm_a: Option<f64>,
+    pub arm_b: Option<f64>,
+    pub arm_c: Option<f64>,
+    pub delta_b_vs_a: Option<f64>,
+    pub delta_c_vs_a: Option<f64>,
+    pub delta_c_vs_b: Option<f64>,
+    pub ci95_b_vs_a: Option<(f64, f64)>,
+    pub ci95_c_vs_a: Option<(f64, f64)>,
+    pub ci95_c_vs_b: Option<(f64, f64)>,
+    pub soft_only: bool,
+}
+
+fn soft_signal_summary(
+    values_a: &[f64],
+    values_b: &[f64],
+    values_c: &[f64],
+    bootstrap_reps: usize,
+    bootstrap_seed: u64,
+) -> SoftSignalSummary {
+    let mean = |values: &[f64]| -> Option<f64> {
+        if values.is_empty() {
+            None
+        } else {
+            Some(values.iter().sum::<f64>() / values.len() as f64)
+        }
+    };
+    let paired = |x: &[f64], y: &[f64]| -> Option<(f64, (f64, f64))> {
+        if x.is_empty() || x.len() != y.len() {
+            return None;
+        }
+        let diffs: Vec<f64> = x.iter().zip(y.iter()).map(|(a, b)| a - b).collect();
+        let delta = diffs.iter().sum::<f64>() / diffs.len() as f64;
+        Some((delta, paired_bootstrap_ci(&diffs, bootstrap_reps, bootstrap_seed, 1.0)))
+    };
+    let (delta_b_vs_a, ci95_b_vs_a) = paired(values_b, values_a)
+        .map(|(d, ci)| (Some(d), Some(ci)))
+        .unwrap_or((None, None));
+    let (delta_c_vs_a, ci95_c_vs_a) = paired(values_c, values_a)
+        .map(|(d, ci)| (Some(d), Some(ci)))
+        .unwrap_or((None, None));
+    let (delta_c_vs_b, ci95_c_vs_b) = paired(values_c, values_b)
+        .map(|(d, ci)| (Some(d), Some(ci)))
+        .unwrap_or((None, None));
+    SoftSignalSummary {
+        arm_a: mean(values_a),
+        arm_b: mean(values_b),
+        arm_c: mean(values_c),
+        delta_b_vs_a,
+        delta_c_vs_a,
+        delta_c_vs_b,
+        ci95_b_vs_a,
+        ci95_c_vs_a,
+        ci95_c_vs_b,
+        soft_only: true,
+    }
+}
+
+/// Character n-gram similarity in the spirit of chrF: multiset F-score
+/// (beta=2, recall-weighted) averaged over character orders 1..=4 between
+/// the normalized candidate and reference strings.
+pub fn display_chrf_similarity(candidate: &str, reference: &str) -> f64 {
+    let normalize = |s: &str| -> String {
+        s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let cand = normalize(candidate);
+    let refr = normalize(reference);
+    if cand.is_empty() && refr.is_empty() {
+        return 1.0;
+    }
+    if cand.is_empty() || refr.is_empty() {
+        return 0.0;
+    }
+    let cand_chars: Vec<char> = cand.chars().collect();
+    let refr_chars: Vec<char> = refr.chars().collect();
+    let mut total = 0.0;
+    let mut orders = 0usize;
+    for n in 1..=4usize {
+        if cand_chars.len() < n || refr_chars.len() < n {
+            continue;
+        }
+        let mut cand_counts: HashMap<String, usize> = HashMap::new();
+        for i in 0..=cand_chars.len() - n {
+            *cand_counts
+                .entry(cand_chars[i..i + n].iter().collect())
+                .or_insert(0) += 1;
+        }
+        let mut refr_counts: HashMap<String, usize> = HashMap::new();
+        for i in 0..=refr_chars.len() - n {
+            *refr_counts
+                .entry(refr_chars[i..i + n].iter().collect())
+                .or_insert(0) += 1;
+        }
+        let mut matches = 0usize;
+        for (gram, count) in &cand_counts {
+            if let Some(ref_count) = refr_counts.get(gram) {
+                matches += (*count).min(*ref_count);
+            }
+        }
+        let cand_total: usize = cand_counts.values().sum();
+        let refr_total: usize = refr_counts.values().sum();
+        if cand_total == 0 || refr_total == 0 {
+            continue;
+        }
+        let precision = matches as f64 / cand_total as f64;
+        let recall = matches as f64 / refr_total as f64;
+        let beta2 = 4.0;
+        let f = if precision + recall == 0.0 {
+            0.0
+        } else {
+            (1.0 + beta2) * precision * recall / (beta2 * precision + recall)
+        };
+        total += f;
+        orders += 1;
+    }
+    if orders == 0 {
+        0.0
+    } else {
+        total / orders as f64
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,6 +352,12 @@ pub struct JudgeSummary {
     pub calibration: Option<JudgeCalibration>,
     pub majors_per_100_a: f64,
     pub majors_per_100_b: f64,
+    pub majors_per_100_c: f64,
+    /// Judge majors improvement (baseline minus arm) per 100 cues with
+    /// paired bootstrap CIs. Soft signal only unless calibrated.
+    pub improvement_ci95_b_vs_a_per_100: Option<(f64, f64)>,
+    pub improvement_ci95_c_vs_a_per_100: Option<(f64, f64)>,
+    pub improvement_ci95_c_vs_b_per_100: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -220,6 +369,9 @@ pub struct GoldenReport {
     pub lessons: Vec<LessonBriefReport>,
     pub arm_a: ArmReport,
     pub arm_b: ArmReport,
+    pub arm_c: ArmReport,
+    pub similarity: Option<SoftSignalSummary>,
+    pub term_consistency: Option<SoftSignalSummary>,
     pub mqm: Option<MqmSummary>,
     pub judge: Option<JudgeSummary>,
     pub smoke_gross_breakage: Option<bool>,
@@ -291,9 +443,14 @@ pub fn load_mqm_labels(path: &std::path::Path) -> Result<Vec<MqmLabel>, String> 
     parse_mqm_labels(&raw)
 }
 
-/// Paired bootstrap over per-cue differences, rescaled to per-100-cues.
-/// Deterministic for a given seed (xorshift64*), so reruns are comparable.
 pub fn paired_bootstrap_ci_per_100(diffs: &[f64], reps: usize, seed: u64) -> (f64, f64) {
+    paired_bootstrap_ci(diffs, reps, seed, 100.0)
+}
+
+/// Paired bootstrap over per-unit differences, rescaled by `scale`
+/// (100 for per-100-cues MQM rates, 1 for raw soft-signal deltas).
+/// Deterministic for a given seed (xorshift64*), so reruns are comparable.
+pub fn paired_bootstrap_ci(diffs: &[f64], reps: usize, seed: u64, scale: f64) -> (f64, f64) {
     if diffs.is_empty() {
         return (0.0, 0.0);
     }
@@ -313,7 +470,7 @@ pub fn paired_bootstrap_ci_per_100(diffs: &[f64], reps: usize, seed: u64) -> (f6
             let idx = (next() % n as u64) as usize;
             sum += diffs[idx];
         }
-        means.push(sum / n as f64 * 100.0);
+        means.push(sum / n as f64 * scale);
     }
     means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let lo_idx = ((0.025 * reps as f64) as usize).min(reps - 1);
@@ -331,31 +488,36 @@ fn stage_name(stage: MqmStage) -> &'static str {
     }
 }
 
-fn guardrail_notes(display_a: &DisplayReport, display_b: &DisplayReport) -> Vec<String> {
+fn guardrail_notes(
+    baseline_label: &str,
+    candidate_label: &str,
+    baseline: &DisplayReport,
+    candidate: &DisplayReport,
+) -> Vec<String> {
     let mut notes = Vec::new();
     let eps = 1e-9;
-    if display_b.cps_pass_rate < display_a.cps_pass_rate - eps {
+    if candidate.cps_pass_rate < baseline.cps_pass_rate - eps {
         notes.push(format!(
-            "cps_pass_rate regressed: A={} B={}",
-            display_a.cps_pass_rate, display_b.cps_pass_rate
+            "cps_pass_rate regressed: {baseline_label}={} {candidate_label}={}",
+            baseline.cps_pass_rate, candidate.cps_pass_rate
         ));
     }
-    if display_b.chars_per_line_pass_rate < display_a.chars_per_line_pass_rate - eps {
+    if candidate.chars_per_line_pass_rate < baseline.chars_per_line_pass_rate - eps {
         notes.push(format!(
-            "chars_per_line_pass_rate regressed: A={} B={}",
-            display_a.chars_per_line_pass_rate, display_b.chars_per_line_pass_rate
+            "chars_per_line_pass_rate regressed: {baseline_label}={} {candidate_label}={}",
+            baseline.chars_per_line_pass_rate, candidate.chars_per_line_pass_rate
         ));
     }
-    if display_b.lines_per_event_pass_rate < display_a.lines_per_event_pass_rate - eps {
+    if candidate.lines_per_event_pass_rate < baseline.lines_per_event_pass_rate - eps {
         notes.push(format!(
-            "lines_per_event_pass_rate regressed: A={} B={}",
-            display_a.lines_per_event_pass_rate, display_b.lines_per_event_pass_rate
+            "lines_per_event_pass_rate regressed: {baseline_label}={} {candidate_label}={}",
+            baseline.lines_per_event_pass_rate, candidate.lines_per_event_pass_rate
         ));
     }
-    if display_b.empty_rate > display_a.empty_rate + eps {
+    if candidate.empty_rate > baseline.empty_rate + eps {
         notes.push(format!(
-            "empty_rate regressed: A={} B={}",
-            display_a.empty_rate, display_b.empty_rate
+            "empty_rate regressed: {baseline_label}={} {candidate_label}={}",
+            baseline.empty_rate, candidate.empty_rate
         ));
     }
     notes
@@ -366,25 +528,49 @@ pub fn evaluate_mqm_verdict(
     paired_cue_ids: &[String],
     display_a: &DisplayReport,
     display_b: &DisplayReport,
+    display_c: &DisplayReport,
     bootstrap_reps: usize,
     bootstrap_seed: u64,
 ) -> MqmSummary {
-    let notes = guardrail_notes(display_a, display_b);
-    let guardrail_regression = !notes.is_empty();
+    let notes_b = guardrail_notes("A", "B", display_a, display_b);
+    let guardrail_regression = !notes_b.is_empty();
+    let notes_c_vs_a = guardrail_notes("A", "C", display_a, display_c);
+    let notes_c_vs_b = guardrail_notes("B", "C", display_b, display_c);
+    let mut notes = notes_b;
+    notes.extend(
+        notes_c_vs_a
+            .iter()
+            .map(|n| format!("C vs A: {n}"))
+            .collect::<Vec<_>>(),
+    );
+    notes.extend(
+        notes_c_vs_b
+            .iter()
+            .map(|n| format!("C vs B: {n}"))
+            .collect::<Vec<_>>(),
+    );
     let Some(human) = human else {
         return MqmSummary {
             verdict: MqmVerdict::BlockedOnHumanLabels,
             cues_paired: 0,
             majors_per_100_a: 0.0,
             majors_per_100_b: 0.0,
+            majors_per_100_c: 0.0,
             critical_a: 0,
             critical_b: 0,
+            critical_c: 0,
             paired_ci95_per_100: None,
+            paired_ci95_c_vs_a_per_100: None,
+            paired_ci95_c_vs_b_per_100: None,
             guardrail_regression,
             guardrail_notes: notes,
             spoken_guardrail: "unavailable_no_tts_in_golden_harness".to_string(),
             stage_counts_major_a: BTreeMap::new(),
             stage_counts_major_b: BTreeMap::new(),
+            stage_counts_major_c: BTreeMap::new(),
+            brief_improvement_claimed: false,
+            repair_improvement_claimed: false,
+            architecture_improvement_claimed: false,
         };
     };
     let paired_set: HashSet<&str> = paired_cue_ids.iter().map(String::as_str).collect();
@@ -398,46 +584,59 @@ pub fn evaluate_mqm_verdict(
     };
     let mut per_cue_a = HashMap::<String, f64>::new();
     let mut per_cue_b = HashMap::<String, f64>::new();
-    let (mut major_count_a, mut major_count_b) = (0usize, 0usize);
-    let (mut critical_a, mut critical_b) = (0usize, 0usize);
+    let mut per_cue_c = HashMap::<String, f64>::new();
+    let (mut major_count_a, mut major_count_b, mut major_count_c) = (0usize, 0usize, 0usize);
+    let (mut critical_a, mut critical_b, mut critical_c) = (0usize, 0usize, 0usize);
     let mut stage_a = BTreeMap::<String, usize>::new();
     let mut stage_b = BTreeMap::<String, usize>::new();
+    let mut stage_c = BTreeMap::<String, usize>::new();
     for label in human {
         if !paired_set.contains(label.cue_id.as_str()) {
             continue;
         }
-        let per_cue = match label.arm {
-            ArmKind::A => &mut per_cue_a,
-            ArmKind::B => &mut per_cue_b,
+        let (per_cue, stage_counts, major_count, criticals) = match label.arm {
+            ArmKind::A => (&mut per_cue_a, &mut stage_a, &mut major_count_a, &mut critical_a),
+            ArmKind::B => (&mut per_cue_b, &mut stage_b, &mut major_count_b, &mut critical_b),
+            ArmKind::C => (&mut per_cue_c, &mut stage_c, &mut major_count_c, &mut critical_c),
         };
         match label.severity {
             MqmSeverity::Major => {
                 *per_cue.entry(label.cue_id.clone()).or_insert(0.0) += 1.0;
-                match label.arm {
-                    ArmKind::A => {
-                        major_count_a += 1;
-                        *stage_a.entry(stage_name(label.stage).to_string()).or_insert(0) += 1;
-                    }
-                    ArmKind::B => {
-                        major_count_b += 1;
-                        *stage_b.entry(stage_name(label.stage).to_string()).or_insert(0) += 1;
-                    }
-                }
+                *major_count += 1;
+                *stage_counts.entry(stage_name(label.stage).to_string()).or_insert(0) += 1;
             }
-            MqmSeverity::Critical => match label.arm {
-                ArmKind::A => critical_a += 1,
-                ArmKind::B => critical_b += 1,
-            },
+            MqmSeverity::Critical => *criticals += 1,
             MqmSeverity::Minor => {}
         }
     }
-    let diffs: Vec<f64> = paired_cue_ids
+    if critical_c > critical_a {
+        notes.push(format!(
+            "C vs A: critical_count regressed: A={} C={}",
+            critical_a, critical_c
+        ));
+    }
+    if critical_c > critical_b {
+        notes.push(format!(
+            "C vs B: critical_count regressed: B={} C={}",
+            critical_b, critical_c
+        ));
+    }
+    let count_of = |map: &HashMap<String, f64>, id: &str| map.get(id).copied().unwrap_or(0.0);
+    let diffs_b: Vec<f64> = paired_cue_ids
         .iter()
-        .map(|id| {
-            per_cue_a.get(id).copied().unwrap_or(0.0) - per_cue_b.get(id).copied().unwrap_or(0.0)
-        })
+        .map(|id| count_of(&per_cue_a, id) - count_of(&per_cue_b, id))
         .collect();
-    let ci = paired_bootstrap_ci_per_100(&diffs, bootstrap_reps, bootstrap_seed);
+    let diffs_c_vs_a: Vec<f64> = paired_cue_ids
+        .iter()
+        .map(|id| count_of(&per_cue_a, id) - count_of(&per_cue_c, id))
+        .collect();
+    let diffs_c_vs_b: Vec<f64> = paired_cue_ids
+        .iter()
+        .map(|id| count_of(&per_cue_b, id) - count_of(&per_cue_c, id))
+        .collect();
+    let ci = paired_bootstrap_ci_per_100(&diffs_b, bootstrap_reps, bootstrap_seed);
+    let ci_c_vs_a = paired_bootstrap_ci_per_100(&diffs_c_vs_a, bootstrap_reps, bootstrap_seed);
+    let ci_c_vs_b = paired_bootstrap_ci_per_100(&diffs_c_vs_b, bootstrap_reps, bootstrap_seed);
     let verdict = if guardrail_regression {
         MqmVerdict::NoClaimGuardrailRegression
     } else if ci.0 > 0.0 {
@@ -450,14 +649,26 @@ pub fn evaluate_mqm_verdict(
         cues_paired,
         majors_per_100_a: per_100(major_count_a),
         majors_per_100_b: per_100(major_count_b),
+        majors_per_100_c: per_100(major_count_c),
         critical_a,
         critical_b,
+        critical_c,
         paired_ci95_per_100: Some(ci),
+        paired_ci95_c_vs_a_per_100: Some(ci_c_vs_a),
+        paired_ci95_c_vs_b_per_100: Some(ci_c_vs_b),
         guardrail_regression,
         guardrail_notes: notes,
         spoken_guardrail: "unavailable_no_tts_in_golden_harness".to_string(),
         stage_counts_major_a: stage_a,
         stage_counts_major_b: stage_b,
+        stage_counts_major_c: stage_c,
+        brief_improvement_claimed: !guardrail_regression && ci.0 > 0.0 && critical_b <= critical_a,
+        repair_improvement_claimed: ci_c_vs_b.0 > 0.0
+            && notes_c_vs_b.is_empty()
+            && critical_c <= critical_b,
+        architecture_improvement_claimed: ci_c_vs_a.0 > 0.0
+            && notes_c_vs_a.is_empty()
+            && critical_c <= critical_a,
     }
 }
 
@@ -675,8 +886,10 @@ pub fn run_paired_experiment(
     let mut lessons: Vec<LessonBriefReport> = Vec::new();
     let mut translated_a: Vec<SrtEntry> = Vec::new();
     let mut translated_b: Vec<SrtEntry> = Vec::new();
+    let mut translated_c: Vec<SrtEntry> = Vec::new();
     let mut display_parts_a: Vec<DisplayReport> = Vec::new();
     let mut display_parts_b: Vec<DisplayReport> = Vec::new();
+    let mut display_parts_c: Vec<DisplayReport> = Vec::new();
     // Brief terms per lesson, frozen before either arm translates.
     let mut lesson_terms: Vec<Vec<(String, String)>> = Vec::new();
 
@@ -711,7 +924,10 @@ pub fn run_paired_experiment(
 
         let mut out_a: Vec<SrtEntry> = Vec::new();
         let mut out_b: Vec<SrtEntry> = Vec::new();
-        for chunk in entries.chunks(GOLDEN_BATCH_SIZE) {
+        let mut out_c: Vec<SrtEntry> = Vec::new();
+        let budgets_all = budgets_for_entries(&entries, DEFAULT_SYLLABLES_PER_SEC);
+        let cancel_flag = AtomicBool::new(false);
+        for (chunk_idx, chunk) in entries.chunks(GOLDEN_BATCH_SIZE).enumerate() {
             match translator.translate_batch_with_brief(cfg, chunk, None) {
                 Ok(mut v) => out_a.append(&mut v),
                 Err(e) => {
@@ -719,35 +935,58 @@ pub fn run_paired_experiment(
                     out_a.extend(chunk.iter().cloned());
                 }
             }
-            match translator.translate_batch_with_brief(cfg, chunk, frozen_brief.as_deref()) {
-                Ok(mut v) => out_b.append(&mut v),
-                Err(e) => {
-                    errors.push(format!("lesson {lesson_id} arm B batch failed: {e}"));
-                    out_b.extend(chunk.iter().cloned());
-                }
-            }
+            let mut b_chunk: Vec<SrtEntry> =
+                match translator.translate_batch_with_brief(cfg, chunk, frozen_brief.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        errors.push(format!("lesson {lesson_id} arm B batch failed: {e}"));
+                        chunk.to_vec()
+                    }
+                };
+            out_b.extend(b_chunk.iter().cloned());
+            // Arm C: the briefed arm B output put through the same
+            // deterministic budgets and spoken-overflow repair as the
+            // product path. Repair failures keep B's wording (soft-fail).
+            let offset = chunk_idx * GOLDEN_BATCH_SIZE;
+            let chunk_budgets = &budgets_all[offset..offset + chunk.len()];
+            repair_over_budget(
+                &BudgetRepair {
+                    translator,
+                    cfg,
+                    brief: frozen_brief.as_deref(),
+                    source: chunk,
+                    budgets: chunk_budgets,
+                    cancel_flag: &cancel_flag,
+                },
+                &mut b_chunk,
+                &mut |_| {},
+            );
+            out_c.extend(b_chunk);
         }
         display_parts_a.push(measure_display(&entries, &out_a));
         display_parts_b.push(measure_display(&entries, &out_b));
+        display_parts_c.push(measure_display(&entries, &out_c));
         translated_a.extend(out_a);
         translated_b.extend(out_b);
+        translated_c.extend(out_c);
     }
 
     let display_a = merge_display(&display_parts_a);
     let display_b = merge_display(&display_parts_b);
+    let display_c = merge_display(&display_parts_c);
 
     // Glossary adherence is measured against the frozen briefs, per lesson,
     // with translated output aligned by position inside the lesson.
     let all_terms: Vec<(String, String)> = lesson_terms.iter().flatten().cloned().collect();
-    let glossary_a = {
+    let glossary_for = |translated: &[SrtEntry]| -> GlossaryAdherence {
         let mut checks = 0usize;
         let mut hits = 0usize;
         let mut uncovered = 0usize;
         let mut offset = 0usize;
         for (li, lesson_id) in lesson_order.iter().enumerate() {
             let lc = &by_lesson[lesson_id];
-            let end = (offset + lc.len()).min(translated_a.len());
-            let slice = &translated_a[offset..end];
+            let end = (offset + lc.len()).min(translated.len());
+            let slice = &translated[offset..end];
             let r = glossary_report(lc, slice, &lesson_terms[li]);
             checks += r.checks;
             hits += r.hits;
@@ -761,29 +1000,86 @@ pub fn run_paired_experiment(
             uncovered_terms: uncovered,
         }
     };
-    let glossary_b = {
-        let mut checks = 0usize;
-        let mut hits = 0usize;
-        let mut uncovered = 0usize;
-        let mut offset = 0usize;
-        for (li, lesson_id) in lesson_order.iter().enumerate() {
-            let lc = &by_lesson[lesson_id];
-            let end = (offset + lc.len()).min(translated_b.len());
-            let slice = &translated_b[offset..end];
-            let r = glossary_report(lc, slice, &lesson_terms[li]);
-            checks += r.checks;
-            hits += r.hits;
-            uncovered += r.uncovered_terms;
-            offset += lc.len();
-        }
-        GlossaryAdherence {
-            checks,
-            hits,
-            rate: rate_of(hits, checks),
-            uncovered_terms: uncovered,
-        }
-    };
+    let glossary_a = glossary_for(&translated_a);
+    let glossary_b = glossary_for(&translated_b);
+    let glossary_c = glossary_for(&translated_c);
     let _ = &all_terms;
+
+    // Soft signals (reported with CIs, never gating): chrF-style displayed
+    // similarity to the reference translation, and brief-term rendering
+    // consistency across repeated occurrences/alternatives. Values are built
+    // in lesson-grouped order, aligned across arms for paired diffs.
+    let similarity_values = |translated: &[SrtEntry]| -> Vec<f64> {
+        let mut values = Vec::new();
+        let mut offset = 0usize;
+        for lesson_id in &lesson_order {
+            for (j, cue) in by_lesson[lesson_id].iter().enumerate() {
+                let text = translated
+                    .get(offset + j)
+                    .map(|e| e.text.as_str())
+                    .unwrap_or("");
+                values.push(display_chrf_similarity(text, &cue.reference_vi));
+            }
+            offset += by_lesson[lesson_id].len();
+        }
+        values
+    };
+    let similarity = Some(soft_signal_summary(
+        &similarity_values(&translated_a),
+        &similarity_values(&translated_b),
+        &similarity_values(&translated_c),
+        options.bootstrap_reps,
+        options.bootstrap_seed,
+    ));
+
+    let mut term_checks: Vec<(String, Vec<usize>)> = Vec::new();
+    {
+        let mut offset = 0usize;
+        for (li, lesson_id) in lesson_order.iter().enumerate() {
+            let lc = &by_lesson[lesson_id];
+            for (term, displayed) in &lesson_terms[li] {
+                let positions: Vec<usize> = lc
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cue)| contains_ci(&cue.source_text, term))
+                    .map(|(j, _)| offset + j)
+                    .collect();
+                if positions.len() >= 2 {
+                    term_checks.push((displayed.clone(), positions));
+                }
+            }
+            offset += lc.len();
+        }
+    }
+    let consistency_values = |translated: &[SrtEntry]| -> Vec<f64> {
+        term_checks
+            .iter()
+            .map(|(displayed, positions)| {
+                let mut renderings: Vec<bool> = Vec::new();
+                for &pos in positions {
+                    let hit = contains_ci(
+                        translated.get(pos).map(|e| e.text.as_str()).unwrap_or(""),
+                        displayed,
+                    );
+                    if !renderings.contains(&hit) {
+                        renderings.push(hit);
+                    }
+                }
+                if renderings.len() <= 1 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+    let term_consistency = Some(soft_signal_summary(
+        &consistency_values(&translated_a),
+        &consistency_values(&translated_b),
+        &consistency_values(&translated_c),
+        options.bootstrap_reps,
+        options.bootstrap_seed,
+    ));
 
     let paired_ids: Vec<String> = cues.iter().map(|c| c.id.clone()).collect();
     // Always emit the verdict object: without human labels it is
@@ -793,6 +1089,7 @@ pub fn run_paired_experiment(
         &paired_ids,
         &display_a,
         &display_b,
+        &display_c,
         options.bootstrap_reps,
         options.bootstrap_seed,
     ));
@@ -812,12 +1109,46 @@ pub fn run_paired_experiment(
                 count as f64 * 100.0 / cues.len() as f64
             }
         };
+        let judge_counts = |arm: ArmKind| -> HashMap<String, f64> {
+            let mut counts: HashMap<String, f64> = HashMap::new();
+            for l in judge_labels
+                .iter()
+                .filter(|l| l.arm == arm && l.severity == MqmSeverity::Major)
+            {
+                *counts.entry(l.cue_id.clone()).or_insert(0.0) += 1.0;
+            }
+            counts
+        };
+        let counts_a = judge_counts(ArmKind::A);
+        let counts_b = judge_counts(ArmKind::B);
+        let counts_c = judge_counts(ArmKind::C);
+        let improvement_ci = |x: &HashMap<String, f64>, y: &HashMap<String, f64>| {
+            if paired_ids.is_empty() {
+                None
+            } else {
+                let diffs: Vec<f64> = paired_ids
+                    .iter()
+                    .map(|id| {
+                        x.get(id).copied().unwrap_or(0.0) - y.get(id).copied().unwrap_or(0.0)
+                    })
+                    .collect();
+                Some(paired_bootstrap_ci_per_100(
+                    &diffs,
+                    options.bootstrap_reps,
+                    options.bootstrap_seed,
+                ))
+            }
+        };
         JudgeSummary {
             soft_only: !may_gate,
             may_gate,
             calibration,
             majors_per_100_a: majors(ArmKind::A),
             majors_per_100_b: majors(ArmKind::B),
+            majors_per_100_c: majors(ArmKind::C),
+            improvement_ci95_b_vs_a_per_100: improvement_ci(&counts_a, &counts_b),
+            improvement_ci95_c_vs_a_per_100: improvement_ci(&counts_a, &counts_c),
+            improvement_ci95_c_vs_b_per_100: improvement_ci(&counts_b, &counts_c),
         }
     });
 
@@ -826,8 +1157,10 @@ pub fn run_paired_experiment(
         let gross = cues_per_arm == 0
             || display_a.empty_rate > 0.5
             || display_b.empty_rate > 0.5
+            || display_c.empty_rate > 0.5
             || display_a.cps_pass_rate < 0.5
-            || display_b.cps_pass_rate < 0.5;
+            || display_b.cps_pass_rate < 0.5
+            || display_c.cps_pass_rate < 0.5;
         Some(gross)
     } else {
         None
@@ -853,6 +1186,13 @@ pub fn run_paired_experiment(
             glossary: glossary_b,
             must_keep: must_keep_report(&cues, &translated_b),
         },
+        arm_c: ArmReport {
+            display: display_c,
+            glossary: glossary_c,
+            must_keep: must_keep_report(&cues, &translated_c),
+        },
+        similarity,
+        term_consistency,
         mqm,
         judge: judge_summary,
         smoke_gross_breakage,
@@ -952,10 +1292,13 @@ mod tests {
             &ids,
             &display_with(1.0, 0.0),
             &display_with(1.0, 0.0),
+            &display_with(1.0, 0.0),
             2000,
             42,
         );
         assert_eq!(s.verdict, MqmVerdict::BlockedOnHumanLabels);
+        assert_eq!(s.majors_per_100_c, 0.0);
+        assert!(!s.architecture_improvement_claimed);
     }
 
     #[test]
@@ -970,12 +1313,14 @@ mod tests {
             &ids,
             &display_with(1.0, 0.0),
             &display_with(1.0, 0.0),
+            &display_with(1.0, 0.0),
             2000,
             42,
         );
         assert_eq!(s.verdict, MqmVerdict::ImprovementClaimed, "{s:?}");
         assert_eq!(s.majors_per_100_a, 100.0);
         assert_eq!(s.majors_per_100_b, 0.0);
+        assert!(s.brief_improvement_claimed && s.architecture_improvement_claimed);
     }
 
     #[test]
@@ -989,6 +1334,7 @@ mod tests {
             Some(&labels),
             &ids,
             &display_with(1.0, 0.0),
+            &display_with(0.5, 0.0),
             &display_with(0.5, 0.0),
             2000,
             42,

@@ -343,6 +343,10 @@ pub struct LessonMeasurement {
     pub title: String,
     pub display: DisplayReport,
     pub spoken: Option<SpokenFitReport>,
+    /// Cue indexes still over their spoken budget after repair: the
+    /// soft-fail set, recorded per lesson instead of staying log-only.
+    #[serde(default)]
+    pub soft_fail_cues: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -350,6 +354,8 @@ pub struct AggregateMeasurement {
     pub lessons: usize,
     pub display: DisplayReport,
     pub spoken: Option<SpokenFitReport>,
+    #[serde(default)]
+    pub soft_fail_count: usize,
 }
 
 fn aggregate_display(reports: &[&DisplayReport]) -> DisplayReport {
@@ -410,6 +416,7 @@ pub fn aggregate_lessons(lessons: &[LessonMeasurement]) -> AggregateMeasurement 
         lessons: lessons.len(),
         display: aggregate_display(&displays),
         spoken: aggregate_spoken(&spokers),
+        soft_fail_count: lessons.iter().map(|l| l.soft_fail_cues.len()).sum(),
     }
 }
 
@@ -447,13 +454,17 @@ pub fn measure_lesson_files(
     let translated = parse_srt_file(translated_srt)?;
     let source = parse_srt_file(source_srt).unwrap_or_default();
     let display = measure_display(&source, &translated);
-    let spoken = fs::read_to_string(measurement_sidecar_path(translated_srt))
+    let recorded = fs::read_to_string(measurement_sidecar_path(translated_srt))
         .ok()
-        .and_then(|raw| serde_json::from_str::<LessonMeasurement>(&raw).ok())
-        .and_then(|recorded| recorded.spoken);
+        .and_then(|raw| serde_json::from_str::<LessonMeasurement>(&raw).ok());
+    let (spoken, soft_fail_cues) = match recorded {
+        Some(rec) => (rec.spoken, rec.soft_fail_cues),
+        None => (None, Vec::new()),
+    };
     Ok(LessonMeasurement {
         title: title.to_string(),
         display,
         spoken,
+        soft_fail_cues,
     })
 }

@@ -241,6 +241,7 @@ fn aggregation_weights_by_events_and_utterances_without_blending() {
         spoken: Some(measure_spoken_fit(&[sample(
             1000.0, 800.0, 800.0, 1.0, 800.0, 800.0, 1.5,
         )])),
+        soft_fail_cues: vec![2],
     };
     let lesson_b = LessonMeasurement {
         title: "B".to_string(),
@@ -257,6 +258,7 @@ fn aggregation_weights_by_events_and_utterances_without_blending() {
             sample(1000.0, 1500.0, 1500.0, 1.5, 1000.0, 1000.0, 1.5),
             sample(1000.0, 1500.0, 1500.0, 1.5, 1000.0, 1000.0, 1.5),
         ])),
+        soft_fail_cues: Vec::new(),
     };
     let aggregate = aggregate_lessons(&[lesson_a, lesson_b]);
     assert_eq!(aggregate.lessons, 2);
@@ -270,6 +272,8 @@ fn aggregation_weights_by_events_and_utterances_without_blending() {
     assert_eq!(spoken.utterances, 4);
     assert_eq!(spoken.speed_factor_mean, Some(1.375));
     assert_eq!(spoken.fit_at_1_0_rate, 0.25);
+    // Soft-fail cues aggregate as a count; display and spoken stay separate.
+    assert_eq!(aggregate.soft_fail_count, 1);
 }
 
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(1);
@@ -342,6 +346,7 @@ fn lesson_files_measurement_reads_display_offline_and_spoken_from_sidecar() {
         spoken: Some(measure_spoken_fit(&[sample(
             1000.0, 800.0, 800.0, 1.0, 800.0, 800.0, 1.5,
         )])),
+        soft_fail_cues: vec![2],
     };
     write_lesson_measurement(&sidecar, &recorded).expect("write sidecar");
 
@@ -350,6 +355,7 @@ fn lesson_files_measurement_reads_display_offline_and_spoken_from_sidecar() {
     let spoken = measured.spoken.expect("spoken from sidecar");
     assert_eq!(spoken.utterances, 1);
     assert_eq!(spoken.fit_at_1_0_rate, 1.0);
+    assert_eq!(measured.soft_fail_cues, vec![2]);
     assert_eq!(measured.display.events, 2);
 
     // A corrupt sidecar must not break the offline display measurement.

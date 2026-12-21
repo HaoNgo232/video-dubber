@@ -6,6 +6,7 @@ This wiki is a historical record. On 2026-12-21, the user established these page
 
 - [Dubbing Quality Decisions](dubbing-quality-decisions.md) — Voice-over standard, `.vi.srt` display channel, Translation Brief, and spoken budget and repair loop, decided on 2026-12-21 after four grilling rounds.
 - [Translation Measurement Suite](translation-measurement-suite.md) — The 18-check measurement suite from research section 7, golden set, LLM judge calibration, and A/B/C arms, decided on 2026-12-21.
+- [Golden Set](golden-set.md) — Frozen TED2020 cue set, builder, license constraint, and paired A/B verdict rules (ticket 05).
 
 ## Working agreements
 

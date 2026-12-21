@@ -1,6 +1,7 @@
 use crate::seams::{
     AppConfig, AudioProcessor, CourseEvent, LessonItem, LessonResult, LessonStage,
-    NoopTranscriber, Transcriber, Translator, TtsEngine,
+    NoopTranscriber, RepairRequest, RepairStage, SyllableRateCache, Transcriber, Translator,
+    TtsEngine, UtteranceBudget, DISPLAY_MAX_LINE_CHARS, DISPLAY_MAX_LINES,
 };
 use crate::measurement::{
     measure_display, measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement,
@@ -16,6 +17,10 @@ use std::time::Duration;
 
 pub const SAMPLE_RATE: usize = 48_000;
 pub const FALLBACK_TTS_MODEL: &str = "edge-tts/vi-VN-NamMinhNeural";
+/// Fallback speak rate used until a voice has been measured from synthesized audio.
+pub const DEFAULT_SYLLABLES_PER_SEC: f64 = 4.5;
+/// Lines within this margin over the spoken budget keep their faithful wording.
+pub const SPOKEN_OVERFLOW_MARGIN: f64 = 0.10;
 pub const FADE_SAMPLES: usize = 144; // 3ms at 48kHz
 
 static NOOP_TRANSCRIBER: NoopTranscriber = NoopTranscriber;
@@ -26,6 +31,7 @@ pub struct DubEngine<'a> {
     pub audio: &'a dyn AudioProcessor,
     pub transcriber: &'a dyn Transcriber,
     pub retry_delay_ms: u64,
+    syllable_rates: SyllableRateCache,
 }
 
 impl<'a> DubEngine<'a> {
@@ -40,6 +46,7 @@ impl<'a> DubEngine<'a> {
             audio,
             transcriber: &NOOP_TRANSCRIBER,
             retry_delay_ms: 1000,
+            syllable_rates: SyllableRateCache::new(),
         }
     }
 
@@ -474,6 +481,10 @@ impl<'a> DubEngine<'a> {
             &src_entries,
         );
 
+        let syllables_per_sec = self
+            .syllable_rates
+            .rate_for(&cfg.tts_model, DEFAULT_SYLLABLES_PER_SEC);
+        let budgets = budgets_for_entries(&src_entries, syllables_per_sec);
         let mut translated = Vec::with_capacity(src_entries.len());
         let batch_size = 30;
         for (batch_idx, chunk) in src_entries.chunks(batch_size).enumerate() {
@@ -484,17 +495,29 @@ impl<'a> DubEngine<'a> {
                     "Đã dừng theo yêu cầu".to_string(),
                 ));
             }
-            let batch_out = match translate_batch_with_retry(
+            let offset = batch_idx * batch_size;
+            let chunk_budgets = &budgets[offset..offset + chunk.len()];
+            let mut batch_out = match translate_batch_with_retry_and_budgets(
                 self.translator,
                 cfg,
                 chunk,
                 brief.as_deref(),
+                chunk_budgets,
                 self.retry_delay_ms,
                 cancel_flag,
             ) {
                 Ok(out) => out,
                 Err((status, err)) => return Err((status, translated.len(), err)),
             };
+            let repair_ctx = BudgetRepair {
+                translator: self.translator,
+                cfg,
+                brief: brief.as_deref(),
+                source: chunk,
+                budgets: chunk_budgets,
+                cancel_flag,
+            };
+            repair_over_budget(&repair_ctx, &mut batch_out, log);
             translated.extend(batch_out);
             log(&format!(
                 "  Dịch xong {}/{} câu...",
@@ -610,6 +633,11 @@ impl<'a> DubEngine<'a> {
             let raw_trimmed_ms = trimmed.len() as f64 * 1000.0 / SAMPLE_RATE as f64;
             let mut after_silence_ms = raw_trimmed_ms;
             let mut speed_factor_applied = 1.0f64;
+            self.syllable_rates.record(
+                &active_tts_model,
+                count_syllables(&clean_text) as f64,
+                trimmed.len() as f64 / SAMPLE_RATE as f64,
+            );
             let next_start_ms = if i + 1 < utterances.len() {
                 utterances[i + 1].start_ms
             } else {
@@ -717,6 +745,13 @@ impl<'a> DubEngine<'a> {
                 active_tts_model,
                 error: Some(format!("Failed to finalize audio file: {}", err)),
             };
+        }
+
+        if let Some(rate) = self.syllable_rates.measured_rate(&active_tts_model) {
+            log(&format!(
+                "  [budget] measured TTS rate for {}: {:.2} syllables/sec",
+                active_tts_model, rate
+            ));
         }
 
         LessonResult {
@@ -864,6 +899,38 @@ pub fn translate_batch_with_retry(
     retry_delay_ms: u64,
     cancel_flag: &AtomicBool,
 ) -> Result<Vec<SrtEntry>, (String, String)> {
+    translate_batch_with_retry_inner(translator, cfg, chunk, brief, None, retry_delay_ms, cancel_flag)
+}
+
+pub fn translate_batch_with_retry_and_budgets(
+    translator: &dyn Translator,
+    cfg: &AppConfig,
+    chunk: &[SrtEntry],
+    brief: Option<&str>,
+    budgets: &[UtteranceBudget],
+    retry_delay_ms: u64,
+    cancel_flag: &AtomicBool,
+) -> Result<Vec<SrtEntry>, (String, String)> {
+    translate_batch_with_retry_inner(
+        translator,
+        cfg,
+        chunk,
+        brief,
+        Some(budgets),
+        retry_delay_ms,
+        cancel_flag,
+    )
+}
+
+fn translate_batch_with_retry_inner(
+    translator: &dyn Translator,
+    cfg: &AppConfig,
+    chunk: &[SrtEntry],
+    brief: Option<&str>,
+    budgets: Option<&[UtteranceBudget]>,
+    retry_delay_ms: u64,
+    cancel_flag: &AtomicBool,
+) -> Result<Vec<SrtEntry>, (String, String)> {
     let mut last_err = String::new();
     for attempt in 0..3 {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -875,7 +942,11 @@ pub fn translate_batch_with_retry(
         {
             return Err(("cancelled".to_string(), "Đã dừng theo yêu cầu".to_string()));
         }
-        match translator.translate_batch_with_brief(cfg, chunk, brief) {
+        let result = match budgets {
+            Some(b) => translator.translate_batch_with_budgets(cfg, chunk, brief, b),
+            None => translator.translate_batch_with_brief(cfg, chunk, brief),
+        };
+        match result {
             Ok(out) if out.len() == chunk.len() => return Ok(out),
             Ok(out) => {
                 last_err = format!(
@@ -890,6 +961,419 @@ pub fn translate_batch_with_retry(
         }
     }
     Err(("error".to_string(), last_err))
+}
+
+/// Allowed speaking window for entry `idx`: until the next entry starts
+/// (minus a 30ms margin, at least 200ms); the last entry uses its own span.
+pub fn allowed_window_ms(entries: &[SrtEntry], idx: usize) -> u64 {
+    let Some(entry) = entries.get(idx) else {
+        return 200;
+    };
+    match entries.get(idx + 1) {
+        Some(next) => next.start_ms.saturating_sub(entry.start_ms).saturating_sub(30).max(200),
+        None => entry.end_ms.saturating_sub(entry.start_ms).max(200),
+    }
+}
+
+pub fn budgets_for_entries(entries: &[SrtEntry], syllables_per_sec: f64) -> Vec<UtteranceBudget> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, _)| UtteranceBudget::for_window(allowed_window_ms(entries, i), syllables_per_sec))
+        .collect()
+}
+
+/// Vietnamese syllables are space-separated; hyphenated respellings
+/// ("Clo-đờ") and words are counted token by token.
+pub fn count_syllables(text: &str) -> usize {
+    text.split_whitespace()
+        .map(|token| {
+            let token = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+            token
+                .split('-')
+                .filter(|part| part.chars().any(|c| c.is_alphanumeric()))
+                .count()
+        })
+        .sum()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetCheck {
+    pub display_chars: usize,
+    pub display_budget_chars: usize,
+    /// Displayed CPS overrun. Soft signal: never a reason to cut meaning.
+    pub display_over: bool,
+    pub display_line_over: bool,
+    pub spoken_syllables: usize,
+    pub spoken_budget_syllables: usize,
+    pub spoken_over: bool,
+    /// Spoken syllables beyond budget + margin: the only hard repair trigger.
+    pub needs_spoken_repair: bool,
+}
+
+pub fn check_budgets(entry: &SrtEntry, budget: &UtteranceBudget) -> BudgetCheck {
+    let display_chars = entry.text.chars().filter(|c| *c != '\n').count();
+    let spoken_text = entry.tts_text.as_deref().unwrap_or(&entry.text);
+    let spoken_syllables = count_syllables(spoken_text);
+    BudgetCheck {
+        display_chars,
+        display_budget_chars: budget.display_chars,
+        display_over: display_chars > budget.display_chars,
+        display_line_over: entry
+            .text
+            .lines()
+            .any(|line| line.chars().count() > DISPLAY_MAX_LINE_CHARS),
+        spoken_syllables,
+        spoken_budget_syllables: budget.spoken_syllables,
+        spoken_over: spoken_syllables > budget.spoken_syllables,
+        needs_spoken_repair: spoken_syllables as f64
+            > budget.spoken_syllables as f64 * (1.0 + SPOKEN_OVERFLOW_MARGIN),
+    }
+}
+
+/// Lossless display fix: split an over-long single line at a word boundary
+/// into at most two lines of DISPLAY_MAX_LINE_CHARS. Never drops words.
+pub fn rewrap_display_text(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= DISPLAY_MAX_LINE_CHARS {
+        return text.to_string();
+    }
+    if normalized.chars().count() > DISPLAY_MAX_LINE_CHARS * DISPLAY_MAX_LINES {
+        return text.to_string();
+    }
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let mut best: Option<(usize, String)> = None;
+    let mut first_len = 0usize;
+    for split in 1..words.len() {
+        first_len += words[split - 1].chars().count();
+        if split > 1 {
+            first_len += 1;
+        }
+        if first_len > DISPLAY_MAX_LINE_CHARS {
+            break;
+        }
+        let second = words[split..].join(" ");
+        if second.chars().count() > DISPLAY_MAX_LINE_CHARS {
+            continue;
+        }
+        let balance = first_len.abs_diff(second.chars().count());
+        if best.as_ref().map(|(b, _)| balance < *b).unwrap_or(true) {
+            best = Some((balance, format!("{}\n{}", words[..split].join(" "), second)));
+        }
+    }
+    best.map(|(_, wrapped)| wrapped).unwrap_or_else(|| text.to_string())
+}
+
+fn digit_sequences(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_ascii_digit() {
+            current.push(*c);
+        } else if matches!(c, ',' | '.')
+            && !current.is_empty()
+            && chars.get(i + 1).map(|n| n.is_ascii_digit()).unwrap_or(false)
+        {
+            // Thousands/decimal separator inside a number: keep one token.
+        } else if !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+const VIETNAMESE_NEGATIONS: [&str; 4] = ["không", "chưa", "đừng", "chẳng"];
+
+fn normalized_tokens(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Items a repair must never drop: numbers and Vietnamese negations from the
+/// draft, plus capitalized names from the source line.
+pub fn protected_tokens(source_text: &str, draft: &SrtEntry) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |tok: String| {
+        if !out.contains(&tok) {
+            out.push(tok);
+        }
+    };
+    for tok in digit_sequences(source_text) {
+        push(tok);
+    }
+    for tok in digit_sequences(&draft.text) {
+        push(tok);
+    }
+    if let Some(tts) = &draft.tts_text {
+        for tok in digit_sequences(tts) {
+            push(tok);
+        }
+    }
+    let draft_tokens: Vec<String> = {
+        let mut v = normalized_tokens(&draft.text);
+        if let Some(tts) = &draft.tts_text {
+            v.extend(normalized_tokens(tts));
+        }
+        v
+    };
+    for tok in VIETNAMESE_NEGATIONS {
+        if draft_tokens.iter().any(|t| t == tok) {
+            push(tok.to_string());
+        }
+    }
+    for (i, raw) in source_text.split_whitespace().enumerate() {
+        if i == 0 {
+            continue;
+        }
+        let tok = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        let mut chars = tok.chars();
+        let capitalized = chars.next().map(|c| c.is_uppercase()).unwrap_or(false);
+        if capitalized && tok.chars().count() >= 2 && tok.chars().any(|c| c.is_alphabetic()) {
+            push(tok.to_string());
+        }
+    }
+    out
+}
+
+fn repair_preserves_protected(draft: &SrtEntry, candidate: &SrtEntry) -> bool {
+    let before = format!("{} {}", draft.text, draft.tts_text.as_deref().unwrap_or(""));
+    let after = format!("{} {}", candidate.text, candidate.tts_text.as_deref().unwrap_or(""));
+    let after_digits = digit_sequences(&after);
+    if digit_sequences(&before)
+        .iter()
+        .any(|d| !after_digits.contains(d))
+    {
+        return false;
+    }
+    let after_tokens = normalized_tokens(&after);
+    !normalized_tokens(&before)
+        .iter()
+        .filter(|t| VIETNAMESE_NEGATIONS.contains(&t.as_str()))
+        .any(|t| !after_tokens.contains(t))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairOutcome {
+    pub cue_index: usize,
+    pub rounds: usize,
+    pub stage: Option<RepairStage>,
+    pub repaired: bool,
+    pub soft_fail: bool,
+}
+
+pub struct BudgetRepair<'a> {
+    pub translator: &'a dyn Translator,
+    pub cfg: &'a AppConfig,
+    pub brief: Option<&'a str>,
+    pub source: &'a [SrtEntry],
+    pub budgets: &'a [UtteranceBudget],
+    pub cancel_flag: &'a AtomicBool,
+}
+
+/// Check every entry against its budget and repair only spoken overflows
+/// beyond the margin: minimal edit first, rewrite second, then stop —
+/// anything still over keeps its full original wording as a soft fail.
+/// Display overruns are soft signals and only get the lossless rewrap.
+pub fn repair_over_budget(
+    ctx: &BudgetRepair<'_>,
+    translated: &mut [SrtEntry],
+    log: &mut dyn FnMut(&str),
+) -> Vec<RepairOutcome> {
+    let translator = ctx.translator;
+    let cfg = ctx.cfg;
+    let brief = ctx.brief;
+    let source = ctx.source;
+    let budgets = ctx.budgets;
+    let cancel_flag = ctx.cancel_flag;
+    let mut outcomes: Vec<RepairOutcome> = translated
+        .iter()
+        .map(|e| RepairOutcome {
+            cue_index: e.index,
+            rounds: 0,
+            stage: None,
+            repaired: false,
+            soft_fail: false,
+        })
+        .collect();
+    if budgets.len() != translated.len() || source.len() != translated.len() {
+        log(&format!(
+            "[budget] skipped: {} entries vs {} budgets vs {} sources",
+            translated.len(),
+            budgets.len(),
+            source.len()
+        ));
+        return outcomes;
+    }
+
+    let checks: Vec<BudgetCheck> = translated
+        .iter()
+        .zip(budgets.iter())
+        .map(|(e, b)| check_budgets(e, b))
+        .collect();
+    let display_over = checks.iter().filter(|c| c.display_over || c.display_line_over).count();
+    let originals: Vec<SrtEntry> = translated.to_vec();
+    let mut pending: Vec<usize> = checks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.needs_spoken_repair)
+        .map(|(i, _)| i)
+        .collect();
+    let over_count = pending.len();
+
+    for stage in [RepairStage::MinimalEdit, RepairStage::Rewrite] {
+        if pending.is_empty() || cancel_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let requests: Vec<RepairRequest> = pending
+            .iter()
+            .map(|&i| RepairRequest {
+                source_text: source[i].text.clone(),
+                draft: translated[i].clone(),
+                budget: budgets[i],
+                stage,
+            })
+            .collect();
+        for req in &requests {
+            let check = check_budgets(&req.draft, &req.budget);
+            log(&format!(
+                "[budget] cue {} over spoken budget ({} > {} syllables), repairing ({})",
+                req.draft.index,
+                check.spoken_syllables,
+                check.spoken_budget_syllables,
+                match stage {
+                    RepairStage::MinimalEdit => "minimal-edit",
+                    RepairStage::Rewrite => "rewrite",
+                }
+            ));
+        }
+        match translator.repair_batch(cfg, brief, &requests) {
+            Ok(candidates) if candidates.len() == requests.len() => {
+                let mut still_pending = Vec::new();
+                let positions = pending.clone();
+                for ((_, candidate), &i) in requests.iter().zip(candidates).zip(positions.iter()) {
+                    outcomes[i].rounds += 1;
+                    if candidate.text.trim().is_empty() {
+                        log(&format!(
+                            "[budget] cue {} repair rejected: empty candidate",
+                            candidate.index
+                        ));
+                        still_pending.push(i);
+                        continue;
+                    }
+                    if !repair_preserves_protected(&translated[i], &candidate) {
+                        log(&format!(
+                            "[budget] cue {} repair rejected: protected item dropped",
+                            candidate.index
+                        ));
+                        still_pending.push(i);
+                        continue;
+                    }
+                    let was_index = candidate.index;
+                    translated[i] = candidate;
+                    translated[i].index = was_index;
+                    if check_budgets(&translated[i], &budgets[i]).needs_spoken_repair {
+                        still_pending.push(i);
+                    } else {
+                        outcomes[i].repaired = true;
+                        outcomes[i].stage = Some(stage);
+                    }
+                }
+                pending = still_pending;
+            }
+            Ok(_) => {
+                log("[budget] repair failed: candidate count mismatch, keeping wording");
+                break;
+            }
+            Err(err) => {
+                log(&format!("[budget] repair unavailable ({err}), keeping wording"));
+                break;
+            }
+        }
+    }
+
+    for &i in &pending {
+        outcomes[i].soft_fail = true;
+        translated[i] = originals[i].clone();
+        log(&format!(
+            "[budget] cue {} soft-fail: still over spoken budget, kept full wording",
+            translated[i].index
+        ));
+    }
+
+    for entry in translated.iter_mut() {
+        entry.text = rewrap_display_text(&entry.text);
+    }
+
+    let repaired = outcomes.iter().filter(|o| o.repaired).count();
+    let minimal = outcomes
+        .iter()
+        .filter(|o| o.stage == Some(RepairStage::MinimalEdit))
+        .count();
+    let rewrite = outcomes
+        .iter()
+        .filter(|o| o.stage == Some(RepairStage::Rewrite))
+        .count();
+    let soft_fail = outcomes.iter().filter(|o| o.soft_fail).count();
+    log(&format!(
+        "[budget] checked {} utterances ({} display-over soft), {} over spoken budget, \
+         {} repaired (minimal-edit {}, rewrite {}), {} soft-fail kept full wording",
+        translated.len(),
+        display_over,
+        over_count,
+        repaired,
+        minimal,
+        rewrite,
+        soft_fail
+    ));
+    outcomes
+}
+
+/// Duration in seconds of a WAV byte stream, from its fmt/data chunks.
+pub fn wav_duration_secs(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut byte_rate: Option<f64> = None;
+    let mut data_bytes: Option<f64> = None;
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let body_start = offset + 8;
+        if chunk_id == b"fmt " && chunk_size >= 12 && body_start + 12 <= bytes.len() {
+            let rate = u32::from_le_bytes([
+                bytes[body_start + 8],
+                bytes[body_start + 9],
+                bytes[body_start + 10],
+                bytes[body_start + 11],
+            ]);
+            if rate > 0 {
+                byte_rate = Some(rate as f64);
+            }
+        } else if chunk_id == b"data" {
+            data_bytes = Some(chunk_size as f64);
+            break;
+        }
+        offset = body_start + chunk_size + (chunk_size % 2);
+    }
+    match (byte_rate, data_bytes) {
+        (Some(rate), Some(data)) if rate > 0.0 => Some(data / rate),
+        _ => None,
+    }
 }
 
 pub fn compress_internal_silence(samples: &[i16], target_samples: usize, sample_rate: usize) -> Vec<i16> {

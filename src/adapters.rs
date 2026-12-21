@@ -1615,3 +1615,34 @@ pub fn fetch_ninerouter_models(url: &str, key: &str) -> Result<Vec<String>, Stri
     ids.dedup();
     Ok(ids)
 }
+
+/// Shared startup-race retry budget: the app often launches before the local
+/// API server (e.g. 9Router) is listening, so both the environment probe and
+/// the model fetch poll with the same window (~3 minutes) instead of giving
+/// up after a few seconds.
+pub const API_RETRY_MAX_ATTEMPTS: usize = 40;
+pub const API_RETRY_DELAY: Duration = Duration::from_secs(3);
+
+/// Fetch models, retrying while the API server is still coming up.
+/// Returns the models and how many retries were needed (0 = first try).
+pub fn fetch_ninerouter_models_with_retry(
+    url: &str,
+    key: &str,
+    max_attempts: usize,
+    delay: Duration,
+) -> Result<(Vec<String>, usize), String> {
+    let max_attempts = max_attempts.max(1);
+    let mut last_err = String::new();
+    for attempt in 0..max_attempts {
+        match fetch_ninerouter_models(url, key) {
+            Ok(models) => return Ok((models, attempt)),
+            Err(e) => {
+                last_err = e;
+                if attempt + 1 < max_attempts {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+    Err(last_err)
+}

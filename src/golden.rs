@@ -123,12 +123,15 @@ pub struct MqmLabel {
     pub evidence: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GoldenRunOptions {
     pub split: SplitFilter,
     pub limit_cues: Option<usize>,
     pub bootstrap_reps: usize,
     pub bootstrap_seed: u64,
+    /// Frozen per-cue candidate texts (ticket 07): when set, the harness
+    /// measures these texts and makes no translator calls at all.
+    pub frozen_texts: Option<Vec<PerCueTexts>>,
 }
 
 impl Default for GoldenRunOptions {
@@ -138,6 +141,7 @@ impl Default for GoldenRunOptions {
             limit_cues: None,
             bootstrap_reps: 2000,
             bootstrap_seed: 0x9e37_79b9_7f4a_7c15,
+            frozen_texts: None,
         }
     }
 }
@@ -360,12 +364,26 @@ pub struct JudgeSummary {
     pub improvement_ci95_c_vs_b_per_100: Option<(f64, f64)>,
 }
 
+/// One cue's candidate Displayed Texts for arms A/B/C, exactly as measured.
+/// Field names match the rating-packet builder (`build_packet.py`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerCueTexts {
+    pub cue_id: String,
+    pub a: String,
+    pub b: String,
+    pub c: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoldenReport {
     pub schema_version: u32,
     pub dataset_name: String,
     pub split: String,
     pub cues_per_arm: usize,
+    /// Per-cue arm candidate texts in selected-cue order (additive in
+    /// ticket 07; consumed by the human MQM rating packet builder).
+    #[serde(default)]
+    pub per_cue_texts: Vec<PerCueTexts>,
     pub lessons: Vec<LessonBriefReport>,
     pub arm_a: ArmReport,
     pub arm_b: ArmReport,
@@ -441,6 +459,36 @@ pub fn load_mqm_labels(path: &std::path::Path) -> Result<Vec<MqmLabel>, String> 
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read MQM labels {}: {e}", path.display()))?;
     parse_mqm_labels(&raw)
+}
+
+/// Parses a frozen-texts file: either a bare `[{cue_id, a, b, c}]` list or
+/// an object wrapping it under `per_cue_texts` (the `GoldenReport` shape).
+pub fn parse_frozen_texts(raw: &str) -> Result<Vec<PerCueTexts>, String> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Shape {
+        List(Vec<PerCueTexts>),
+        Object { per_cue_texts: Vec<PerCueTexts> },
+    }
+    let shape: Shape =
+        serde_json::from_str(raw).map_err(|e| format!("invalid frozen texts JSON: {e}"))?;
+    let texts = match shape {
+        Shape::List(v) => v,
+        Shape::Object { per_cue_texts } => per_cue_texts,
+    };
+    let mut seen = HashSet::new();
+    for t in &texts {
+        if !seen.insert(t.cue_id.clone()) {
+            return Err(format!("duplicate cue_id in frozen texts: {}", t.cue_id));
+        }
+    }
+    Ok(texts)
+}
+
+pub fn load_frozen_texts(path: &std::path::Path) -> Result<Vec<PerCueTexts>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read frozen texts {}: {e}", path.display()))?;
+    parse_frozen_texts(&raw)
 }
 
 pub fn paired_bootstrap_ci_per_100(diffs: &[f64], reps: usize, seed: u64) -> (f64, f64) {
@@ -872,6 +920,32 @@ pub fn run_paired_experiment(
     if cues.is_empty() {
         return Err("no golden cues selected for this split/limit".to_string());
     }
+    // Frozen-texts mode (ticket 07): every selected cue must be present in
+    // the file — fail loudly instead of silently regenerating its texts.
+    let frozen_by_id: Option<HashMap<String, PerCueTexts>> = match &options.frozen_texts {
+        None => None,
+        Some(texts) => {
+            let mut map: HashMap<String, PerCueTexts> = HashMap::with_capacity(texts.len());
+            for t in texts {
+                if map.insert(t.cue_id.clone(), t.clone()).is_some() {
+                    return Err(format!("duplicate cue_id in frozen texts: {}", t.cue_id));
+                }
+            }
+            let missing: Vec<&str> = cues
+                .iter()
+                .filter(|c| !map.contains_key(&c.id))
+                .map(|c| c.id.as_str())
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "--golden-texts is missing frozen texts for {} selected cue(s): {}",
+                    missing.len(),
+                    missing.join(", ")
+                ));
+            }
+            Some(map)
+        }
+    };
     // Group by lesson, preserving first-appearance order.
     let mut lesson_order: Vec<String> = Vec::new();
     let mut by_lesson: HashMap<String, Vec<GoldenCue>> = HashMap::new();
@@ -887,6 +961,9 @@ pub fn run_paired_experiment(
     let mut translated_a: Vec<SrtEntry> = Vec::new();
     let mut translated_b: Vec<SrtEntry> = Vec::new();
     let mut translated_c: Vec<SrtEntry> = Vec::new();
+    // Displayed Texts per arm, keyed by cue id; emitted in selected-cue
+    // order below (the translated vecs are lesson-grouped).
+    let mut per_cue_by_id: HashMap<String, PerCueTexts> = HashMap::new();
     let mut display_parts_a: Vec<DisplayReport> = Vec::new();
     let mut display_parts_b: Vec<DisplayReport> = Vec::new();
     let mut display_parts_c: Vec<DisplayReport> = Vec::new();
@@ -901,71 +978,114 @@ pub fn run_paired_experiment(
             .map(|c| c.lesson_title.clone())
             .unwrap_or_default();
 
-        let (brief, brief_generated) = match translator.generate_brief(cfg, &title, &entries) {
-            Ok(raw) if !raw.trim().is_empty() => (Some(raw.trim().to_string()), true),
-            Ok(_) => {
-                errors.push(format!("lesson {lesson_id}: brief generation returned empty brief"));
-                (None, false)
-            }
-            Err(e) => {
-                errors.push(format!("lesson {lesson_id}: brief generation failed: {e}"));
-                (None, false)
-            }
-        };
-        lesson_terms.push(brief.as_deref().map(brief_terms).unwrap_or_default());
-        lessons.push(LessonBriefReport {
-            lesson_id: lesson_id.clone(),
-            cue_count: lesson_cues.len(),
-            brief_generated,
-            brief_sha256: brief.as_deref().map(brief_sha256),
-            brief,
-        });
-        let frozen_brief = lessons.last().and_then(|l| l.brief.clone());
-
         let mut out_a: Vec<SrtEntry> = Vec::new();
         let mut out_b: Vec<SrtEntry> = Vec::new();
         let mut out_c: Vec<SrtEntry> = Vec::new();
-        let budgets_all = budgets_for_entries(&entries, DEFAULT_SYLLABLES_PER_SEC);
-        let cancel_flag = AtomicBool::new(false);
-        for (chunk_idx, chunk) in entries.chunks(GOLDEN_BATCH_SIZE).enumerate() {
-            match translator.translate_batch_with_brief(cfg, chunk, None) {
-                Ok(mut v) => out_a.append(&mut v),
-                Err(e) => {
-                    errors.push(format!("lesson {lesson_id} arm A batch failed: {e}"));
-                    out_a.extend(chunk.iter().cloned());
+        if let Some(frozen) = &frozen_by_id {
+            // Frozen-texts mode (ticket 07): no brief generation, no
+            // translation, no repair — measure the recorded candidates.
+            lessons.push(LessonBriefReport {
+                lesson_id: lesson_id.clone(),
+                cue_count: lesson_cues.len(),
+                brief_generated: false,
+                brief: None,
+                brief_sha256: None,
+            });
+            lesson_terms.push(Vec::new());
+            let frozen_entries = |pick: fn(&PerCueTexts) -> &String| -> Vec<SrtEntry> {
+                lesson_cues
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cue)| SrtEntry {
+                        index: i + 1,
+                        start_ms: cue.start_ms,
+                        end_ms: cue.end_ms,
+                        text: frozen
+                            .get(&cue.id)
+                            .map(|t| pick(t).clone())
+                            .unwrap_or_default(),
+                        tts_text: None,
+                    })
+                    .collect()
+            };
+            out_a = frozen_entries(|t| &t.a);
+            out_b = frozen_entries(|t| &t.b);
+            out_c = frozen_entries(|t| &t.c);
+        } else {
+            let (brief, brief_generated) = match translator.generate_brief(cfg, &title, &entries) {
+                Ok(raw) if !raw.trim().is_empty() => (Some(raw.trim().to_string()), true),
+                Ok(_) => {
+                    errors.push(format!("lesson {lesson_id}: brief generation returned empty brief"));
+                    (None, false)
                 }
-            }
-            let mut b_chunk: Vec<SrtEntry> =
-                match translator.translate_batch_with_brief(cfg, chunk, frozen_brief.as_deref()) {
-                    Ok(v) => v,
+                Err(e) => {
+                    errors.push(format!("lesson {lesson_id}: brief generation failed: {e}"));
+                    (None, false)
+                }
+            };
+            lesson_terms.push(brief.as_deref().map(brief_terms).unwrap_or_default());
+            lessons.push(LessonBriefReport {
+                lesson_id: lesson_id.clone(),
+                cue_count: lesson_cues.len(),
+                brief_generated,
+                brief_sha256: brief.as_deref().map(brief_sha256),
+                brief,
+            });
+            let frozen_brief = lessons.last().and_then(|l| l.brief.clone());
+
+            let budgets_all = budgets_for_entries(&entries, DEFAULT_SYLLABLES_PER_SEC);
+            let cancel_flag = AtomicBool::new(false);
+            for (chunk_idx, chunk) in entries.chunks(GOLDEN_BATCH_SIZE).enumerate() {
+                match translator.translate_batch_with_brief(cfg, chunk, None) {
+                    Ok(mut v) => out_a.append(&mut v),
                     Err(e) => {
-                        errors.push(format!("lesson {lesson_id} arm B batch failed: {e}"));
-                        chunk.to_vec()
+                        errors.push(format!("lesson {lesson_id} arm A batch failed: {e}"));
+                        out_a.extend(chunk.iter().cloned());
                     }
-                };
-            out_b.extend(b_chunk.iter().cloned());
-            // Arm C: the briefed arm B output put through the same
-            // deterministic budgets and spoken-overflow repair as the
-            // product path. Repair failures keep B's wording (soft-fail).
-            let offset = chunk_idx * GOLDEN_BATCH_SIZE;
-            let chunk_budgets = &budgets_all[offset..offset + chunk.len()];
-            repair_over_budget(
-                &BudgetRepair {
-                    translator,
-                    cfg,
-                    brief: frozen_brief.as_deref(),
-                    source: chunk,
-                    budgets: chunk_budgets,
-                    cancel_flag: &cancel_flag,
-                },
-                &mut b_chunk,
-                &mut |_| {},
-            );
-            out_c.extend(b_chunk);
+                }
+                let mut b_chunk: Vec<SrtEntry> =
+                    match translator.translate_batch_with_brief(cfg, chunk, frozen_brief.as_deref()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            errors.push(format!("lesson {lesson_id} arm B batch failed: {e}"));
+                            chunk.to_vec()
+                        }
+                    };
+                out_b.extend(b_chunk.iter().cloned());
+                // Arm C: the briefed arm B output put through the same
+                // deterministic budgets and spoken-overflow repair as the
+                // product path. Repair failures keep B's wording (soft-fail).
+                let offset = chunk_idx * GOLDEN_BATCH_SIZE;
+                let chunk_budgets = &budgets_all[offset..offset + chunk.len()];
+                repair_over_budget(
+                    &BudgetRepair {
+                        translator,
+                        cfg,
+                        brief: frozen_brief.as_deref(),
+                        source: chunk,
+                        budgets: chunk_budgets,
+                        cancel_flag: &cancel_flag,
+                    },
+                    &mut b_chunk,
+                    &mut |_| {},
+                );
+                out_c.extend(b_chunk);
+            }
         }
         display_parts_a.push(measure_display(&entries, &out_a));
         display_parts_b.push(measure_display(&entries, &out_b));
         display_parts_c.push(measure_display(&entries, &out_c));
+        for (j, cue) in lesson_cues.iter().enumerate() {
+            per_cue_by_id.insert(
+                cue.id.clone(),
+                PerCueTexts {
+                    cue_id: cue.id.clone(),
+                    a: out_a.get(j).map(|e| e.text.clone()).unwrap_or_default(),
+                    b: out_b.get(j).map(|e| e.text.clone()).unwrap_or_default(),
+                    c: out_c.get(j).map(|e| e.text.clone()).unwrap_or_default(),
+                },
+            );
+        }
         translated_a.extend(out_a);
         translated_b.extend(out_b);
         translated_c.extend(out_c);
@@ -1175,6 +1295,17 @@ pub fn run_paired_experiment(
             SplitFilter::Regression => "regression".to_string(),
         },
         cues_per_arm,
+        per_cue_texts: cues
+            .iter()
+            .map(|cue| {
+                per_cue_by_id.get(&cue.id).cloned().unwrap_or_else(|| PerCueTexts {
+                    cue_id: cue.id.clone(),
+                    a: String::new(),
+                    b: String::new(),
+                    c: String::new(),
+                })
+            })
+            .collect(),
         lessons,
         arm_a: ArmReport {
             display: display_a,
@@ -1470,6 +1601,145 @@ mod tests {
             "no human labels must still emit the blocked verdict, got {:?}",
             report.mqm
         );
+    }
+
+    #[test]
+    fn paired_run_populates_per_cue_texts_in_cue_order() {
+        let set = parse_golden_set(FIXTURE).unwrap();
+        let fake = FakeTranslator::new();
+        let cfg = AppConfig::default();
+        let report = run_paired_experiment(
+            &fake,
+            &cfg,
+            &set,
+            GoldenRunOptions::default(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(report.per_cue_texts.len(), 3, "{:?}", report.per_cue_texts);
+        let ids: Vec<&str> = report
+            .per_cue_texts
+            .iter()
+            .map(|t| t.cue_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["l1-1", "l1-2", "l2-1"]);
+        // Arm A ran without a brief, arm B with one (fake translator wording).
+        assert_eq!(report.per_cue_texts[0].a, "Tôi ăn kẹo rồi chờ");
+        assert_eq!(
+            report.per_cue_texts[0].b,
+            "Tôi ăn marshmallow 42 lần rồi chờ lặng lẽ"
+        );
+        // Arm C repair preserves the displayed text, so C matches B here.
+        assert_eq!(report.per_cue_texts[0].c, report.per_cue_texts[0].b);
+        // The exposed texts are the ones the metrics measured: arm B hits
+        // both must-keep items on l1-1, arm A hits none.
+        assert_eq!(report.arm_b.must_keep.hits, 3);
+        assert_eq!(report.arm_a.must_keep.hits, 0);
+    }
+
+    fn frozen_row(cue: &str, a: &str, b: &str, c: &str) -> PerCueTexts {
+        PerCueTexts {
+            cue_id: cue.to_string(),
+            a: a.to_string(),
+            b: b.to_string(),
+            c: c.to_string(),
+        }
+    }
+
+    #[test]
+    fn frozen_texts_mode_makes_zero_translator_calls_and_measures_frozen_texts() {
+        let set = parse_golden_set(FIXTURE).unwrap();
+        let fake = FakeTranslator::new();
+        let cfg = AppConfig::default();
+        let frozen = vec![
+            frozen_row(
+                "l1-1",
+                "Tôi ăn kẹo marshmallow 42 lần",
+                "",
+                "Tôi ăn marshmallow 42 lần rồi",
+            ),
+            frozen_row(
+                "l1-2",
+                "Rồi tôi chờ lặng lẽ",
+                "Rồi tôi đứng chờ yên lặng",
+                "Rồi tôi chờ",
+            ),
+        ];
+        let human = vec![label("l1-1", ArmKind::A, MqmSeverity::Major)];
+        let report = run_paired_experiment(
+            &fake,
+            &cfg,
+            &set,
+            GoldenRunOptions {
+                split: SplitFilter::Dev,
+                frozen_texts: Some(frozen.clone()),
+                ..GoldenRunOptions::default()
+            },
+            Some(&human),
+            None,
+        )
+        .unwrap();
+
+        // Zero translator calls: no briefs, no translation batches.
+        assert_eq!(*fake.brief_calls.lock().unwrap(), 0);
+        assert!(fake.seen_briefs.lock().unwrap().is_empty());
+        assert!(report.lessons.iter().all(|l| !l.brief_generated && l.brief.is_none()));
+        // The report echoes the frozen texts it measured.
+        assert_eq!(report.per_cue_texts, frozen);
+        // Metrics come from the frozen texts, not the fake translator:
+        // frozen arm A hits both must-keeps on l1-1 (fake A hits none).
+        assert_eq!(report.arm_a.must_keep.checks, 2);
+        assert_eq!(report.arm_a.must_keep.hits, 2);
+        // Frozen arm B has one empty displayed text.
+        assert_eq!(report.arm_b.display.empty_count, 1);
+        // The MQM verdict path also runs over the frozen cue set.
+        let mqm = report.mqm.as_ref().unwrap();
+        assert_eq!(mqm.cues_paired, 2);
+        assert_eq!(mqm.majors_per_100_a, 50.0);
+        assert_ne!(mqm.verdict, MqmVerdict::BlockedOnHumanLabels);
+    }
+
+    #[test]
+    fn frozen_texts_missing_selected_cue_errors_loudly() {
+        let set = parse_golden_set(FIXTURE).unwrap();
+        let fake = FakeTranslator::new();
+        let cfg = AppConfig::default();
+        let frozen = vec![frozen_row("l1-1", "x", "y", "z")];
+        let err = run_paired_experiment(
+            &fake,
+            &cfg,
+            &set,
+            GoldenRunOptions {
+                split: SplitFilter::Dev,
+                frozen_texts: Some(frozen),
+                ..GoldenRunOptions::default()
+            },
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("missing frozen texts"), "unexpected error: {err}");
+        assert!(err.contains("l1-2"), "error must name the missing cue: {err}");
+        // No silent regeneration: the translator was never called.
+        assert_eq!(*fake.brief_calls.lock().unwrap(), 0);
+        assert!(fake.seen_briefs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_frozen_texts_accepts_bare_list_and_wrapped_object() {
+        let list = r#"[{"cue_id":"c1","a":"một","b":"hai","c":"ba"}]"#;
+        let wrapped = r#"{"per_cue_texts":[{"cue_id":"c1","a":"một","b":"hai","c":"ba"}]}"#;
+        let from_list = parse_frozen_texts(list).unwrap();
+        let from_wrapped = parse_frozen_texts(wrapped).unwrap();
+        assert_eq!(from_list, from_wrapped);
+        assert_eq!(from_list[0].b, "hai");
+
+        let dup = r#"[{"cue_id":"c1","a":"x","b":"y","c":"z"},{"cue_id":"c1","a":"x","b":"y","c":"z"}]"#;
+        let err = parse_frozen_texts(dup).unwrap_err();
+        assert!(err.contains("duplicate"), "unexpected error: {err}");
+        assert!(parse_frozen_texts(r#"[{"cue_id":"c1","a":"x"}]"#).is_err());
     }
 
     #[test]

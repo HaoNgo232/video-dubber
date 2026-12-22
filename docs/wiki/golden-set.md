@@ -71,3 +71,12 @@ and same source zips produce a byte-identical file (verified by SHA-256).
   synthesized cue in `DubBatchResponse.spoken_fit`.
 - A run of ≤100 cues is a smoke run: it may gate only gross breakage
   (`smoke_gross_breakage`), never a quality claim.
+- Frozen candidate texts (ticket 07): every golden run JSON carries an
+  additive `per_cue_texts: [{cue_id, a, b, c}]` array — the Displayed Texts
+  as measured, in selected-cue order — feeding the human MQM rating packet.
+  `--golden-texts <file>` replays measurement and the MQM verdict over those
+  frozen texts with zero translator calls (bare list, or a
+  `{per_cue_texts: [...]}` wrapper). A selected cue missing from the file is
+  a hard error naming the missing cues, never a silent regeneration. Frozen
+  runs skip brief generation: lessons report `brief_generated: false` and
+  the glossary/term-consistency signals come back empty.

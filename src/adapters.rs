@@ -2004,6 +2004,7 @@ mod tests {
             end_ms: 4000,
             text: text.to_string(),
             tts_text: None,
+            speaker: None,
         }
     }
 

@@ -79,7 +79,23 @@ fn cue(n: usize) -> GoldenCue {
         must_keep: Vec::new(),
         context_prev: String::new(),
         context_next: String::new(),
+        speaker: None,
     }
+}
+
+#[test]
+fn golden_cue_without_speaker_key_deserializes_as_unknown() {
+    let legacy = r#"{"id":"c1","lesson_id":"l1","lesson_title":"L1","split":"dev",
+        "stratum":"general","source_text":"Hello","reference_vi":"Xin chao",
+        "start_ms":0,"end_ms":1000}"#;
+    let cue: GoldenCue = serde_json::from_str(legacy).expect("legacy golden cue must deserialize");
+    assert_eq!(cue.speaker, None);
+
+    let labeled = r#"{"id":"c1","lesson_id":"l1","lesson_title":"L1","split":"dev",
+        "stratum":"general","source_text":"Hello","reference_vi":"Xin chao",
+        "start_ms":0,"end_ms":1000,"speaker":"alice"}"#;
+    let cue: GoldenCue = serde_json::from_str(labeled).expect("labeled golden cue must deserialize");
+    assert_eq!(cue.speaker, Some("alice".to_string()));
 }
 
 fn dataset() -> GoldenSet {

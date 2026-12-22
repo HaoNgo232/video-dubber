@@ -146,17 +146,33 @@ Limitations, honestly:
   sentence-final where the text continues; text and timing gaps alone
   cannot.
 
-Named follow-up, deliberately not in ticket 08 (2026-12-22): gate
-`merge_short_entries_for_tts` (`src/engine.rs`, the 2000/1000/12000 ms
-merge gates) on weak boundaries plus same-speaker. The research treats
-merge-for-TTS across weak boundaries as the prosody mitigation, and a
-sentence-final boundary must never merge. Today the merge crosses
-sentence-terminal boundaries too, and `SrtEntry` (`src/srt.rs`) carries no
-speaker field, so the same-speaker half needs a data-model extension
-(speaker parsed onto the entry), not a small condition. The follow-up:
-carry speaker on `SrtEntry`, merge only when the previous cue is not
-`sentence_terminal` under this classifier and the speaker matches. Ticket
-08 stays measurement-first and changes no synthesis behavior.
+## Ticket 11 speaker-aware merge gate (2026-12-22)
+
+`merge_short_entries_for_tts` (`src/engine.rs`) now merges only across a
+weak boundary from a compatible speaker. The existing 2000/1000/12000 ms
+duration and gap gates still apply, and on top of them the accumulator
+tail must not classify as `sentence_terminal` under this page's
+classifier (`classify_utterance_boundary_kind` over the accumulator text
+and the candidate cue), and the speakers must be compatible. Compatible
+means not both known and different: `None == None` and `None == Some`
+both merge, so unlabeled SRT (the majority) keeps its old behavior. Only
+two different known speakers block the merge.
+
+`SrtEntry` (`src/srt.rs`) carries `speaker: Option<String>`, a normalized
+key (lowercase, trimmed, whitespace-collapsed) with `None` for unknown.
+It is label-only v1: no diarization, no model calls, no new
+dependencies. `extract_speaker_prefix` recognizes only leading labels —
+`NAME:`, `[NAME]`, `- NAME:`, and `**NAME**` with an optional colon —
+where a label is short (up to 32 chars and 4 words) and digit-free, so
+times such as `12:30` and long sentences with a later colon stay unknown.
+The cue text is kept intact, label included, in display and in written
+SRT; only the key is populated. The companion `dub-batch` input and
+`transcribe-url` output carry an optional `speaker` slot (absent means
+unknown); when a dub-batch cue has no speaker, the server falls back to
+the same prefix extractor on the cue text. The browser extension does
+not send a speaker in v1, so server-side extraction labels companion
+cues. Golden cues carry the same optional field with a serde default, so
+older golden JSON still parses as unknown.
 
 ## Related pages and sources
 

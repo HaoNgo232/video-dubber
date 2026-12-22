@@ -111,6 +111,58 @@ fn derivation_leaves_plain_vietnamese_unchanged() {
         derive_spoken_text("Câu này tiếng Việt thuần.", None, &[]),
         "Câu này tiếng Việt thuần."
     );
+    assert_eq!(
+        derive_spoken_text("Câu này, tiếng Việt thuần.", None, &[]),
+        "Câu này, tiếng Việt thuần."
+    );
+}
+
+#[test]
+fn derivation_turns_trailing_ellipsis_into_trailing_comma() {
+    assert_eq!(
+        derive_spoken_text("gửi tiền vào ngân hàng...", None, &[]),
+        "gửi tiền vào ngân hàng,"
+    );
+    assert_eq!(
+        derive_spoken_text("gửi tiền vào ngân hàng…", None, &[]),
+        "gửi tiền vào ngân hàng,"
+    );
+}
+
+#[test]
+fn derivation_turns_mid_sentence_ellipsis_before_lowercase_into_comma() {
+    assert_eq!(
+        derive_spoken_text("và bạn... là cả ba", None, &[]),
+        "và bạn, là cả ba"
+    );
+    assert_eq!(
+        derive_spoken_text("và bạn … là cả ba", None, &[]),
+        "và bạn, là cả ba"
+    );
+}
+
+#[test]
+fn derivation_collapses_ellipsis_next_to_existing_comma_to_one_comma() {
+    assert_eq!(
+        derive_spoken_text("và bạn,... là cả ba", None, &[]),
+        "và bạn, là cả ba"
+    );
+    assert_eq!(
+        derive_spoken_text("và bạn, ... là cả ba", None, &[]),
+        "và bạn, là cả ba"
+    );
+    assert_eq!(
+        derive_spoken_text("và bạn... , là cả ba", None, &[]),
+        "và bạn, là cả ba"
+    );
+}
+
+#[test]
+fn derivation_drops_leading_ellipsis_and_keeps_displayed_text_unchanged() {
+    let mut e = entry("... và bạn là cả ba ...", None);
+    apply_spoken_derivation(&mut e, &[]);
+    assert_eq!(e.text, "... và bạn là cả ba ...", "displayed text untouched");
+    assert_eq!(e.tts_text.as_deref(), Some("và bạn là cả ba,"));
 }
 
 const LONG_DISPLAY: &str = "đây là câu dịch chứa số 42 và không nên cắt bỏ phần nào cả trong câu dịch này hôm nay thêm một chút nữa cho đủ dài hơn hẳn";

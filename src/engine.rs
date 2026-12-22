@@ -1209,12 +1209,102 @@ fn respell_acronyms_in_text(text: &str) -> String {
         .join(" ")
 }
 
+/// End index of the contiguous ellipsis sequence starting at `start`:
+/// a run of 3+ `.` or a run of `…`, extended over back-to-back runs of
+/// either form. `None` when no ellipsis starts there.
+fn ellipsis_span_end(chars: &[char], start: usize) -> Option<usize> {
+    fn run_end(chars: &[char], mut end: usize, c: char) -> usize {
+        while end < chars.len() && chars[end] == c {
+            end += 1;
+        }
+        end
+    }
+    let mut end = match chars[start] {
+        '…' => run_end(chars, start + 1, '…'),
+        '.' => {
+            let run = run_end(chars, start + 1, '.');
+            if run - start < 3 {
+                return None;
+            }
+            run
+        }
+        _ => return None,
+    };
+    loop {
+        if end >= chars.len() {
+            break;
+        }
+        match chars[end] {
+            '…' => end = run_end(chars, end + 1, '…'),
+            '.' => {
+                let run = run_end(chars, end + 1, '.');
+                if run - end < 3 {
+                    break;
+                }
+                end = run;
+            }
+            _ => break,
+        }
+    }
+    Some(end)
+}
+
+/// Render every ellipsis (`...` or `…`) as a comma pause for voicing.
+/// A trailing ellipsis becomes a trailing comma; a mid-sentence one
+/// before the continuation becomes one comma. An ellipsis next to an
+/// existing comma collapses into that comma, and one after terminal
+/// or clause punctuation adds nothing, so the result never carries
+/// `,,`, `, ,`, or a detached comma. A leading ellipsis with no
+/// preceding text is dropped. Text without an ellipsis is unchanged.
+fn replace_ellipsis_with_comma(text: &str) -> String {
+    if !text.contains("...") && !text.contains('…') {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let Some(span_end) = ellipsis_span_end(&chars, i) else {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        };
+        while out.ends_with(|c: char| c.is_whitespace()) {
+            out.pop();
+        }
+        let mut next = span_end;
+        while next < chars.len() && (chars[next].is_whitespace() || chars[next] == ',') {
+            next += 1;
+        }
+        let has_following = next < chars.len();
+        let has_preceding_text = out.chars().any(|c| c.is_alphanumeric());
+        match out.chars().last() {
+            _ if !has_preceding_text => {}
+            Some(',' | '.' | '!' | '?' | ';' | ':') => {
+                if has_following {
+                    out.push(' ');
+                }
+            }
+            _ => {
+                out.push(',');
+                if has_following {
+                    out.push(' ');
+                }
+            }
+        }
+        i = next;
+    }
+    out
+}
+
 /// Derive Spoken Text from Displayed Text: the wording is the displayed
 /// wording (or the translator's same-wording `tts_text`), with foreign
 /// terms respelled — from the brief terminology table where a term is
 /// listed, else from the translator's own respelling token-for-token,
 /// else by deterministic letter-name respelling for acronyms left in
-/// English spelling. Derivation never shortens the wording; only the
+/// English spelling. An ellipsis in the wording becomes a comma in
+/// Spoken Text, never a literal trail-off; Displayed Text keeps it.
+/// Derivation never shortens the wording; only the
 /// repair loop may condense, and only on spoken overflow.
 pub fn derive_spoken_text(
     displayed_text: &str,
@@ -1260,7 +1350,7 @@ pub fn derive_spoken_text(
     for term in sorted {
         result = replace_term_ci(&result, &term.displayed, &term.spoken);
     }
-    respell_acronyms_in_text(&result)
+    replace_ellipsis_with_comma(&respell_acronyms_in_text(&result))
 }
 
 /// Foreign terms still left in English spelling in a spoken line: brief

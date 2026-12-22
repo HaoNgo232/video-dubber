@@ -727,6 +727,11 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                                     final_ms: duration_ms,
                                     written_ms: duration_ms,
                                     max_speed: state.cfg.max_speed.clamp(1.0, 1.5) as f64,
+                                    cue_ids: Vec::new(),
+                                    start_ms: 0.0,
+                                    audible_end_ms: 0.0,
+                                    trailing_silence_ms: None,
+                                    boundary_kind: None,
                                 });
                             }
                             audio_mime = Some(detect_audio_mime(&bytes).to_string());

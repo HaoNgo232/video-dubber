@@ -126,16 +126,24 @@ Limitations, honestly:
 - Token matching is exact after lowercasing and punctuation trimming. No
   diacritic folding, so unaccented or differently normalized text matches
   fewer rules and falls back to `open_continuation`.
-- Audio prosody is not measured. `UtteranceFitSample` carries no cue ids,
-  no cue text, and no utterance start time, it is per merged utterance
-  rather than per cue, and its `after_silence_ms` is internal-silence
-  compression inside one utterance. Source SRT gaps exist in the display
-  timings but are source timing, not synthesized pause, so they are not
-  used as a pause proxy. The exact future data needed: per utterance, the
-  cue ids it realizes, its start time, its audible end time (hence the
-  trailing silence before the next utterance), and a prosody-reset signal
-  such as end-of-utterance F0. Per-cue synthesis tending to sound
-  sentence-final is the known risk that data would expose; text alone
+- Audio prosody is only proxied, not measured directly. The desktop path
+  records per merged utterance (still not per cue) `cue_ids` (the first
+  merged entry only in v1, a known provenance limitation), `start_ms`,
+  `audible_end_ms`, `trailing_silence_ms` (next utterance start minus
+  audible end, `None` for the last utterance), and the tail's boundary
+  kind from the classifier above. `SpokenFitReport` aggregates counts
+  and medians of that trailing silence for terminal vs non-terminal
+  tails as a pause proxy: a longer pause after a sentence-final tail is
+  consistent with a prosody reset, but the number is a timing gap, never
+  F0. The value is reported raw, so a sub-200ms cue gap can go negative
+  when the 200ms minimum write window overlaps the next start. The
+  companion path is excluded from these medians (`trailing_silence_ms:
+  None`, `boundary_kind: None`): it records untrimmed provider
+  durations, whose padding would inflate the gap. Source SRT gaps are
+  source timing, not synthesized pause, and are not used as a pause
+  proxy anywhere. Still future work: end-of-utterance F0 final-fall over
+  PCM tails, which would show whether per-cue synthesis sounds
+  sentence-final where the text continues; text and timing gaps alone
   cannot.
 
 Named follow-up, deliberately not in ticket 08 (2026-12-22): gate

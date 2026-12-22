@@ -8,7 +8,7 @@ This page records durable user preferences. On 2026-12-21, the user confirmed ea
 
 ## Planner, judge, and testing model
 
-- On 2026-12-21, the user decided that planner and judge work and testing on this feature used only model `ocg/beam-contributor` via the user local 9Router endpoint `http://localhost:20128/v1`, with quota near-unlimited, so agents tested freely. Saved memory `m_f2bbefb657cf`, 2026-12-21.
+- On 2026-12-21, the user decided that planner and judge work and testing on this feature used only model `ocg/beam-contributor` via the user local 9Router endpoint `http://localhost:20128`, with quota near-unlimited, so agents tested freely. Bases with a trailing `/v1` are normalized by the app, so both forms are accepted. Saved memory `m_f2bbefb657cf`, 2026-12-21.
 - On 2026-12-21, the user decided that agents never stored or echoed the API key for that endpoint.
 
 ## Generic product defaults

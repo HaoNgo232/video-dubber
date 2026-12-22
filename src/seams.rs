@@ -266,6 +266,20 @@ impl Default for AppConfig {
     }
 }
 
+/// Base URL with trailing slashes and one trailing `/v1` path segment removed,
+/// so callers can append their own `/v1/...` paths without doubling the segment.
+/// A `/v1` that is part of the host is left alone.
+pub fn normalized_base_url(base: &str) -> &str {
+    let trimmed = base.trim_end_matches('/');
+    let Some(stripped) = trimmed.strip_suffix("/v1") else {
+        return trimmed;
+    };
+    match trimmed.find("://") {
+        Some(scheme_end) if !trimmed[scheme_end + 3..].contains('/') => trimmed,
+        _ => stripped,
+    }
+}
+
 impl AppConfig {
     pub fn tts_mode(model: &str) -> TtsProviderMode {
         if model.eq_ignore_ascii_case("vieneu-tts") || model.starts_with("vieneu:") {
@@ -558,4 +572,46 @@ pub fn check_preflight_api_key(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalized_base_url;
+
+    #[test]
+    fn normalized_base_url_keeps_origin_only_bases() {
+        assert_eq!(normalized_base_url("http://h"), "http://h");
+        assert_eq!(normalized_base_url("http://h/"), "http://h");
+        assert_eq!(
+            normalized_base_url("http://localhost:20128"),
+            "http://localhost:20128"
+        );
+    }
+
+    #[test]
+    fn normalized_base_url_strips_one_trailing_v1_segment() {
+        assert_eq!(
+            normalized_base_url("http://localhost:20128/v1"),
+            "http://localhost:20128"
+        );
+        assert_eq!(
+            normalized_base_url("http://localhost:20128/v1/"),
+            "http://localhost:20128"
+        );
+        assert_eq!(
+            normalized_base_url("http://localhost:20128/v1///"),
+            "http://localhost:20128"
+        );
+        assert_eq!(normalized_base_url("http://h/api/v1"), "http://h/api");
+        assert_eq!(normalized_base_url("http://h/v1/v1"), "http://h/v1");
+    }
+
+    #[test]
+    fn normalized_base_url_leaves_hosts_containing_v1_alone() {
+        assert_eq!(
+            normalized_base_url("http://v1.local:20128"),
+            "http://v1.local:20128"
+        );
+        assert_eq!(normalized_base_url("http://v1"), "http://v1");
+    }
 }

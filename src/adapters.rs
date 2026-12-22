@@ -1,6 +1,6 @@
 use crate::engine::protected_tokens;
 use crate::seams::{
-    AppConfig, AudioProcessor, CriticFinding, CriticRequest, EnvCheckReport,
+    normalized_base_url, AppConfig, AudioProcessor, CriticFinding, CriticRequest, EnvCheckReport,
     GuidedRetranslationRequest, HttpError, LessonItem, MediaAudioDownloader, RepairRequest,
     RepairStage, Transcriber, Translator, TtsEngine, TtsProviderMode, UtteranceBudget,
 };
@@ -325,7 +325,7 @@ pub struct HttpTranslator {
 impl HttpTranslator {
     pub fn new() -> Result<Self, String> {
         let client = Client::builder()
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(300))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self { client })
@@ -336,7 +336,7 @@ impl HttpTranslator {
     fn chat_text(&self, cfg: &AppConfig, system: &str, user: &str) -> Result<String, String> {
         let url = format!(
             "{}/v1/chat/completions",
-            cfg.ninerouter_url.trim_end_matches('/')
+            normalized_base_url(&cfg.ninerouter_url)
         );
         let send = |disable_reasoning: bool| -> Result<reqwest::blocking::Response, String> {
             let mut body = json!({
@@ -356,7 +356,7 @@ impl HttpTranslator {
                 req = req.bearer_auth(cfg.ninerouter_key.trim());
             }
             req.send()
-                .map_err(|e| format!("LLM chat request failed: {}", e))
+                .map_err(|e| format!("LLM chat request failed: {:#}", e))
         };
 
         let mut resp = send(true)?;
@@ -381,7 +381,7 @@ impl HttpTranslator {
         }
         let resp_json: serde_json::Value = resp
             .json()
-            .map_err(|e| format!("Invalid chat JSON response: {}", e))?;
+            .map_err(|e| format!("Invalid chat JSON response: {:#}", e))?;
         resp_json["choices"][0]["message"]["content"]
             .as_str()
             .map(|s| s.to_string())
@@ -782,7 +782,7 @@ impl HttpTtsEngine {
     ) -> Result<Vec<u8>, HttpError> {
         let url = format!(
             "{}/v1/audio/speech",
-            cfg.effective_tts_url().trim_end_matches('/')
+            normalized_base_url(cfg.effective_tts_url())
         );
         let body = json!({
             "model": model,
@@ -1355,7 +1355,7 @@ pub fn check_environment_with_probes<F>(
 where
     F: FnMut(&str, Option<&str>) -> bool,
 {
-    let llm_base = cfg.ninerouter_url.trim().trim_end_matches('/');
+    let llm_base = normalized_base_url(cfg.ninerouter_url.trim());
     let llm_models_url = format!("{}/v1/models", llm_base);
     let ninerouter_ok = probe_http(&llm_models_url, Some(&cfg.ninerouter_key));
 
@@ -1602,7 +1602,7 @@ impl HybridTranscriber {
         } else {
             cfg.stt_model.trim()
         };
-        let endpoint = format!("{}/v1/audio/transcriptions", base_url.trim_end_matches('/'));
+        let endpoint = format!("{}/v1/audio/transcriptions", normalized_base_url(base_url));
 
         let mut last_err = String::new();
         for attempt in 0..3 {
@@ -1932,7 +1932,7 @@ pub fn fetch_ninerouter_models(url: &str, key: &str) -> Result<Vec<String>, Stri
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let endpoint = format!("{}/v1/models", url.trim_end_matches('/'));
+    let endpoint = format!("{}/v1/models", normalized_base_url(url));
     let mut req = client.get(&endpoint);
     if !key.trim().is_empty() {
         req = req.bearer_auth(key.trim());

@@ -117,6 +117,13 @@ pub struct CliArgs {
     /// LLM-judge MQM labels JSON; soft signal only unless calibrated
     #[arg(long)]
     pub judge_labels: Option<String>,
+
+    /// Frozen per-cue candidate texts JSON ({cue_id,a,b,c} list, or an
+    /// object with a per_cue_texts list). When supplied, the golden harness
+    /// measures these texts for every selected cue and makes no translator
+    /// calls; a selected cue missing from the file is a hard error.
+    #[arg(long)]
+    pub golden_texts: Option<String>,
 }
 
 pub fn apply_cli_overrides(cfg: &mut AppConfig, args: &CliArgs) {
@@ -195,7 +202,8 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
 
     if let Some(golden_path) = &args.golden {
         use crate::golden::{
-            load_golden_set, load_mqm_labels, run_paired_experiment, GoldenRunOptions, SplitFilter,
+            load_frozen_texts, load_golden_set, load_mqm_labels, run_paired_experiment,
+            GoldenRunOptions, SplitFilter,
         };
         let split = match args.golden_split.as_deref() {
             None | Some("all") => SplitFilter::All,
@@ -233,6 +241,16 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
             },
             None => None,
         };
+        let frozen_texts = match &args.golden_texts {
+            Some(p) => match load_frozen_texts(std::path::Path::new(p)) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            },
+            None => None,
+        };
         let translator = match crate::adapters::HttpTranslator::new() {
             Ok(t) => t,
             Err(e) => {
@@ -247,6 +265,7 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
             GoldenRunOptions {
                 split,
                 limit_cues: args.golden_limit.or(args.limit),
+                frozen_texts,
                 ..GoldenRunOptions::default()
             },
             human.as_deref(),

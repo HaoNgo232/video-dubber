@@ -643,6 +643,7 @@ fn test_cli_run_with_engine_filter_limit_only_translate_and_exit_codes() {
         golden_limit: None,
         mqm_labels: None,
         judge_labels: None,
+        golden_texts: None,
     };
 
     // 1. Empty filter match -> exit code 1

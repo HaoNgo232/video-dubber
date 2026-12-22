@@ -485,6 +485,24 @@ fn test_cli_parses_tts_url_key_voice_flags() {
 }
 
 #[test]
+fn test_cli_parses_golden_texts_flag() {
+    use clap::Parser;
+    use video_dubber::cli::CliArgs;
+
+    let args = CliArgs::try_parse_from([
+        "video-dubber",
+        "--cli",
+        "--golden",
+        "out.json",
+        "--golden-texts",
+        "frozen.json",
+    ])
+    .expect("CLI flags should parse");
+
+    assert_eq!(args.golden_texts.as_deref(), Some("frozen.json"));
+}
+
+#[test]
 fn test_check_environment_suppresses_tts_and_stt_warnings_when_not_needed() {
     use std::cell::RefCell;
     use video_dubber::adapters::check_environment_with_probes;

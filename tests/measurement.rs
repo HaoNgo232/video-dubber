@@ -191,7 +191,25 @@ fn sample(
         final_ms,
         written_ms,
         max_speed,
+        cue_ids: Vec::new(),
+        start_ms: 0.0,
+        audible_end_ms: 0.0,
+        trailing_silence_ms: None,
+        boundary_kind: None,
     }
+}
+
+fn trailing_sample(
+    trailing_silence_ms: Option<f64>,
+    boundary_kind: Option<CueBoundaryKind>,
+) -> UtteranceFitSample {
+    let mut fitted = sample(1000.0, 800.0, 800.0, 1.0, 800.0, 800.0, 1.5);
+    fitted.cue_ids = vec![7];
+    fitted.start_ms = 1000.0;
+    fitted.audible_end_ms = 1800.0;
+    fitted.trailing_silence_ms = trailing_silence_ms;
+    fitted.boundary_kind = boundary_kind;
+    fitted
 }
 
 #[test]
@@ -232,6 +250,63 @@ fn spoken_fit_truncation_without_cap_does_not_count_as_overflow() {
     assert_eq!(report.truncated_count, 1);
     assert_eq!(report.overflow_after_cap_count, 0);
     assert_eq!(report.atempo_applied_count, 0);
+}
+
+#[test]
+fn trailing_silence_medians_split_by_boundary_and_exclude_none() {
+    use CueBoundaryKind::{MidPhraseCut, OpenContinuation, SentenceTerminal};
+    let samples = vec![
+        trailing_sample(Some(300.0), Some(SentenceTerminal)),
+        trailing_sample(Some(100.0), Some(SentenceTerminal)),
+        trailing_sample(Some(200.0), Some(SentenceTerminal)),
+        trailing_sample(Some(10.0), Some(OpenContinuation)),
+        trailing_sample(Some(30.0), Some(MidPhraseCut)),
+        trailing_sample(None, Some(SentenceTerminal)),
+        trailing_sample(None, None),
+        trailing_sample(Some(9999.0), None),
+    ];
+    let probe = &samples[0];
+    assert_eq!(probe.cue_ids, vec![7]);
+    assert_eq!(probe.start_ms, 1000.0);
+    assert_eq!(probe.audible_end_ms, 1800.0);
+
+    let report = measure_spoken_fit(&samples);
+    assert_eq!(report.trailing_silence_terminal_count, 3);
+    assert_eq!(report.trailing_silence_terminal_median_ms, Some(200.0));
+    assert_eq!(report.trailing_silence_nonterminal_count, 2);
+    assert_eq!(report.trailing_silence_nonterminal_median_ms, Some(20.0));
+}
+
+#[test]
+fn trailing_silence_empty_class_median_is_none() {
+    use CueBoundaryKind::SentenceTerminal;
+    let report = measure_spoken_fit(&[trailing_sample(Some(40.0), Some(SentenceTerminal))]);
+    assert_eq!(report.trailing_silence_terminal_count, 1);
+    assert_eq!(report.trailing_silence_terminal_median_ms, Some(40.0));
+    assert_eq!(report.trailing_silence_nonterminal_count, 0);
+    assert_eq!(report.trailing_silence_nonterminal_median_ms, None);
+
+    let empty = measure_spoken_fit(&[]);
+    assert_eq!(empty.trailing_silence_terminal_count, 0);
+    assert_eq!(empty.trailing_silence_terminal_median_ms, None);
+    assert_eq!(empty.trailing_silence_nonterminal_count, 0);
+    assert_eq!(empty.trailing_silence_nonterminal_median_ms, None);
+}
+
+#[test]
+fn spoken_fit_without_trailing_fields_deserializes_to_default() {
+    let report = measure_spoken_fit(&[]);
+    let mut value = serde_json::to_value(&report).expect("serialize spoken fit");
+    value
+        .as_object_mut()
+        .expect("object")
+        .retain(|key, _| !key.starts_with("trailing_silence"));
+    let back: video_dubber::measurement::SpokenFitReport =
+        serde_json::from_value(value).expect("old spoken fit without trailing fields parses");
+    assert_eq!(back.trailing_silence_terminal_count, 0);
+    assert_eq!(back.trailing_silence_terminal_median_ms, None);
+    assert_eq!(back.trailing_silence_nonterminal_count, 0);
+    assert_eq!(back.trailing_silence_nonterminal_median_ms, None);
 }
 
 #[test]
@@ -524,6 +599,10 @@ fn engine_records_real_spoken_fit_outcomes_into_sidecar() {
     assert_eq!(spoken.atempo_applied_count, 2);
     assert_eq!(spoken.overflow_after_cap_count, 2);
     assert_eq!(spoken.truncated_count, 3);
+    assert_eq!(spoken.trailing_silence_nonterminal_count, 2);
+    assert_eq!(spoken.trailing_silence_nonterminal_median_ms, Some(30.0));
+    assert_eq!(spoken.trailing_silence_terminal_count, 0);
+    assert_eq!(spoken.trailing_silence_terminal_median_ms, None);
     let _ = fs::remove_dir_all(&root);
 }
 

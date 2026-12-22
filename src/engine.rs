@@ -5,8 +5,9 @@ use crate::seams::{
     DISPLAY_MAX_LINE_CHARS, DISPLAY_MAX_LINES,
 };
 use crate::measurement::{
-    measure_cue_integrity_entries, measure_display, measure_spoken_fit, measurement_sidecar_path,
-    write_lesson_measurement, LessonMeasurement, SpokenFitReport, UtteranceFitSample,
+    classify_utterance_boundary_kind, measure_cue_integrity_entries, measure_display,
+    measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement, LessonMeasurement,
+    SpokenFitReport, UtteranceFitSample,
 };
 use crate::srt::{is_valid_srt_artifact, parse_srt_file, write_srt_file, SrtEntry};
 use std::collections::VecDeque;
@@ -702,14 +703,30 @@ impl<'a> DubEngine<'a> {
                 .min(timeline.len().saturating_sub(start_sample))
                 .min(allowed_samples);
 
+            let start_ms = entry.start_ms as f64;
+            let written_ms = write_len as f64 * 1000.0 / SAMPLE_RATE as f64;
+            let audible_end_ms = start_ms + written_ms;
+            let trailing_silence_ms = utterances
+                .get(i + 1)
+                .map(|next| next.start_ms as f64 - audible_end_ms);
+            let boundary_kind = classify_utterance_boundary_kind(
+                &entry.text,
+                utterances.get(i + 1).map(|next| next.text.as_str()),
+            );
+
             fit_samples.push(UtteranceFitSample {
                 allowed_ms,
                 raw_trimmed_ms,
                 after_silence_ms,
                 speed_factor_applied,
                 final_ms: trimmed.len() as f64 * 1000.0 / SAMPLE_RATE as f64,
-                written_ms: write_len as f64 * 1000.0 / SAMPLE_RATE as f64,
+                written_ms,
                 max_speed: max_speed as f64,
+                cue_ids: vec![entry.index],
+                start_ms,
+                audible_end_ms,
+                trailing_silence_ms,
+                boundary_kind: Some(boundary_kind),
             });
 
             if write_len > 0 {

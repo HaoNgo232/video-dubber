@@ -123,6 +123,20 @@ pub(crate) fn percentile95(values: &[f64]) -> Option<f64> {
     Some(sorted[idx])
 }
 
+fn median_ms(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid])
+    } else {
+        Some((sorted[mid - 1] + sorted[mid]) / 2.0)
+    }
+}
+
 fn finalize_display(report: &mut DisplayReport) {
     let events = report.events;
     report.cps_pass_rate = rate(events - report.cps_violations.min(events), events);
@@ -253,6 +267,11 @@ pub struct UtteranceFitSample {
     pub final_ms: f64,
     pub written_ms: f64,
     pub max_speed: f64,
+    pub cue_ids: Vec<usize>,
+    pub start_ms: f64,
+    pub audible_end_ms: f64,
+    pub trailing_silence_ms: Option<f64>,
+    pub boundary_kind: Option<CueBoundaryKind>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -272,6 +291,18 @@ pub struct SpokenFitReport {
     pub overflow_after_cap_rate: f64,
     pub truncated_count: usize,
     pub truncated_rate: f64,
+    #[serde(default)]
+    pub trailing_silence_terminal_count: usize,
+    #[serde(default)]
+    pub trailing_silence_terminal_median_ms: Option<f64>,
+    #[serde(default)]
+    pub trailing_silence_terminal_samples: Vec<f64>,
+    #[serde(default)]
+    pub trailing_silence_nonterminal_count: usize,
+    #[serde(default)]
+    pub trailing_silence_nonterminal_median_ms: Option<f64>,
+    #[serde(default)]
+    pub trailing_silence_nonterminal_samples: Vec<f64>,
 }
 
 const EPS_MS: f64 = 1e-9;
@@ -296,6 +327,13 @@ fn finalize_spoken(report: &mut SpokenFitReport) {
             .cloned()
             .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))));
     }
+    report.trailing_silence_terminal_count = report.trailing_silence_terminal_samples.len();
+    report.trailing_silence_terminal_median_ms =
+        median_ms(&report.trailing_silence_terminal_samples);
+    report.trailing_silence_nonterminal_count =
+        report.trailing_silence_nonterminal_samples.len();
+    report.trailing_silence_nonterminal_median_ms =
+        median_ms(&report.trailing_silence_nonterminal_samples);
 }
 
 /// Deterministic spoken-fit checks over one Lesson's per-utterance outcomes.
@@ -332,6 +370,17 @@ pub fn measure_spoken_fit(samples: &[UtteranceFitSample]) -> SpokenFitReport {
         }
         if s.written_ms + EPS_MS < s.final_ms {
             report.truncated_count += 1;
+        }
+        if let Some(trailing_ms) = s.trailing_silence_ms {
+            match s.boundary_kind {
+                Some(CueBoundaryKind::SentenceTerminal) => {
+                    report.trailing_silence_terminal_samples.push(trailing_ms)
+                }
+                Some(CueBoundaryKind::OpenContinuation | CueBoundaryKind::MidPhraseCut) => {
+                    report.trailing_silence_nonterminal_samples.push(trailing_ms)
+                }
+                None => {}
+            }
         }
     }
     finalize_spoken(&mut report);
@@ -510,6 +559,19 @@ fn classify_cue_boundary(
     (OpenContinuation, "unterminated_tail")
 }
 
+pub(crate) fn classify_utterance_boundary_kind(
+    text: &str,
+    next_text: Option<&str>,
+) -> CueBoundaryKind {
+    let tokens = integrity_tokens(text);
+    let next_tokens = next_text.map(integrity_tokens);
+    let next_first = next_tokens
+        .as_ref()
+        .and_then(|t| t.first())
+        .map(String::as_str);
+    classify_cue_boundary(text, &tokens, next_first).0
+}
+
 fn finalize_integrity(report: &mut CueIntegrityReport) {
     let classified = report.terminal_count + report.open_count + report.cut_count;
     report.terminal_rate = rate(report.terminal_count, classified);
@@ -662,6 +724,10 @@ fn aggregate_spoken(reports: &[&SpokenFitReport]) -> Option<SpokenFitReport> {
         out.speed_factor_over_1_4_count += r.speed_factor_over_1_4_count;
         out.overflow_after_cap_count += r.overflow_after_cap_count;
         out.truncated_count += r.truncated_count;
+        out.trailing_silence_terminal_samples
+            .extend(r.trailing_silence_terminal_samples.iter().copied());
+        out.trailing_silence_nonterminal_samples
+            .extend(r.trailing_silence_nonterminal_samples.iter().copied());
     }
     finalize_spoken(&mut out);
     Some(out)

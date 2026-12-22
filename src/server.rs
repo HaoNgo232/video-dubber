@@ -746,6 +746,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                                     audible_end_ms: 0.0,
                                     trailing_silence_ms: None,
                                     boundary_kind: None,
+                                    f0_fall_semitones: None,
                                 });
                             }
                             audio_mime = Some(detect_audio_mime(&bytes).to_string());

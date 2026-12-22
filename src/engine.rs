@@ -5,9 +5,9 @@ use crate::seams::{
     DISPLAY_MAX_LINE_CHARS, DISPLAY_MAX_LINES,
 };
 use crate::measurement::{
-    classify_utterance_boundary_kind, measure_cue_integrity_entries, measure_display,
-    measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement, CueBoundaryKind,
-    LessonMeasurement, SpokenFitReport, UtteranceFitSample,
+    classify_utterance_boundary_kind, estimate_f0_fall_semitones, measure_cue_integrity_entries,
+    measure_display, measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement,
+    CueBoundaryKind, LessonMeasurement, SpokenFitReport, UtteranceFitSample,
 };
 use crate::srt::{is_valid_srt_artifact, parse_srt_file, write_srt_file, SrtEntry};
 use std::collections::VecDeque;
@@ -713,6 +713,8 @@ impl<'a> DubEngine<'a> {
                 &entry.text,
                 utterances.get(i + 1).map(|next| next.text.as_str()),
             );
+            let f0_fall_semitones =
+                estimate_f0_fall_semitones(&trimmed, SAMPLE_RATE as u32);
 
             fit_samples.push(UtteranceFitSample {
                 allowed_ms,
@@ -727,6 +729,7 @@ impl<'a> DubEngine<'a> {
                 audible_end_ms,
                 trailing_silence_ms,
                 boundary_kind: Some(boundary_kind),
+                f0_fall_semitones,
             });
 
             if write_len > 0 {

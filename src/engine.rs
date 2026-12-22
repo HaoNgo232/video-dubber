@@ -609,44 +609,52 @@ impl<'a> DubEngine<'a> {
             // terms remain instead of voicing them raw. Wording is unchanged.
             let spoken_source = derive_spoken_text(&entry.text, entry.tts_text.as_deref(), &[]);
             let clean_text = sanitize_tts_text(&spoken_source);
-            let raw_bytes = match self.call_tts_with_fallback(
-                cfg,
-                &clean_text,
-                &mut active_tts_model,
-                cancel_flag,
-                log,
-            ) {
-                Ok(b) => b,
-                Err(err) => {
-                    let is_cancelled = cancel_flag.load(Ordering::Relaxed);
-                    return LessonResult {
-                        title: lesson.rel_title.clone(),
-                        status: if is_cancelled { "cancelled" } else { "error" }.to_string(),
-                        translated_cues: vi_entries.len(),
-                        synthesized_utterances: i,
-                        active_tts_model,
-                        error: Some(if is_cancelled {
-                            "Đã dừng theo yêu cầu".to_string()
-                        } else {
-                            err
-                        }),
-                    };
+            // Long utterances are synthesized as capped segments; each
+            // segment's decoded PCM is concatenated into this slot below.
+            let mut segment_audio: Vec<Vec<u8>> = Vec::new();
+            for segment in split_long_tts_text(&clean_text) {
+                match self.call_tts_with_fallback(
+                    cfg,
+                    &segment,
+                    &mut active_tts_model,
+                    cancel_flag,
+                    log,
+                ) {
+                    Ok(b) => segment_audio.push(b),
+                    Err(err) => {
+                        let is_cancelled = cancel_flag.load(Ordering::Relaxed);
+                        return LessonResult {
+                            title: lesson.rel_title.clone(),
+                            status: if is_cancelled { "cancelled" } else { "error" }.to_string(),
+                            translated_cues: vi_entries.len(),
+                            synthesized_utterances: i,
+                            active_tts_model,
+                            error: Some(if is_cancelled {
+                                "Đã dừng theo yêu cầu".to_string()
+                            } else {
+                                err
+                            }),
+                        };
+                    }
                 }
-            };
+            }
 
-            let decoded = match self.audio.decode_pcm_s16le(&raw_bytes, None) {
-                Ok(s) => s,
-                Err(err) => {
-                    return LessonResult {
-                        title: lesson.rel_title.clone(),
-                        status: "error".to_string(),
-                        translated_cues: vi_entries.len(),
-                        synthesized_utterances: i,
-                        active_tts_model,
-                        error: Some(err),
-                    };
+            let mut decoded: Vec<i16> = Vec::new();
+            for bytes in &segment_audio {
+                match self.audio.decode_pcm_s16le(bytes, None) {
+                    Ok(samples) => decoded.extend(samples),
+                    Err(err) => {
+                        return LessonResult {
+                            title: lesson.rel_title.clone(),
+                            status: "error".to_string(),
+                            translated_cues: vi_entries.len(),
+                            synthesized_utterances: i,
+                            active_tts_model,
+                            error: Some(err),
+                        };
+                    }
                 }
-            };
+            }
 
             let mut trimmed = trim_pcm_silence(&decoded).to_vec();
             let raw_trimmed_ms = trimmed.len() as f64 * 1000.0 / SAMPLE_RATE as f64;
@@ -677,13 +685,19 @@ impl<'a> DubEngine<'a> {
             if dur_ms > allowed_ms {
                 let factor = ((dur_ms / allowed_ms) as f32).min(max_speed);
                 if factor > 1.02 {
-                    match self.audio.decode_pcm_s16le(&raw_bytes, Some(factor)) {
-                        Ok(fast_decoded) => {
-                            let fast_trimmed = trim_pcm_silence(&fast_decoded);
-                            trimmed = compress_internal_silence(fast_trimmed, allowed_samples, SAMPLE_RATE);
-                            speed_factor_applied = factor as f64;
+                    let mut fast_decoded: Vec<i16> = Vec::new();
+                    let mut decode_err: Option<String> = None;
+                    for bytes in &segment_audio {
+                        match self.audio.decode_pcm_s16le(bytes, Some(factor)) {
+                            Ok(samples) => fast_decoded.extend(samples),
+                            Err(err) => {
+                                decode_err = Some(err);
+                                break;
+                            }
                         }
-                        Err(err) => {
+                    }
+                    match decode_err {
+                        Some(err) => {
                             return LessonResult {
                                 title: lesson.rel_title.clone(),
                                 status: "error".to_string(),
@@ -692,6 +706,11 @@ impl<'a> DubEngine<'a> {
                                 active_tts_model,
                                 error: Some(err),
                             };
+                        }
+                        None => {
+                            let fast_trimmed = trim_pcm_silence(&fast_decoded);
+                            trimmed = compress_internal_silence(fast_trimmed, allowed_samples, SAMPLE_RATE);
+                            speed_factor_applied = factor as f64;
                         }
                     }
                 }
@@ -2309,4 +2328,94 @@ pub fn merge_short_entries_for_tts(entries: &[SrtEntry]) -> Vec<SrtEntry> {
         merged.push(e.clone());
     }
     merged
+}
+
+// Gateway speech requests fail above a low per-request text ceiling (one
+// lesson died at 295 UTF-8 bytes after 234-byte requests succeeded), so no
+// single TTS request may carry more than 180 chars / 200 bytes.
+const MAX_TTS_SEGMENT_CHARS: usize = 180;
+const MAX_TTS_SEGMENT_BYTES: usize = 200;
+
+fn tts_segment_within_limits(text: &str) -> bool {
+    text.chars().count() <= MAX_TTS_SEGMENT_CHARS && text.len() <= MAX_TTS_SEGMENT_BYTES
+}
+
+/// Split one sanitized TTS utterance into capped segments for sequential
+/// synthesis into the same timing slot. Splits prefer sentence punctuation,
+/// then `;`, `,`, dashes, then the last space within the caps; a single word
+/// longer than the caps is hard-split at the cap. Joining the segments with
+/// a single space reproduces the input (already whitespace-normalized by
+/// `sanitize_tts_text`), except across a hard-split word.
+pub fn split_long_tts_text(text: &str) -> Vec<String> {
+    if tts_segment_within_limits(text) {
+        return vec![text.to_string()];
+    }
+    let mut segments = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() && !tts_segment_within_limits(rest) {
+        let split = tts_split_point(rest);
+        let first = rest[..split].trim();
+        if !first.is_empty() {
+            segments.push(first.to_string());
+        }
+        rest = rest[split..].trim();
+    }
+    if !rest.is_empty() {
+        segments.push(rest.to_string());
+    }
+    if segments.is_empty() {
+        vec![text.to_string()]
+    } else {
+        segments
+    }
+}
+
+fn tts_split_point(rest: &str) -> usize {
+    // Longest prefix within both caps (byte index just past its last char).
+    let mut limit_end = 0;
+    for (char_count, (idx, ch)) in rest.char_indices().enumerate() {
+        if char_count + 1 > MAX_TTS_SEGMENT_CHARS || idx + ch.len_utf8() > MAX_TTS_SEGMENT_BYTES {
+            break;
+        }
+        limit_end = idx + ch.len_utf8();
+    }
+    if limit_end == 0 {
+        // Unreachable for a non-empty rest (one char always fits), but never
+        // return 0: the caller must make progress.
+        return rest.chars().next().map_or(0, |c| c.len_utf8());
+    }
+
+    // Last boundary of a kind within the limit; sentence punctuation, `;`,
+    // and `,` need following whitespace so decimals/number groups stay whole.
+    let last_boundary = |accept: fn(char) -> bool, need_space_after: bool| -> Option<usize> {
+        let mut best = None;
+        let mut chars = rest.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            let end = idx + ch.len_utf8();
+            if end > limit_end {
+                break;
+            }
+            if accept(ch)
+                && (!need_space_after
+                    || chars.peek().is_some_and(|&(_, next)| next.is_whitespace()))
+            {
+                best = Some(end);
+            }
+        }
+        best
+    };
+
+    last_boundary(|c| matches!(c, '.' | '!' | '?' | '…'), true)
+        .or_else(|| last_boundary(|c| c == ';', true))
+        .or_else(|| last_boundary(|c| c == ',', true))
+        .or_else(|| last_boundary(|c| matches!(c, '—' | '–'), false))
+        .or_else(|| {
+            rest[..limit_end]
+                .char_indices()
+                .filter(|&(_, c)| c.is_whitespace())
+                .map(|(idx, _)| idx)
+                .next_back()
+        })
+        .filter(|&split| !rest[..split].trim().is_empty())
+        .unwrap_or(limit_end)
 }

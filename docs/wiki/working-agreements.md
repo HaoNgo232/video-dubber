@@ -19,6 +19,10 @@ This page records durable user preferences. On 2026-12-21, the user confirmed ea
 
 - On 2026-12-21, the user confirmed the EA delegation pattern: the main session delegated to fresh-context subagents and relayed their results.
 
+## TTS request size
+
+- Long TTS utterances are split into segments of at most 180 chars / 200 UTF-8 bytes before synthesis (`split_long_tts_text` in `src/engine.rs`) because gateway speech requests have a low per-request ceiling. The segment audio is concatenated into the utterance's existing timing slot, so utterance count and timings are unchanged.
+
 ## Related pages and sources
 
 - [Dubbing Quality Decisions](dubbing-quality-decisions.md)

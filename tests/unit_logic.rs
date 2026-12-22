@@ -1,7 +1,8 @@
 use video_dubber::adapters::{check_environment, scan_course};
 use video_dubber::seams::AppConfig;
 use video_dubber::engine::{
-    apply_edge_fade, compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence,
+    apply_edge_fade, compress_internal_silence, merge_short_entries_for_tts, split_long_tts_text,
+    trim_pcm_silence,
 };
 use video_dubber::srt::{
     extract_speaker_prefix, format_timestamp_ms, parse_srt_file, parse_srt_str,
@@ -250,6 +251,68 @@ fn test_merge_short_entries_speaker_and_boundary_gate() {
     let merged = merge_short_entries_for_tts(&terminal_same);
     assert_eq!(merged.len(), 2);
     assert_eq!(merged[0].text, "Done.");
+}
+
+fn assert_tts_segments_within_caps(segments: &[String]) {
+    for segment in segments {
+        assert!(!segment.is_empty());
+        assert!(segment.chars().count() <= 180, "segment too long: {segment}");
+        assert!(segment.len() <= 200, "segment too many bytes: {segment}");
+    }
+}
+
+#[test]
+fn test_split_long_tts_text_short_unchanged() {
+    let short = "Xin chào, đây là một câu ngắn.";
+    assert_eq!(split_long_tts_text(short), vec![short.to_string()]);
+    assert_eq!(split_long_tts_text(""), vec![String::new()]);
+}
+
+#[test]
+fn test_split_long_tts_text_culprit_shaped() {
+    // Shape of the lesson-killing utterance: ~220 chars / ~295 UTF-8 bytes
+    // with commas and Vietnamese diacritics.
+    let culprit = "Khi nhìn thấy tín hiệu đỏ trên màn hình, người điều khiển cần dừng lại ngay, kiểm tra lại toàn bộ hệ thống, rồi mới tiếp tục quá trình vận hành bình thường cho đến khi mọi chỉ số đều trở về trạng thái an toàn ban đầu.";
+    assert!(culprit.chars().count() > 180);
+    assert!(culprit.len() > 200);
+    let segments = split_long_tts_text(culprit);
+    assert!(segments.len() >= 2);
+    assert_tts_segments_within_caps(&segments);
+    assert_eq!(segments.join(" "), culprit);
+}
+
+#[test]
+fn test_split_long_tts_text_sentence_boundary_first() {
+    // The sentence ends long before the text cap, with later commas in the
+    // tail: the split must land on the sentence boundary, not a later comma.
+    let text = "Câu đầu tiên kết thúc tại đây. Phần còn lại kéo dài với nhiều phẩy, phẩy thứ hai ở giữa câu, và phẩy thứ ba gần cuối câu để kiểm tra thứ tự ưu tiên khi chia nhỏ.";
+    assert!(text.len() > 200);
+    let segments = split_long_tts_text(text);
+    assert!(segments.len() >= 2);
+    assert_eq!(segments[0], "Câu đầu tiên kết thúc tại đây.");
+    assert_tts_segments_within_caps(&segments);
+    assert_eq!(segments.join(" "), text);
+}
+
+#[test]
+fn test_split_long_tts_text_single_long_word_hard_splits() {
+    let word = "a".repeat(500);
+    let segments = split_long_tts_text(&word);
+    assert!(segments.len() >= 3);
+    assert_tts_segments_within_caps(&segments);
+    assert_eq!(segments.concat(), word);
+}
+
+#[test]
+fn test_split_long_tts_text_byte_cap_binds_before_char_cap() {
+    // 179 chars (under the char cap) but 239 UTF-8 bytes (over the byte cap).
+    let text = vec!["tiếng"; 30].join(" ");
+    assert!(text.chars().count() <= 180);
+    assert!(text.len() > 200);
+    let segments = split_long_tts_text(&text);
+    assert!(segments.len() >= 2);
+    assert_tts_segments_within_caps(&segments);
+    assert_eq!(segments.join(" "), text);
 }
 
 #[test]

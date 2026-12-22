@@ -27,7 +27,7 @@ use tungstenite::Message;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn apply_no_window(cmd: &mut Command) {
+pub(crate) fn apply_no_window(cmd: &mut Command) {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 }

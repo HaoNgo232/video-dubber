@@ -4,7 +4,8 @@ use video_dubber::engine::{
     apply_edge_fade, compress_internal_silence, merge_short_entries_for_tts, trim_pcm_silence,
 };
 use video_dubber::srt::{
-    format_timestamp_ms, parse_srt_file, parse_timestamp_ms, write_srt_file, SrtEntry,
+    extract_speaker_prefix, format_timestamp_ms, parse_srt_file, parse_srt_str,
+    parse_timestamp_ms, write_srt_file, SrtEntry,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,20 @@ fn cue(index: usize, start_ms: u64, end_ms: u64, text: &str) -> SrtEntry {
         end_ms,
         text: text.to_string(),
         tts_text: None,
+        speaker: None,
     }
+}
+
+fn speaker_cue(
+    index: usize,
+    start_ms: u64,
+    end_ms: u64,
+    text: &str,
+    speaker: Option<&str>,
+) -> SrtEntry {
+    let mut entry = cue(index, start_ms, end_ms, text);
+    entry.speaker = speaker.map(str::to_string);
+    entry
 }
 
 #[test]
@@ -148,14 +162,16 @@ fn test_merge_short_entries_for_tts() {
     assert_eq!(merged[1].end_ms, 4600);
     assert_eq!(merged[1].text, "again!");
 
-    // Does NOT add extra comma if first cue already ends with punctuation
+    // A sentence-terminal tail never merges, even when short and close.
+    // (Flipped on purpose for ticket 11: this used to merge into "Wait. Okay".)
     let punct_entries = vec![
         cue(1, 0, 1000, "Wait."),
         cue(2, 1200, 2000, "Okay"),
     ];
     let punct_merged = merge_short_entries_for_tts(&punct_entries);
-    assert_eq!(punct_merged.len(), 1);
-    assert_eq!(punct_merged[0].text, "Wait. Okay");
+    assert_eq!(punct_merged.len(), 2);
+    assert_eq!(punct_merged[0].text, "Wait.");
+    assert_eq!(punct_merged[1].text, "Okay");
 
     // Does NOT merge when gap > 1000ms
     let gap_entries = vec![
@@ -182,6 +198,98 @@ fn test_merge_short_entries_for_tts() {
     assert_eq!(exceed_merged.len(), 2);
     assert_eq!(exceed_merged[0].text, "Short start");
     assert_eq!(exceed_merged[1].text, "Very long second cue");
+}
+
+#[test]
+fn test_merge_short_entries_speaker_and_boundary_gate() {
+    // Open (non-terminal) tail with unknown speakers merges as before.
+    let unknown = vec![
+        cue(1, 0, 1000, "Hello"),
+        cue(2, 1200, 2000, "world"),
+    ];
+    let merged = merge_short_entries_for_tts(&unknown);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].text, "Hello, world");
+
+    // Same known speaker with an open tail merges.
+    let same = vec![
+        speaker_cue(1, 0, 1000, "Hello", Some("alice")),
+        speaker_cue(2, 1200, 2000, "world", Some("alice")),
+    ];
+    let merged = merge_short_entries_for_tts(&same);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].text, "Hello, world");
+
+    // Different known speakers with an open tail do NOT merge.
+    let different = vec![
+        speaker_cue(1, 0, 1000, "Hello", Some("alice")),
+        speaker_cue(2, 1200, 2000, "world", Some("bob")),
+    ];
+    let merged = merge_short_entries_for_tts(&different);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].text, "Hello");
+    assert_eq!(merged[1].text, "world");
+
+    // Unknown on either side is compatible and merges.
+    let one_unknown = vec![
+        speaker_cue(1, 0, 1000, "Hello", None),
+        speaker_cue(2, 1200, 2000, "world", Some("bob")),
+    ];
+    assert_eq!(merge_short_entries_for_tts(&one_unknown).len(), 1);
+    let other_unknown = vec![
+        speaker_cue(1, 0, 1000, "Hello", Some("alice")),
+        speaker_cue(2, 1200, 2000, "world", None),
+    ];
+    assert_eq!(merge_short_entries_for_tts(&other_unknown).len(), 1);
+
+    // A sentence-terminal tail blocks the merge even for the same speaker.
+    let terminal_same = vec![
+        speaker_cue(1, 0, 1000, "Done.", Some("alice")),
+        speaker_cue(2, 1200, 2000, "Next", Some("alice")),
+    ];
+    let merged = merge_short_entries_for_tts(&terminal_same);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].text, "Done.");
+}
+
+#[test]
+fn test_extract_speaker_prefix_labels() {
+    // Positives: every supported leading-label shape, normalized.
+    assert_eq!(extract_speaker_prefix("ALICE: Hello there"), Some("alice".to_string()));
+    assert_eq!(
+        extract_speaker_prefix("Alice Smith: Hello"),
+        Some("alice smith".to_string())
+    );
+    assert_eq!(extract_speaker_prefix("- ALICE: Hello"), Some("alice".to_string()));
+    assert_eq!(extract_speaker_prefix("[Alice] Hello"), Some("alice".to_string()));
+    assert_eq!(extract_speaker_prefix("[Alice]: Hello"), Some("alice".to_string()));
+    assert_eq!(extract_speaker_prefix("**Alice** Hello"), Some("alice".to_string()));
+    assert_eq!(extract_speaker_prefix("**Alice**: Hello"), Some("alice".to_string()));
+
+    // Negatives: times, digits, plain sentences, and unlabeled text.
+    assert_eq!(extract_speaker_prefix("12:30 the meeting starts"), None);
+    assert_eq!(extract_speaker_prefix("Alice 12: hello"), None);
+    assert_eq!(
+        extract_speaker_prefix("This is a plain sentence with a later colon: nothing"),
+        None
+    );
+    assert_eq!(extract_speaker_prefix("Hello world"), None);
+    assert_eq!(extract_speaker_prefix(""), None);
+
+    // parse_srt_str populates the key but keeps the displayed text intact.
+    let raw = concat!(
+        "1\n00:00:00,000 --> 00:00:01,500\nALICE: Hello there\n\n",
+        "2\n00:00:02,000 --> 00:00:03,500\n12:30 is the time\n\n",
+        "3\n00:00:04,000 --> 00:00:05,500\nJust a plain line\n",
+    );
+    let entries = parse_srt_str(raw);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].speaker, Some("alice".to_string()));
+    assert_eq!(entries[0].text, "ALICE: Hello there");
+    assert_eq!(entries[1].speaker, None);
+    assert_eq!(entries[1].text, "12:30 is the time");
+    assert_eq!(entries[2].speaker, None);
+    assert_eq!(entries[2].text, "Just a plain line");
 }
 
 #[test]

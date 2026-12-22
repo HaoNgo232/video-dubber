@@ -64,6 +64,8 @@ pub struct GoldenCue {
     pub context_prev: String,
     #[serde(default)]
     pub context_next: String,
+    #[serde(default)]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1014,6 +1016,7 @@ pub fn run_paired_experiment(
                             .map(|t| pick(t).clone())
                             .unwrap_or_default(),
                         tts_text: None,
+                        speaker: cue.speaker.clone(),
                     })
                     .collect()
             };
@@ -1370,6 +1373,7 @@ fn cue_entries(cues: &[GoldenCue]) -> Vec<SrtEntry> {
             end_ms: c.end_ms,
             text: c.source_text.clone(),
             tts_text: None,
+            speaker: c.speaker.clone(),
         })
         .collect()
 }
@@ -1568,6 +1572,7 @@ mod tests {
                         end_ms: c.end_ms,
                         text,
                         tts_text: None,
+                        speaker: None,
                     }
                 })
                 .collect())

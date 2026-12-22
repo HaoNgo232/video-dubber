@@ -30,6 +30,7 @@ fn timed_entry(index: usize, start_ms: u64, end_ms: u64, text: &str) -> SrtEntry
         end_ms,
         text: text.to_string(),
         tts_text: None,
+        speaker: None,
     }
 }
 
@@ -40,6 +41,7 @@ fn entry(text: &str, tts_text: Option<&str>) -> SrtEntry {
         end_ms: 1000,
         text: text.to_string(),
         tts_text: tts_text.map(str::to_string),
+        speaker: None,
     }
 }
 

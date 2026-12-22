@@ -103,6 +103,7 @@ fn bug2_http_translator_invalid_json_utf8_boundary_does_not_panic() {
         end_ms: 1000,
         text: "Hello".to_string(),
         tts_text: None,
+        speaker: None,
     }];
 
     let res = translator.translate_batch(&cfg, &cues);
@@ -140,6 +141,7 @@ fn bug7_http_translator_rejects_duplicate_and_missing_ids() {
             end_ms: 1000,
             text: "Hello".to_string(),
             tts_text: None,
+            speaker: None,
         },
         SrtEntry {
             index: 2,
@@ -147,6 +149,7 @@ fn bug7_http_translator_rejects_duplicate_and_missing_ids() {
             end_ms: 2000,
             text: "Untranslated English cue".to_string(),
             tts_text: None,
+            speaker: None,
         },
     ];
 
@@ -209,6 +212,7 @@ fn bug10_merge_short_entries_does_not_shrink_end_ms_on_overlap() {
             end_ms: 2500,
             text: "First".to_string(),
             tts_text: None,
+            speaker: None,
         },
         SrtEntry {
             index: 2,
@@ -216,6 +220,7 @@ fn bug10_merge_short_entries_does_not_shrink_end_ms_on_overlap() {
             end_ms: 2000,
             text: "Second".to_string(),
             tts_text: None,
+            speaker: None,
         },
     ];
 
@@ -273,6 +278,7 @@ impl Translator for CountingFakeTranslator {
                 end_ms: c.end_ms,
                 text: format!("[VI] {}", c.text),
                 tts_text: None,
+                speaker: None,
             })
             .collect();
         self.translated_count.fetch_add(1, Ordering::SeqCst);
@@ -674,6 +680,7 @@ fn resilience_1_translator_extracts_json_array_ignoring_prose() {
         end_ms: 1000,
         text: "Hello".to_string(),
         tts_text: None,
+        speaker: None,
     }];
 
     let res = translator.translate_batch(&cfg, &cues);
@@ -705,6 +712,7 @@ impl Translator for FlakyTranslator {
                 end_ms: c.end_ms,
                 text: format!("[VI] {}", c.text),
                 tts_text: None,
+                speaker: None,
             })
             .collect())
     }
@@ -828,6 +836,7 @@ fn resilience_4_translator_disables_reasoning_and_falls_back_on_400() {
         end_ms: 1000,
         text: "Hello".to_string(),
         tts_text: None,
+        speaker: None,
     }];
 
     let out = translator
@@ -904,6 +913,7 @@ impl Transcriber for FakeTranscriberOk {
             end_ms: 1500,
             text: "Transcribed English".to_string(),
             tts_text: None,
+            speaker: None,
         }])
     }
 }
@@ -1407,6 +1417,7 @@ fn http_translator_parses_optional_tts_text_for_vietnamese_edge_tts() {
             end_ms: 1000,
             text: "I use Claude to run workflows".to_string(),
             tts_text: None,
+            speaker: None,
         },
         SrtEntry {
             index: 2,
@@ -1414,6 +1425,7 @@ fn http_translator_parses_optional_tts_text_for_vietnamese_edge_tts() {
             end_ms: 2000,
             text: "Hello everyone".to_string(),
             tts_text: None,
+            speaker: None,
         },
     ];
 

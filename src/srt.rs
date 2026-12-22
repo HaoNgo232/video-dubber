@@ -8,6 +8,79 @@ pub struct SrtEntry {
     pub end_ms: u64,
     pub text: String,
     pub tts_text: Option<String>,
+    /// Normalized speaker key (lowercase, trimmed, whitespace-collapsed)
+    /// when a leading label was found in `text` or supplied by the caller.
+    /// `None` means unknown; the merge gate treats unknown as compatible.
+    pub speaker: Option<String>,
+}
+
+/// Lowercases, trims, and collapses whitespace in a speaker key.
+/// Returns `None` for empty input. No label-shape validation here, so
+/// caller-supplied keys such as `speaker_1` survive normalization.
+pub fn normalize_speaker_key(raw: &str) -> Option<String> {
+    let key = raw.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+fn valid_speaker_label(raw: &str) -> Option<String> {
+    let label = raw.trim();
+    if label.is_empty() || label.chars().count() > 32 || label.split_whitespace().count() > 4 {
+        return None;
+    }
+    if label.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if !label.chars().any(|c| c.is_alphabetic()) {
+        return None;
+    }
+    if label
+        .chars()
+        .any(|c| !(c.is_alphabetic() || c.is_whitespace() || matches!(c, '-' | '\'' | '’' | '.')))
+    {
+        return None;
+    }
+    normalize_speaker_key(label)
+}
+
+fn label_tail_ok(rest: &str) -> bool {
+    let rest = rest.strip_prefix(':').unwrap_or(rest);
+    rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace())
+}
+
+/// Extracts a normalized speaker key from a leading label only:
+/// `NAME:`, `[NAME]`, `- NAME:`, or `**NAME**` (each optionally followed
+/// by a colon). Labels must be short (<=32 chars, <=4 words) and contain
+/// no digits, so times like `12:30` and long sentences with a later
+/// colon do not match. The cue text itself is never modified.
+pub fn extract_speaker_prefix(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let close = rest.find(']')?;
+        if !label_tail_ok(&rest[close + 1..]) {
+            return None;
+        }
+        return valid_speaker_label(&rest[..close]);
+    }
+    if let Some(rest) = trimmed.strip_prefix("**") {
+        let close = rest.find("**")?;
+        if !label_tail_ok(&rest[close + 2..]) {
+            return None;
+        }
+        return valid_speaker_label(&rest[..close]);
+    }
+    let candidate_text = match trimmed.strip_prefix('-') {
+        Some(rest) if rest.starts_with(|c: char| c.is_whitespace()) => rest.trim_start(),
+        _ => trimmed,
+    };
+    let colon = candidate_text.find(':')?;
+    if !label_tail_ok(&candidate_text[colon..]) {
+        return None;
+    }
+    valid_speaker_label(&candidate_text[..colon])
 }
 
 pub fn parse_timestamp_ms(ts: &str) -> Option<u64> {
@@ -70,12 +143,14 @@ pub fn parse_srt_str(raw: &str) -> Vec<SrtEntry> {
         };
         let text = lines[2..].join(" ").trim().to_string();
         if !text.is_empty() {
+            let speaker = extract_speaker_prefix(&text);
             entries.push(SrtEntry {
                 index: entries.len() + 1,
                 start_ms,
                 end_ms,
                 text,
                 tts_text: None,
+                speaker,
             });
         }
     }

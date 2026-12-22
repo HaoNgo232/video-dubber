@@ -12,7 +12,9 @@ use video_dubber::engine::FALLBACK_TTS_MODEL;
 use video_dubber::seams::{
     AppConfig, HttpError, MediaAudioDownloader, Transcriber, Translator, TtsEngine,
 };
-use video_dubber::server::{CompanionServer, DEFAULT_COMPANION_PORT};
+use video_dubber::server::{
+    CompanionServer, DubBatchCueInput, TranscribeCueOutput, DEFAULT_COMPANION_PORT,
+};
 use video_dubber::srt::SrtEntry;
 
 struct MockTranslator {
@@ -42,6 +44,7 @@ impl Translator for MockTranslator {
                 end_ms: c.end_ms,
                 text: format!("[vi] {}", c.text),
                 tts_text: None,
+                speaker: None,
             })
             .collect())
     }
@@ -79,6 +82,40 @@ fn test_config() -> AppConfig {
         tts_model: "edge-tts/vi-VN-NamMinhNeural".to_string(),
         ..AppConfig::default()
     }
+}
+
+#[test]
+fn companion_speaker_payload_defaults_and_roundtrips() {
+    // Old payloads without a speaker key deserialize as unknown.
+    let legacy: DubBatchCueInput = serde_json::from_str(
+        r#"{"id":"c1","start_ms":0,"end_ms":1000,"text":"Hello"}"#,
+    )
+    .expect("legacy cue without speaker must deserialize");
+    assert_eq!(legacy.speaker, None);
+
+    let labeled: DubBatchCueInput = serde_json::from_str(
+        r#"{"id":"c2","start_ms":1000,"end_ms":2000,"text":"Hi","speaker":"alice"}"#,
+    )
+    .expect("cue with speaker must deserialize");
+    assert_eq!(labeled.speaker, Some("alice".to_string()));
+
+    // Transcribe output omits the key when unknown and carries it when known.
+    let unknown = TranscribeCueOutput {
+        id: "sub-1".to_string(),
+        start_ms: 0,
+        end_ms: 1000,
+        text: "Hello".to_string(),
+        speaker: None,
+    };
+    let unknown_json = serde_json::to_value(&unknown).expect("serialize unknown cue");
+    assert!(unknown_json.get("speaker").is_none());
+
+    let known = TranscribeCueOutput {
+        speaker: Some("alice".to_string()),
+        ..unknown
+    };
+    let known_json = serde_json::to_value(&known).expect("serialize known cue");
+    assert_eq!(known_json["speaker"], Value::String("alice".to_string()));
 }
 
 #[test]
@@ -593,6 +630,7 @@ impl Transcriber for MockTranscriber {
                 end_ms: 2100,
                 text: "First spoken sentence.".to_string(),
                 tts_text: None,
+                speaker: None,
             },
             SrtEntry {
                 index: 2,
@@ -600,6 +638,7 @@ impl Transcriber for MockTranscriber {
                 end_ms: 4800,
                 text: "Second spoken sentence.".to_string(),
                 tts_text: None,
+                speaker: None,
             },
         ])
     }

@@ -6,8 +6,8 @@ use crate::seams::{
 };
 use crate::measurement::{
     classify_utterance_boundary_kind, measure_cue_integrity_entries, measure_display,
-    measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement, LessonMeasurement,
-    SpokenFitReport, UtteranceFitSample,
+    measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement, CueBoundaryKind,
+    LessonMeasurement, SpokenFitReport, UtteranceFitSample,
 };
 use crate::srt::{is_valid_srt_artifact, parse_srt_file, write_srt_file, SrtEntry};
 use std::collections::VecDeque;
@@ -2262,7 +2262,23 @@ pub fn merge_short_entries_for_tts(entries: &[SrtEntry]) -> Vec<SrtEntry> {
             let last_dur = last.end_ms.saturating_sub(last.start_ms);
             let gap = e.start_ms.saturating_sub(last.end_ms);
             let combined_dur = e.end_ms.saturating_sub(last.start_ms);
-            if last_dur < 2000 && gap <= 1000 && combined_dur <= 12000 {
+            // Merge only across a weak boundary from a compatible speaker:
+            // the accumulator tail must not be sentence-terminal, and the
+            // speakers must not both be known and different. Unknown
+            // (`None`) on either side is compatible, so unlabeled SRT
+            // keeps merging as before.
+            let boundary_kind =
+                classify_utterance_boundary_kind(&last.text, Some(e.text.as_str()));
+            let speakers_compatible = match (&last.speaker, &e.speaker) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            if last_dur < 2000
+                && gap <= 1000
+                && combined_dur <= 12000
+                && boundary_kind != CueBoundaryKind::SentenceTerminal
+                && speakers_compatible
+            {
                 last.end_ms = last.end_ms.max(e.end_ms);
                 // Mirror the displayed join for Spoken Text so every merged
                 // part's respelled wording is voiced, not just the first cue's.

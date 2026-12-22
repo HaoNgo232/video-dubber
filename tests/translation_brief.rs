@@ -26,6 +26,7 @@ fn cue(index: usize, text: &str) -> SrtEntry {
         end_ms: ((index - 1) * 3000 + 2000) as u64,
         text: text.to_string(),
         tts_text: None,
+        speaker: None,
     }
 }
 

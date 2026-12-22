@@ -11,7 +11,7 @@ use crate::seams::{
     AppConfig, MediaAudioDownloader, NoopTranscriber, SyllableRateCache, Transcriber,
     Translator, TtsEngine, TtsProviderMode,
 };
-use crate::srt::SrtEntry;
+use crate::srt::{extract_speaker_prefix, normalize_speaker_key, SrtEntry};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -75,6 +75,8 @@ pub struct DubBatchCueInput {
     pub translated_text: Option<String>,
     #[serde(default)]
     pub tts_text: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -149,6 +151,8 @@ pub struct TranscribeCueOutput {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -553,6 +557,11 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                     end_ms: c.end_ms,
                     text: c.text.clone(),
                     tts_text: None,
+                    speaker: c
+                        .speaker
+                        .as_deref()
+                        .and_then(normalize_speaker_key)
+                        .or_else(|| extract_speaker_prefix(&c.text)),
                 },
             )
         })
@@ -676,6 +685,11 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
             end_ms: c.end_ms,
             text: c.text.clone(),
             tts_text: None,
+            speaker: c
+                .speaker
+                .as_deref()
+                .and_then(normalize_speaker_key)
+                .or_else(|| extract_speaker_prefix(&c.text)),
         })
         .collect();
     let windows: Vec<u64> = (0..window_entries.len())
@@ -937,6 +951,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
                         start_ms: e.start_ms,
                         end_ms: e.end_ms,
                         text: e.text,
+                        speaker: e.speaker,
                     })
                     .collect();
                 let resp = TranscribeUrlResponse {

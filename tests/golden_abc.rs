@@ -1,7 +1,8 @@
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use video_dubber::golden::{
     run_paired_experiment, ArmKind, GoldenCue, GoldenDatasetMeta, GoldenRunOptions, GoldenSet,
-    GoldenSplit, GoldenStratum, MqmLabel, MqmSeverity, MqmStage,
+    GoldenSplit, GoldenStratum, MqmLabel, MqmSeverity, MqmStage, PerCueTexts,
 };
 use video_dubber::seams::{AppConfig, RepairRequest, Translator};
 use video_dubber::srt::SrtEntry;
@@ -166,6 +167,134 @@ fn abc_report_carries_arm_c_soft_signals_and_human_verdict() {
     assert!(judge_summary.soft_only && !judge_summary.may_gate);
     assert_eq!(judge_summary.majors_per_100_c, 25.0);
     assert!(judge_summary.improvement_ci95_c_vs_a_per_100.is_some());
+}
+
+struct CountingTranslator {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Translator for CountingTranslator {
+    fn translate_batch(&self, _cfg: &AppConfig, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(cues.to_vec())
+    }
+
+    fn generate_brief(
+        &self,
+        _cfg: &AppConfig,
+        _title: &str,
+        _opening_cues: &[SrtEntry],
+    ) -> Result<String, String> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok("brief".to_string())
+    }
+
+    fn translate_batch_with_brief(
+        &self,
+        _cfg: &AppConfig,
+        cues: &[SrtEntry],
+        _brief: Option<&str>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(cues.to_vec())
+    }
+
+    fn repair_batch(
+        &self,
+        _cfg: &AppConfig,
+        _brief: Option<&str>,
+        requests: &[video_dubber::seams::RepairRequest],
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(requests.iter().map(|r| r.draft.clone()).collect())
+    }
+}
+
+#[test]
+fn golden_arm_integrity_populated_under_live_fakes() {
+    let report = run(None, None);
+    // The ABC fake emits unpunctuated texts, so every boundary is an open
+    // tail and the single lesson sentence group never closes.
+    assert_eq!(report.arm_a.integrity.cues, 4);
+    assert_eq!(report.arm_a.integrity.open_count, 4);
+    assert_eq!(report.arm_a.integrity.terminal_count, 0);
+    assert_eq!(report.arm_a.integrity.unclosed_groups, 1);
+    assert_eq!(report.arm_b.integrity.cues, 4);
+    assert_eq!(report.arm_b.integrity.open_count, 4);
+    assert_eq!(report.arm_c.integrity.cues, 4);
+}
+
+#[test]
+fn golden_frozen_texts_report_integrity_with_zero_translator_calls() {
+    let frozen = vec![
+        PerCueTexts {
+            cue_id: "c1".to_string(),
+            a: "Tôi nhìn thấy cái".to_string(),
+            b: "Tôi nhìn thấy quyển sách trên bàn.".to_string(),
+            c: "Tôi thấy cái".to_string(),
+        },
+        PerCueTexts {
+            cue_id: "c2".to_string(),
+            a: "sách ở trên bàn.".to_string(),
+            b: "Trời hôm nay rất đẹp.".to_string(),
+            c: "sách.".to_string(),
+        },
+        PerCueTexts {
+            cue_id: "c3".to_string(),
+            a: "Trời hôm nay đẹp.".to_string(),
+            b: "Tôi đi học mỗi ngày.".to_string(),
+            c: "Trời đẹp.".to_string(),
+        },
+        PerCueTexts {
+            cue_id: "c4".to_string(),
+            a: "Tôi đi chợ, và".to_string(),
+            b: "Chúng tôi ăn cơm tối.".to_string(),
+            c: "Tôi đi chợ, và".to_string(),
+        },
+    ];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let translator = CountingTranslator {
+        calls: Arc::clone(&calls),
+    };
+    let options = GoldenRunOptions {
+        frozen_texts: Some(frozen),
+        ..GoldenRunOptions::default()
+    };
+    let report = run_paired_experiment(
+        &translator,
+        &AppConfig::default(),
+        &dataset(),
+        options,
+        None,
+        None,
+    )
+    .expect("frozen paired experiment runs");
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "frozen mode calls no translator");
+
+    let a = &report.arm_a.integrity;
+    assert_eq!(a.cues, 4);
+    assert_eq!(a.terminal_count, 2);
+    assert_eq!(a.open_count, 1);
+    assert_eq!(a.cut_count, 1);
+    assert_eq!(a.cut_cue_ids, vec!["c1".to_string()]);
+    assert_eq!(
+        a.boundaries.iter().find(|b| b.cue_id == "c1").map(|b| b.rule.as_str()),
+        Some("dangling_classifier")
+    );
+    assert_eq!(a.sentence_groups, 2);
+    assert_eq!(a.unclosed_groups, 1);
+    assert_eq!(a.unclosed_group_cue_ids, vec!["c4".to_string()]);
+
+    let b = &report.arm_b.integrity;
+    assert_eq!(b.terminal_count, 4);
+    assert_eq!(b.cut_count, 0);
+    assert_eq!(b.sentence_groups, 4);
+    assert_eq!(b.unclosed_groups, 0);
+
+    let c = &report.arm_c.integrity;
+    assert_eq!(c.terminal_count, 2);
+    assert_eq!(c.cut_count, 1);
+    assert_eq!(c.cut_cue_ids, vec!["c1".to_string()]);
 }
 
 #[test]

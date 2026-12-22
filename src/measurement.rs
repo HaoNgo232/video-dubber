@@ -338,6 +338,261 @@ pub fn measure_spoken_fit(samples: &[UtteranceFitSample]) -> SpokenFitReport {
     report
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CueBoundaryKind {
+    SentenceTerminal,
+    OpenContinuation,
+    MidPhraseCut,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CueBoundary {
+    pub cue_id: String,
+    pub kind: CueBoundaryKind,
+    pub rule: String,
+}
+
+/// Listen-first ("tròn ý") integrity over one ordered run of Displayed Text
+/// cues: purely text-side, deterministic, no model calls. Each non-empty cue
+/// is classified by how it ends (see `classify_cue_boundary` for the rule
+/// list); cues are then grouped into sentences, where a group closes only on
+/// a `sentence_terminal` cue. Rates use classified cues as the denominator;
+/// empty cues count in `cues` but are never classified.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CueIntegrityReport {
+    #[serde(default)]
+    pub cues: usize,
+    #[serde(default)]
+    pub terminal_count: usize,
+    #[serde(default)]
+    pub open_count: usize,
+    #[serde(default)]
+    pub cut_count: usize,
+    #[serde(default)]
+    pub terminal_rate: f64,
+    #[serde(default)]
+    pub open_rate: f64,
+    #[serde(default)]
+    pub cut_rate: f64,
+    #[serde(default)]
+    pub cut_cue_ids: Vec<String>,
+    #[serde(default)]
+    pub boundaries: Vec<CueBoundary>,
+    #[serde(default)]
+    pub sentence_groups: usize,
+    #[serde(default)]
+    pub unclosed_groups: usize,
+    #[serde(default)]
+    pub unclosed_group_cue_ids: Vec<String>,
+}
+
+const DANGLING_CLASSIFIERS: &[&str] = &[
+    "cái", "con", "chiếc", "quyển", "cuốn", "cây", "quả", "trái", "bộ", "đôi", "tờ", "trang",
+    "một", "các", "những", "mọi", "mỗi", "vài", "mấy",
+];
+const DANGLING_PREPOSITIONS: &[&str] = &[
+    "trong", "trên", "dưới", "của", "cho", "với", "tại", "từ", "đến", "về", "bên", "cạnh",
+    "trước", "sau", "giữa", "qua", "theo", "bằng", "nhờ", "vào", "ra", "lên", "xuống", "ở",
+];
+const DANGLING_AUXILIARIES: &[&str] = &[
+    "không", "chưa", "đừng", "sẽ", "đã", "đang", "được", "bị", "phải", "cần", "muốn",
+];
+const TRAILING_CONJUNCTIONS: &[&str] = &[
+    "và", "nhưng", "mà", "vì", "nên", "rồi", "thì", "khi", "nếu", "để", "hoặc", "hay", "còn",
+];
+const TRAILING_SUBORDINATORS: &[&str] = &["rằng", "là"];
+const TRAILING_COMPARATIVES: &[&str] = &["hơn", "như"];
+const NUMBER_WORDS: &[&str] = &[
+    "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín", "mười", "lẻ", "mươi", "trăm",
+    "nghìn", "ngàn", "triệu", "tỷ",
+];
+const NEXT_UNIT_TOKENS: &[&str] = &[
+    "kg", "kilôgam", "kilogram", "gam", "gram", "km", "cm", "mm", "ml", "lít", "lit", "mét", "met",
+    "nghìn", "ngàn",
+    "triệu", "tỷ", "trăm", "mươi", "lẻ", "đồng", "đô", "usd", "vnd", "phần", "tuổi", "ngày",
+    "năm", "tháng", "giờ", "phút", "giây",
+];
+const NUMBER_SCALES: &[&str] = &["trăm", "nghìn", "ngàn", "triệu", "tỷ"];
+
+fn integrity_token(raw: &str) -> String {
+    raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | ':' | '.' | '!' | '?' | '…' | '(' | ')' | '[' | ']' | '{' | '}' | '"'
+                | '\'' | '“' | '”' | '‘' | '’' | '«' | '»'
+        )
+    })
+    .to_lowercase()
+}
+
+fn integrity_tokens(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(integrity_token)
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn is_numeric_token(token: &str) -> bool {
+    token.chars().any(|c| c.is_ascii_digit())
+        && token
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ':' | '/' | '-' | '%'))
+}
+
+/// Classifies one cue by its ending. Rule priority is deliberate and
+/// conservative: terminal punctuation wins first (so a complete clause is
+/// never a cut), then the strong dangling-token cut rules, then open
+/// continuation signals, then the `unterminated_tail` fallback. When unsure
+/// the result is `open_continuation`, never an invented cut. Mid-number
+/// detection needs the next cue: a numeric tail is a cut only when the next
+/// cue opens with a unit/scale word, and "mươi" is a cut on its own because
+/// a tens compound cannot end there. The classes follow the BBC Subtitle
+/// Guidelines v1.2.5 / Netflix Vietnamese Timed Text alignment rules: break
+/// at clause boundaries first, then major phrases, never mid-phrase or
+/// inside a noun phrase. An ellipsis is `open_continuation` for display
+/// only; spoken text renders it as a comma or pause, never voiced.
+fn classify_cue_boundary(
+    text: &str,
+    tokens: &[String],
+    next_first_token: Option<&str>,
+) -> (CueBoundaryKind, &'static str) {
+    use CueBoundaryKind::{MidPhraseCut, OpenContinuation, SentenceTerminal};
+    let trimmed = text.trim();
+    if trimmed.ends_with('…') || trimmed.ends_with("...") {
+        return (OpenContinuation, "trailing_ellipsis");
+    }
+    let core = trimmed.trim_end_matches(|c: char| {
+        matches!(c, '"' | '\'' | '”' | '’' | ')' | ']' | '}' | '»')
+    });
+    if matches!(core.chars().last(), Some('.' | '!' | '?')) {
+        return (SentenceTerminal, "terminal_punctuation");
+    }
+    let Some(last) = tokens.last().map(String::as_str) else {
+        return (OpenContinuation, "unterminated_tail");
+    };
+    let prev = tokens.get(tokens.len().saturating_sub(2)).map(String::as_str);
+    let next_is_unit = next_first_token.is_some_and(|t| NEXT_UNIT_TOKENS.contains(&t));
+    let mid_number = last == "mươi"
+        || (is_numeric_token(last) && next_is_unit)
+        || (NUMBER_SCALES.contains(&last)
+            && prev.is_some_and(|p| is_numeric_token(p) || NUMBER_WORDS.contains(&p))
+            && next_first_token.is_some_and(|t| {
+                is_numeric_token(t) || NUMBER_WORDS.contains(&t) || NEXT_UNIT_TOKENS.contains(&t)
+            }));
+    if mid_number {
+        return (MidPhraseCut, "mid_number_unit");
+    }
+    if DANGLING_CLASSIFIERS.contains(&last) {
+        return (MidPhraseCut, "dangling_classifier");
+    }
+    if DANGLING_PREPOSITIONS.contains(&last) {
+        return (MidPhraseCut, "dangling_preposition");
+    }
+    if DANGLING_AUXILIARIES.contains(&last) {
+        return (MidPhraseCut, "dangling_negation_auxiliary");
+    }
+    if TRAILING_CONJUNCTIONS.contains(&last) {
+        return (OpenContinuation, "trailing_conjunction");
+    }
+    if TRAILING_SUBORDINATORS.contains(&last) {
+        return (OpenContinuation, "trailing_subordinator");
+    }
+    if TRAILING_COMPARATIVES.contains(&last) {
+        return (OpenContinuation, "trailing_comparative");
+    }
+    if trimmed.ends_with(',') {
+        return (OpenContinuation, "trailing_comma");
+    }
+    if trimmed.ends_with([';', ':', '—']) {
+        return (OpenContinuation, "trailing_clause_punctuation");
+    }
+    (OpenContinuation, "unterminated_tail")
+}
+
+fn finalize_integrity(report: &mut CueIntegrityReport) {
+    let classified = report.terminal_count + report.open_count + report.cut_count;
+    report.terminal_rate = rate(report.terminal_count, classified);
+    report.open_rate = rate(report.open_count, classified);
+    report.cut_rate = rate(report.cut_count, classified);
+}
+
+/// Deterministic listen-first integrity over ordered `(cue_id, Displayed
+/// Text)` pairs. Sentence groups are formed in order and close only on
+/// terminal cues; a trailing group that never closes is reported by cue id.
+pub fn measure_cue_integrity(cues: &[(String, String)]) -> CueIntegrityReport {
+    let mut report = CueIntegrityReport {
+        cues: cues.len(),
+        ..CueIntegrityReport::default()
+    };
+    let tokenized: Vec<Vec<String>> = cues.iter().map(|(_, t)| integrity_tokens(t)).collect();
+    let mut pending: Vec<String> = Vec::new();
+    for (i, (cue_id, text)) in cues.iter().enumerate() {
+        if tokenized[i].is_empty() {
+            continue;
+        }
+        let next_first = tokenized
+            .get(i + 1)
+            .and_then(|t| t.first())
+            .map(String::as_str);
+        let (kind, rule) = classify_cue_boundary(text, &tokenized[i], next_first);
+        match kind {
+            CueBoundaryKind::SentenceTerminal => {
+                report.terminal_count += 1;
+                report.sentence_groups += 1;
+                pending.clear();
+            }
+            CueBoundaryKind::OpenContinuation => report.open_count += 1,
+            CueBoundaryKind::MidPhraseCut => {
+                report.cut_count += 1;
+                report.cut_cue_ids.push(cue_id.clone());
+            }
+        }
+        if kind != CueBoundaryKind::SentenceTerminal {
+            pending.push(cue_id.clone());
+        }
+        report.boundaries.push(CueBoundary {
+            cue_id: cue_id.clone(),
+            kind,
+            rule: rule.to_string(),
+        });
+    }
+    if !pending.is_empty() {
+        report.unclosed_groups = 1;
+        report.unclosed_group_cue_ids = pending;
+    }
+    finalize_integrity(&mut report);
+    report
+}
+
+/// Integrity over SRT entries, keyed by entry index as the cue id.
+pub fn measure_cue_integrity_entries(entries: &[SrtEntry]) -> CueIntegrityReport {
+    let pairs: Vec<(String, String)> = entries
+        .iter()
+        .map(|e| (e.index.to_string(), e.text.clone()))
+        .collect();
+    measure_cue_integrity(&pairs)
+}
+
+pub(crate) fn merge_cue_integrity(parts: &[CueIntegrityReport]) -> CueIntegrityReport {
+    let mut out = CueIntegrityReport::default();
+    for p in parts {
+        out.cues += p.cues;
+        out.terminal_count += p.terminal_count;
+        out.open_count += p.open_count;
+        out.cut_count += p.cut_count;
+        out.cut_cue_ids.extend(p.cut_cue_ids.iter().cloned());
+        out.boundaries.extend(p.boundaries.iter().cloned());
+        out.sentence_groups += p.sentence_groups;
+        out.unclosed_groups += p.unclosed_groups;
+        out
+            .unclosed_group_cue_ids
+            .extend(p.unclosed_group_cue_ids.iter().cloned());
+    }
+    finalize_integrity(&mut out);
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LessonMeasurement {
     pub title: String,
@@ -347,6 +602,10 @@ pub struct LessonMeasurement {
     /// soft-fail set, recorded per lesson instead of staying log-only.
     #[serde(default)]
     pub soft_fail_cues: Vec<usize>,
+    /// Listen-first cue integrity over the Displayed Texts (additive;
+    /// older sidecars without it deserialize to the default report).
+    #[serde(default)]
+    pub integrity: CueIntegrityReport,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -356,6 +615,8 @@ pub struct AggregateMeasurement {
     pub spoken: Option<SpokenFitReport>,
     #[serde(default)]
     pub soft_fail_count: usize,
+    #[serde(default)]
+    pub integrity: CueIntegrityReport,
 }
 
 fn aggregate_display(reports: &[&DisplayReport]) -> DisplayReport {
@@ -412,11 +673,14 @@ fn aggregate_spoken(reports: &[&SpokenFitReport]) -> Option<SpokenFitReport> {
 pub fn aggregate_lessons(lessons: &[LessonMeasurement]) -> AggregateMeasurement {
     let displays: Vec<&DisplayReport> = lessons.iter().map(|l| &l.display).collect();
     let spokers: Vec<&SpokenFitReport> = lessons.iter().filter_map(|l| l.spoken.as_ref()).collect();
+    let integrities: Vec<CueIntegrityReport> =
+        lessons.iter().map(|l| l.integrity.clone()).collect();
     AggregateMeasurement {
         lessons: lessons.len(),
         display: aggregate_display(&displays),
         spoken: aggregate_spoken(&spokers),
         soft_fail_count: lessons.iter().map(|l| l.soft_fail_cues.len()).sum(),
+        integrity: merge_cue_integrity(&integrities),
     }
 }
 
@@ -461,10 +725,14 @@ pub fn measure_lesson_files(
         Some(rec) => (rec.spoken, rec.soft_fail_cues),
         None => (None, Vec::new()),
     };
+    // Integrity is recomputed from the translated SRT like display, so an
+    // older sidecar without the field (or a corrupt one) still measures.
+    let integrity = measure_cue_integrity_entries(&translated);
     Ok(LessonMeasurement {
         title: title.to_string(),
         display,
         spoken,
         soft_fail_cues,
+        integrity,
     })
 }

@@ -1,7 +1,9 @@
 use crate::engine::{
     budgets_for_entries, repair_over_budget, BudgetRepair, DEFAULT_SYLLABLES_PER_SEC,
 };
-use crate::measurement::DisplayReport;
+use crate::measurement::{
+    measure_cue_integrity, merge_cue_integrity, CueIntegrityReport, DisplayReport,
+};
 use crate::seams::{AppConfig, Translator};
 use crate::srt::SrtEntry;
 use serde::{Deserialize, Serialize};
@@ -166,6 +168,10 @@ pub struct ArmReport {
     pub display: DisplayReport,
     pub glossary: GlossaryAdherence,
     pub must_keep: MustKeepReport,
+    /// Listen-first cue integrity over this arm's ordered Displayed Texts
+    /// (additive; measured per lesson, then merged).
+    #[serde(default)]
+    pub integrity: CueIntegrityReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -967,6 +973,9 @@ pub fn run_paired_experiment(
     let mut display_parts_a: Vec<DisplayReport> = Vec::new();
     let mut display_parts_b: Vec<DisplayReport> = Vec::new();
     let mut display_parts_c: Vec<DisplayReport> = Vec::new();
+    let mut integrity_parts_a: Vec<CueIntegrityReport> = Vec::new();
+    let mut integrity_parts_b: Vec<CueIntegrityReport> = Vec::new();
+    let mut integrity_parts_c: Vec<CueIntegrityReport> = Vec::new();
     // Brief terms per lesson, frozen before either arm translates.
     let mut lesson_terms: Vec<Vec<(String, String)>> = Vec::new();
 
@@ -1075,6 +1084,19 @@ pub fn run_paired_experiment(
         display_parts_a.push(measure_display(&entries, &out_a));
         display_parts_b.push(measure_display(&entries, &out_b));
         display_parts_c.push(measure_display(&entries, &out_c));
+        // Listen-first integrity is per lesson (sentence groups must not
+        // leak across lessons), then merged per arm below. Frozen mode
+        // reaches this same code over the recorded texts.
+        let integrity_pairs = |out: &[SrtEntry]| -> Vec<(String, String)> {
+            lesson_cues
+                .iter()
+                .zip(out.iter())
+                .map(|(cue, entry)| (cue.id.clone(), entry.text.clone()))
+                .collect()
+        };
+        integrity_parts_a.push(measure_cue_integrity(&integrity_pairs(&out_a)));
+        integrity_parts_b.push(measure_cue_integrity(&integrity_pairs(&out_b)));
+        integrity_parts_c.push(measure_cue_integrity(&integrity_pairs(&out_c)));
         for (j, cue) in lesson_cues.iter().enumerate() {
             per_cue_by_id.insert(
                 cue.id.clone(),
@@ -1311,16 +1333,19 @@ pub fn run_paired_experiment(
             display: display_a,
             glossary: glossary_a,
             must_keep: must_keep_report(&cues, &translated_a),
+            integrity: merge_cue_integrity(&integrity_parts_a),
         },
         arm_b: ArmReport {
             display: display_b,
             glossary: glossary_b,
             must_keep: must_keep_report(&cues, &translated_b),
+            integrity: merge_cue_integrity(&integrity_parts_b),
         },
         arm_c: ArmReport {
             display: display_c,
             glossary: glossary_c,
             must_keep: must_keep_report(&cues, &translated_c),
+            integrity: merge_cue_integrity(&integrity_parts_c),
         },
         similarity,
         term_consistency,

@@ -272,6 +272,7 @@ pub struct UtteranceFitSample {
     pub audible_end_ms: f64,
     pub trailing_silence_ms: Option<f64>,
     pub boundary_kind: Option<CueBoundaryKind>,
+    pub f0_fall_semitones: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -303,6 +304,18 @@ pub struct SpokenFitReport {
     pub trailing_silence_nonterminal_median_ms: Option<f64>,
     #[serde(default)]
     pub trailing_silence_nonterminal_samples: Vec<f64>,
+    #[serde(default)]
+    pub f0_fall_terminal_count: usize,
+    #[serde(default)]
+    pub f0_fall_terminal_median_semitones: Option<f64>,
+    #[serde(default)]
+    pub f0_fall_terminal_samples: Vec<f64>,
+    #[serde(default)]
+    pub f0_fall_nonterminal_count: usize,
+    #[serde(default)]
+    pub f0_fall_nonterminal_median_semitones: Option<f64>,
+    #[serde(default)]
+    pub f0_fall_nonterminal_samples: Vec<f64>,
 }
 
 const EPS_MS: f64 = 1e-9;
@@ -334,6 +347,11 @@ fn finalize_spoken(report: &mut SpokenFitReport) {
         report.trailing_silence_nonterminal_samples.len();
     report.trailing_silence_nonterminal_median_ms =
         median_ms(&report.trailing_silence_nonterminal_samples);
+    report.f0_fall_terminal_count = report.f0_fall_terminal_samples.len();
+    report.f0_fall_terminal_median_semitones = median_ms(&report.f0_fall_terminal_samples);
+    report.f0_fall_nonterminal_count = report.f0_fall_nonterminal_samples.len();
+    report.f0_fall_nonterminal_median_semitones =
+        median_ms(&report.f0_fall_nonterminal_samples);
 }
 
 /// Deterministic spoken-fit checks over one Lesson's per-utterance outcomes.
@@ -382,9 +400,136 @@ pub fn measure_spoken_fit(samples: &[UtteranceFitSample]) -> SpokenFitReport {
                 None => {}
             }
         }
+        if let Some(fall_st) = s.f0_fall_semitones {
+            match s.boundary_kind {
+                Some(CueBoundaryKind::SentenceTerminal) => {
+                    report.f0_fall_terminal_samples.push(fall_st)
+                }
+                Some(CueBoundaryKind::OpenContinuation | CueBoundaryKind::MidPhraseCut) => {
+                    report.f0_fall_nonterminal_samples.push(fall_st)
+                }
+                None => {}
+            }
+        }
     }
     finalize_spoken(&mut report);
     report
+}
+
+const F0_TAIL_MS: usize = 300;
+const F0_FRAME_MS: usize = 40;
+const F0_HOP_MS: usize = 20;
+const F0_MIN_HZ: f64 = 50.0;
+const F0_MAX_HZ: f64 = 400.0;
+const F0_MIN_RMS: f64 = 500.0;
+const F0_MIN_PEAK_CORR: f64 = 0.6;
+const F0_PEAK_FRACTION_OF_MAX: f64 = 0.9;
+
+/// Estimate the F0 fall over the tail of an utterance, in semitones
+/// (`12 * log2(late/early)`, negative = falling). Uses at most the last
+/// 300 ms of `tail_pcm`, split into early/late halves; each half's F0 is
+/// the median voiced-frame estimate (40 ms frames at a 20 ms hop, RMS
+/// gate, normalized-autocorrelation peak in the 50-400 Hz lag range).
+/// Returns `None` when either half has no voiced frame, the input is too
+/// short to fill one frame per half, or `sample_rate_hz` is 0. Pure
+/// function over PCM samples; validated on synthetic tones only.
+pub fn estimate_f0_fall_semitones(tail_pcm: &[i16], sample_rate_hz: u32) -> Option<f64> {
+    if sample_rate_hz == 0 || tail_pcm.is_empty() {
+        return None;
+    }
+    let rate = sample_rate_hz as usize;
+    let tail_samples = (rate * F0_TAIL_MS / 1000).max(1);
+    let tail = if tail_pcm.len() > tail_samples {
+        &tail_pcm[tail_pcm.len() - tail_samples..]
+    } else {
+        tail_pcm
+    };
+    let mid = tail.len() / 2;
+    let early_hz = half_f0_median(&tail[..mid], sample_rate_hz)?;
+    let late_hz = half_f0_median(&tail[mid..], sample_rate_hz)?;
+    if early_hz <= 0.0 || late_hz <= 0.0 {
+        return None;
+    }
+    Some(12.0 * (late_hz / early_hz).log2())
+}
+
+fn half_f0_median(half: &[i16], sample_rate_hz: u32) -> Option<f64> {
+    let rate = sample_rate_hz as usize;
+    let frame_len = rate * F0_FRAME_MS / 1000;
+    let hop = (rate * F0_HOP_MS / 1000).max(1);
+    if frame_len == 0 || half.len() < frame_len {
+        return None;
+    }
+    let mut estimates = Vec::new();
+    let mut start = 0usize;
+    while start + frame_len <= half.len() {
+        if let Some(f0) = frame_f0(&half[start..start + frame_len], sample_rate_hz) {
+            estimates.push(f0);
+        }
+        start += hop;
+    }
+    median_ms(&estimates)
+}
+
+fn frame_f0(frame: &[i16], sample_rate_hz: u32) -> Option<f64> {
+    let n = frame.len();
+    if n == 0 || sample_rate_hz == 0 {
+        return None;
+    }
+    let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / n as f64;
+    let centered: Vec<f64> = frame.iter().map(|&s| f64::from(s) - mean).collect();
+    let rms = (centered.iter().map(|x| x * x).sum::<f64>() / n as f64).sqrt();
+    if rms < F0_MIN_RMS {
+        return None;
+    }
+    let min_lag = ((sample_rate_hz as f64) / F0_MAX_HZ).floor() as usize;
+    let max_lag = ((sample_rate_hz as f64) / F0_MIN_HZ).ceil() as usize;
+    if min_lag == 0 || min_lag >= n || max_lag <= min_lag {
+        return None;
+    }
+    let max_lag = max_lag.min(n - 1);
+    let mut prefix_sq = Vec::with_capacity(n + 1);
+    prefix_sq.push(0.0f64);
+    for x in &centered {
+        prefix_sq.push(prefix_sq.last().copied().unwrap_or(0.0) + x * x);
+    }
+    let mut corrs = Vec::with_capacity(max_lag - min_lag + 1);
+    let mut best_corr = f64::NEG_INFINITY;
+    let mut best_idx = 0usize;
+    for (idx, lag) in (min_lag..=max_lag).enumerate() {
+        let mut numerator = 0.0f64;
+        for i in 0..(n - lag) {
+            numerator += centered[i] * centered[i + lag];
+        }
+        let energy_a = prefix_sq[n - lag];
+        let energy_b = prefix_sq[n] - prefix_sq[lag];
+        let denom = (energy_a * energy_b).sqrt();
+        let corr = if denom > 0.0 {
+            numerator / denom
+        } else {
+            0.0
+        };
+        if corr > best_corr {
+            best_corr = corr;
+            best_idx = idx;
+        }
+        corrs.push(corr);
+    }
+    if best_corr < F0_MIN_PEAK_CORR {
+        return None;
+    }
+    let threshold = F0_PEAK_FRACTION_OF_MAX * best_corr;
+    let chosen_idx = corrs
+        .iter()
+        .enumerate()
+        .find(|(idx, &corr)| {
+            corr >= threshold
+                && (*idx == 0 || corr > corrs[idx - 1])
+                && (*idx + 1 >= corrs.len() || corr >= corrs[*idx + 1])
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(best_idx);
+    Some(sample_rate_hz as f64 / (min_lag + chosen_idx) as f64)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -728,6 +873,10 @@ fn aggregate_spoken(reports: &[&SpokenFitReport]) -> Option<SpokenFitReport> {
             .extend(r.trailing_silence_terminal_samples.iter().copied());
         out.trailing_silence_nonterminal_samples
             .extend(r.trailing_silence_nonterminal_samples.iter().copied());
+        out.f0_fall_terminal_samples
+            .extend(r.f0_fall_terminal_samples.iter().copied());
+        out.f0_fall_nonterminal_samples
+            .extend(r.f0_fall_nonterminal_samples.iter().copied());
     }
     finalize_spoken(&mut out);
     Some(out)

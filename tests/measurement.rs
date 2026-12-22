@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use video_dubber::engine::DubEngine;
 use video_dubber::measurement::{
-    aggregate_lessons, measure_cue_integrity, measure_cue_integrity_entries, measure_display,
-    measure_lesson_files, measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement,
-    CueBoundaryKind, LessonMeasurement, UtteranceFitSample,
+    aggregate_lessons, estimate_f0_fall_semitones, measure_cue_integrity,
+    measure_cue_integrity_entries, measure_display, measure_lesson_files, measure_spoken_fit,
+    measurement_sidecar_path, write_lesson_measurement, CueBoundaryKind, LessonMeasurement,
+    UtteranceFitSample,
 };
 use video_dubber::seams::{AppConfig, AudioProcessor, LessonItem, Translator, TtsEngine};
 use video_dubber::srt::SrtEntry;
@@ -197,6 +198,7 @@ fn sample(
         audible_end_ms: 0.0,
         trailing_silence_ms: None,
         boundary_kind: None,
+        f0_fall_semitones: None,
     }
 }
 
@@ -211,6 +213,32 @@ fn trailing_sample(
     fitted.trailing_silence_ms = trailing_silence_ms;
     fitted.boundary_kind = boundary_kind;
     fitted
+}
+
+fn f0_fall_sample(
+    f0_fall_semitones: Option<f64>,
+    boundary_kind: Option<CueBoundaryKind>,
+) -> UtteranceFitSample {
+    let mut fitted = sample(1000.0, 800.0, 800.0, 1.0, 800.0, 800.0, 1.5);
+    fitted.f0_fall_semitones = f0_fall_semitones;
+    fitted.boundary_kind = boundary_kind;
+    fitted
+}
+
+const TONE_RATE_HZ: u32 = 48_000;
+
+/// A 300 ms two-tone PCM buffer: `early_hz` for the first half, `late_hz`
+/// for the second. Generated in code; no fixture files.
+fn two_tone_pcm(early_hz: f64, late_hz: f64) -> Vec<i16> {
+    let half = (TONE_RATE_HZ as usize * 150) / 1000;
+    let mut pcm = Vec::with_capacity(half * 2);
+    for (freq, count) in [(early_hz, half), (late_hz, half)] {
+        for n in 0..count {
+            let phase = 2.0 * std::f64::consts::PI * freq * n as f64 / TONE_RATE_HZ as f64;
+            pcm.push((12_000.0 * phase.sin()) as i16);
+        }
+    }
+    pcm
 }
 
 #[test]
@@ -308,6 +336,119 @@ fn spoken_fit_without_trailing_fields_deserializes_to_default() {
     assert_eq!(back.trailing_silence_terminal_median_ms, None);
     assert_eq!(back.trailing_silence_nonterminal_count, 0);
     assert_eq!(back.trailing_silence_nonterminal_median_ms, None);
+}
+
+#[test]
+fn f0_fall_falling_tone_is_about_minus_five_semitones() {
+    let fall = estimate_f0_fall_semitones(&two_tone_pcm(200.0, 150.0), TONE_RATE_HZ)
+        .expect("falling tone estimates");
+    eprintln!("falling 200->150 Hz f0 fall = {fall:.3} st (expected -4.98 +- 1.0)");
+    assert!((fall + 4.98).abs() <= 1.0, "fall {fall} st");
+}
+
+#[test]
+fn f0_fall_rising_tone_is_positive() {
+    let fall = estimate_f0_fall_semitones(&two_tone_pcm(150.0, 200.0), TONE_RATE_HZ)
+        .expect("rising tone estimates");
+    eprintln!("rising 150->200 Hz f0 fall = {fall:.3} st (expected +4.98 +- 1.0)");
+    assert!((fall - 4.98).abs() <= 1.0, "fall {fall} st");
+}
+
+#[test]
+fn f0_fall_flat_tone_is_about_zero() {
+    let fall = estimate_f0_fall_semitones(&two_tone_pcm(200.0, 200.0), TONE_RATE_HZ)
+        .expect("flat tone estimates");
+    eprintln!("flat 200->200 Hz f0 fall = {fall:.3} st (expected 0 +- 0.75)");
+    assert!(fall.abs() <= 0.75, "fall {fall} st");
+}
+
+#[test]
+fn f0_fall_silence_and_too_short_input_are_none() {
+    let silence = vec![0i16; (TONE_RATE_HZ as usize * 300) / 1000];
+    assert_eq!(estimate_f0_fall_semitones(&silence, TONE_RATE_HZ), None);
+    let too_short = &two_tone_pcm(200.0, 150.0)[..(TONE_RATE_HZ as usize * 30) / 1000];
+    assert_eq!(estimate_f0_fall_semitones(too_short, TONE_RATE_HZ), None);
+    assert_eq!(
+        estimate_f0_fall_semitones(&two_tone_pcm(200.0, 150.0), 0),
+        None
+    );
+}
+
+#[test]
+fn f0_fall_medians_split_by_boundary_and_exclude_none() {
+    use CueBoundaryKind::{MidPhraseCut, OpenContinuation, SentenceTerminal};
+    let samples = vec![
+        f0_fall_sample(Some(-6.0), Some(SentenceTerminal)),
+        f0_fall_sample(Some(-4.0), Some(SentenceTerminal)),
+        f0_fall_sample(Some(-5.0), Some(SentenceTerminal)),
+        f0_fall_sample(Some(-1.0), Some(OpenContinuation)),
+        f0_fall_sample(Some(2.0), Some(MidPhraseCut)),
+        f0_fall_sample(None, Some(SentenceTerminal)),
+        f0_fall_sample(None, None),
+        f0_fall_sample(Some(999.0), None),
+    ];
+    let report = measure_spoken_fit(&samples);
+    assert_eq!(report.f0_fall_terminal_count, 3);
+    assert_eq!(report.f0_fall_terminal_median_semitones, Some(-5.0));
+    assert_eq!(report.f0_fall_nonterminal_count, 2);
+    assert_eq!(report.f0_fall_nonterminal_median_semitones, Some(0.5));
+
+    let terminal_only =
+        measure_spoken_fit(&[f0_fall_sample(Some(-3.0), Some(SentenceTerminal))]);
+    assert_eq!(terminal_only.f0_fall_terminal_count, 1);
+    assert_eq!(terminal_only.f0_fall_terminal_median_semitones, Some(-3.0));
+    assert_eq!(terminal_only.f0_fall_nonterminal_count, 0);
+    assert_eq!(terminal_only.f0_fall_nonterminal_median_semitones, None);
+}
+
+#[test]
+fn f0_fall_aggregation_recomputes_medians_from_merged_samples() {
+    use CueBoundaryKind::SentenceTerminal;
+    let lesson_a = LessonMeasurement {
+        title: "A".to_string(),
+        display: measure_display(&[], &[]),
+        spoken: Some(measure_spoken_fit(&[f0_fall_sample(
+            Some(-9.0),
+            Some(SentenceTerminal),
+        )])),
+        soft_fail_cues: Vec::new(),
+        integrity: Default::default(),
+    };
+    let lesson_b = LessonMeasurement {
+        title: "B".to_string(),
+        display: measure_display(&[], &[]),
+        spoken: Some(measure_spoken_fit(&[
+            f0_fall_sample(Some(-1.0), Some(SentenceTerminal)),
+            f0_fall_sample(Some(-2.0), Some(SentenceTerminal)),
+            f0_fall_sample(None, Some(SentenceTerminal)),
+        ])),
+        soft_fail_cues: Vec::new(),
+        integrity: Default::default(),
+    };
+    let aggregate = aggregate_lessons(&[lesson_a, lesson_b]);
+    let spoken = aggregate.spoken.expect("spoken aggregate present");
+    // Merged terminal samples [-9, -1, -2]: true median -2, not median of
+    // the per-lesson medians (-9 and -1.5).
+    assert_eq!(spoken.f0_fall_terminal_count, 3);
+    assert_eq!(spoken.f0_fall_terminal_median_semitones, Some(-2.0));
+    assert_eq!(spoken.f0_fall_nonterminal_count, 0);
+    assert_eq!(spoken.f0_fall_nonterminal_median_semitones, None);
+}
+
+#[test]
+fn spoken_fit_without_f0_fall_fields_deserializes_to_default() {
+    let report = measure_spoken_fit(&[]);
+    let mut value = serde_json::to_value(&report).expect("serialize spoken fit");
+    value
+        .as_object_mut()
+        .expect("object")
+        .retain(|key, _| !key.starts_with("f0_fall"));
+    let back: video_dubber::measurement::SpokenFitReport =
+        serde_json::from_value(value).expect("old spoken fit without f0 fields parses");
+    assert_eq!(back.f0_fall_terminal_count, 0);
+    assert_eq!(back.f0_fall_terminal_median_semitones, None);
+    assert_eq!(back.f0_fall_nonterminal_count, 0);
+    assert_eq!(back.f0_fall_nonterminal_median_semitones, None);
 }
 
 #[test]

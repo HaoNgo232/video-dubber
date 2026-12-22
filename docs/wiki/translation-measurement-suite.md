@@ -141,10 +141,9 @@ Limitations, honestly:
   None`, `boundary_kind: None`): it records untrimmed provider
   durations, whose padding would inflate the gap. Source SRT gaps are
   source timing, not synthesized pause, and are not used as a pause
-  proxy anywhere. Still future work: end-of-utterance F0 final-fall over
-  PCM tails, which would show whether per-cue synthesis sounds
-  sentence-final where the text continues; text and timing gaps alone
-  cannot.
+  proxy anywhere. Ticket 12 adds a v2 desktop F0 final-fall estimator
+  over PCM tails (see its section below); it is validated on synthetic
+  tones only and is still not a validated real-voice prosody measure.
 
 ## Ticket 11 speaker-aware merge gate (2026-12-22)
 
@@ -173,6 +172,37 @@ the same prefix extractor on the cue text. The browser extension does
 not send a speaker in v1, so server-side extraction labels companion
 cues. Golden cues carry the same optional field with a serde default, so
 older golden JSON still parses as unknown.
+
+## Ticket 12 F0 final-fall estimator v2 (2026-12-22)
+
+The desktop path now estimates end-of-utterance F0 fall over the trimmed
+PCM tail (`estimate_f0_fall_semitones` in `src/measurement.rs`, pure Rust
+autocorrelation, no new dependencies). It takes up to the last 300 ms of
+the trimmed PCM (48 kHz mono from `decode_pcm_s16le`; the engine passes
+its `SAMPLE_RATE`), splits it into early and late halves, and estimates
+each half's F0 as the median over voiced 40 ms frames at a 20 ms hop
+(RMS gate, normalized-autocorrelation peak at least 0.6 in the 50-400 Hz
+lag range). The fall is `12 * log2(late/early)` semitones, negative for
+falling pitch. It returns `None` when either half has no voiced frame,
+when the input is too short to fill one frame per half, on silence or
+unvoiced tails, or when the sample rate is 0.
+
+Surfaced like the ticket-10 trailing-silence fields: `f0_fall_semitones`
+on `UtteranceFitSample`, and additive `#[serde(default)]`
+`f0_fall_terminal_*` / `f0_fall_nonterminal_*` counts, medians, and
+samples on `SpokenFitReport`, with aggregates recomputed from the merged
+samples. `None` falls and `None` boundary kinds are excluded from both
+classes. The companion path stays excluded in v2 (`f0_fall_semitones:
+None`): it records untrimmed provider durations and decodes no PCM.
+It gates nothing; it reports.
+
+Limitations, honestly: validation is synthetic-tone only (falling,
+rising, and flat generated sines, plus silence and too-short inputs
+returning `None`, in `tests/measurement.rs`). No real-voice validation
+data exists in this repo, so this is still NOT a validated real-voice
+prosody measure. Treat the medians as an exploratory proxy until they
+are calibrated against real synthesized tails; unvoiced or very short
+tails stay `None` rather than guessing.
 
 ## Related pages and sources
 

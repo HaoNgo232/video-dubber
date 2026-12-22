@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod cli;
 pub mod engine;
+pub mod gist;
 pub mod golden;
 pub mod measurement;
 pub mod seams;

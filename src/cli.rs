@@ -124,6 +124,42 @@ pub struct CliArgs {
     /// calls; a selected cue missing from the file is a hard error.
     #[arg(long)]
     pub golden_texts: Option<String>,
+
+    /// Build a listen-only gist packet from finished product lessons
+    /// (.vi.m4a + .vi.srt) and a frozen, checked questions artifact.
+    /// Use together with --cli, --gist-questions, --gist-audio, and
+    /// --out-prefix. Makes no LLM calls.
+    #[arg(long)]
+    pub gist_build: bool,
+
+    /// Frozen gist questions JSON (gist-questions.json schema v1)
+    #[arg(long)]
+    pub gist_questions: Option<String>,
+
+    /// Directory of finished product lessons (.vi.m4a + .vi.srt)
+    #[arg(long)]
+    pub gist_audio: Option<String>,
+
+    /// Score a filled gist answers packet against the scorer-only key.
+    /// Use together with --cli, --gist-key, and --gist-answers.
+    #[arg(long)]
+    pub gist_score: bool,
+
+    /// Scorer-only gist key JSON produced by --gist-build
+    #[arg(long)]
+    pub gist_key: Option<String>,
+
+    /// Filled gist packet JSONL (choice + answered filled in by the listener)
+    #[arg(long)]
+    pub gist_answers: Option<String>,
+
+    /// Gist build output directory (packet, key, listener guide, audio/)
+    #[arg(long)]
+    pub out_prefix: Option<String>,
+
+    /// Seed for the deterministic gist presentation shuffle (default 1)
+    #[arg(long)]
+    pub seed: Option<u64>,
 }
 
 pub fn apply_cli_overrides(cfg: &mut AppConfig, args: &CliArgs) {
@@ -199,6 +235,52 @@ pub struct CliSummary {
 pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
     let mut cfg = AppConfig::load();
     apply_cli_overrides(&mut cfg, args);
+
+    if args.gist_build {
+        let (Some(questions), Some(audio), Some(out_prefix)) =
+            (&args.gist_questions, &args.gist_audio, &args.out_prefix)
+        else {
+            eprintln!(
+                "--gist-build requires --gist-questions <file>, --gist-audio <dir>, and --out-prefix <dir>"
+            );
+            return 1;
+        };
+        match crate::gist::build_gist_packet(
+            std::path::Path::new(questions),
+            std::path::Path::new(audio),
+            std::path::Path::new(out_prefix),
+            args.seed.unwrap_or(1),
+        ) {
+            Ok(summary) => {
+                println!("{}", serde_json::to_string(&summary).unwrap());
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("gist build failed: {e}");
+                return 1;
+            }
+        }
+    }
+
+    if args.gist_score {
+        let (Some(key), Some(answers)) = (&args.gist_key, &args.gist_answers) else {
+            eprintln!("--gist-score requires --gist-key <file> and --gist-answers <filled-packet>");
+            return 1;
+        };
+        match crate::gist::score_gist_files(
+            std::path::Path::new(key),
+            std::path::Path::new(answers),
+        ) {
+            Ok(report) => {
+                println!("{}", serde_json::to_string(&report).unwrap());
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("gist score failed: {e}");
+                return 1;
+            }
+        }
+    }
 
     if let Some(golden_path) = &args.golden {
         use crate::golden::{
@@ -385,4 +467,49 @@ pub fn run_cli_with_engine(args: &CliArgs, engine: &DubEngine<'_>) -> i32 {
     }
 
     if failed > 0 { 1 } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CliArgs;
+    use clap::Parser;
+
+    #[test]
+    fn gist_flags_parse() {
+        let args = CliArgs::try_parse_from([
+            "video-dubber",
+            "--cli",
+            "--gist-build",
+            "--gist-questions",
+            "gist-questions.json",
+            "--gist-audio",
+            "lessons",
+            "--out-prefix",
+            "out",
+            "--seed",
+            "7",
+        ])
+        .expect("gist-build flags parse");
+        assert!(args.gist_build);
+        assert_eq!(args.gist_questions.as_deref(), Some("gist-questions.json"));
+        assert_eq!(args.gist_audio.as_deref(), Some("lessons"));
+        assert_eq!(args.out_prefix.as_deref(), Some("out"));
+        assert_eq!(args.seed, Some(7));
+
+        let args = CliArgs::try_parse_from([
+            "video-dubber",
+            "--cli",
+            "--gist-score",
+            "--gist-key",
+            "gist-key.json",
+            "--gist-answers",
+            "filled.jsonl",
+            "--json",
+        ])
+        .expect("gist-score flags parse");
+        assert!(args.gist_score);
+        assert_eq!(args.gist_key.as_deref(), Some("gist-key.json"));
+        assert_eq!(args.gist_answers.as_deref(), Some("filled.jsonl"));
+        assert!(args.json);
+    }
 }

@@ -645,6 +645,14 @@ fn test_cli_run_with_engine_filter_limit_only_translate_and_exit_codes() {
         mqm_labels: None,
         judge_labels: None,
         golden_texts: None,
+        gist_build: false,
+        gist_questions: None,
+        gist_audio: None,
+        gist_score: false,
+        gist_key: None,
+        gist_answers: None,
+        out_prefix: None,
+        seed: None,
     };
 
     // 1. Empty filter match -> exit code 1

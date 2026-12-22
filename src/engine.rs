@@ -5,8 +5,8 @@ use crate::seams::{
     DISPLAY_MAX_LINE_CHARS, DISPLAY_MAX_LINES,
 };
 use crate::measurement::{
-    measure_display, measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement,
-    LessonMeasurement, SpokenFitReport, UtteranceFitSample,
+    measure_cue_integrity_entries, measure_display, measure_spoken_fit, measurement_sidecar_path,
+    write_lesson_measurement, LessonMeasurement, SpokenFitReport, UtteranceFitSample,
 };
 use crate::srt::{is_valid_srt_artifact, parse_srt_file, write_srt_file, SrtEntry};
 use std::collections::VecDeque;
@@ -378,6 +378,7 @@ impl<'a> DubEngine<'a> {
             display: measure_display(&source_entries, vi_entries),
             spoken,
             soft_fail_cues: soft_fail_cues.to_vec(),
+            integrity: measure_cue_integrity_entries(vi_entries),
         };
         if let Err(err) = write_lesson_measurement(
             &measurement_sidecar_path(&lesson.out_srt_path),

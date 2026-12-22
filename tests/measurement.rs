@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use video_dubber::engine::DubEngine;
 use video_dubber::measurement::{
-    aggregate_lessons, measure_display, measure_lesson_files, measure_spoken_fit,
-    measurement_sidecar_path, write_lesson_measurement, LessonMeasurement, UtteranceFitSample,
+    aggregate_lessons, measure_cue_integrity, measure_cue_integrity_entries, measure_display,
+    measure_lesson_files, measure_spoken_fit, measurement_sidecar_path, write_lesson_measurement,
+    CueBoundaryKind, LessonMeasurement, UtteranceFitSample,
 };
 use video_dubber::seams::{AppConfig, AudioProcessor, LessonItem, Translator, TtsEngine};
 use video_dubber::srt::SrtEntry;
@@ -242,6 +243,7 @@ fn aggregation_weights_by_events_and_utterances_without_blending() {
             1000.0, 800.0, 800.0, 1.0, 800.0, 800.0, 1.5,
         )])),
         soft_fail_cues: vec![2],
+        integrity: Default::default(),
     };
     let lesson_b = LessonMeasurement {
         title: "B".to_string(),
@@ -259,6 +261,7 @@ fn aggregation_weights_by_events_and_utterances_without_blending() {
             sample(1000.0, 1500.0, 1500.0, 1.5, 1000.0, 1000.0, 1.5),
         ])),
         soft_fail_cues: Vec::new(),
+        integrity: Default::default(),
     };
     let aggregate = aggregate_lessons(&[lesson_a, lesson_b]);
     assert_eq!(aggregate.lessons, 2);
@@ -347,6 +350,7 @@ fn lesson_files_measurement_reads_display_offline_and_spoken_from_sidecar() {
             1000.0, 800.0, 800.0, 1.0, 800.0, 800.0, 1.5,
         )])),
         soft_fail_cues: vec![2],
+        integrity: Default::default(),
     };
     write_lesson_measurement(&sidecar, &recorded).expect("write sidecar");
 
@@ -543,4 +547,158 @@ fn empty_input_reports_zero_rates_and_no_percentiles() {
     assert_eq!(report.cps_p95, None);
     assert_eq!(report.cps_max, None);
     assert_eq!(report.chars_per_line_p95, None);
+}
+
+fn cue_pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .map(|(id, text)| (id.to_string(), text.to_string()))
+        .collect()
+}
+
+#[test]
+fn cue_integrity_complete_clause_is_terminal_and_multi_cue_sentence_closes() {
+    let report = measure_cue_integrity(&cue_pairs(&[
+        ("1", "Khi trời mưa,"),
+        ("2", "tôi ở nhà."),
+        ("3", "Sáng hôm sau trời nắng!"),
+    ]));
+    assert_eq!(report.cues, 3);
+    assert_eq!(report.terminal_count, 2);
+    assert_eq!(report.open_count, 1);
+    assert_eq!(report.cut_count, 0);
+    assert_eq!(report.cut_rate, 0.0);
+    assert_eq!(report.terminal_rate, 2.0 / 3.0);
+    assert_eq!(report.boundaries[0].kind, CueBoundaryKind::OpenContinuation);
+    assert_eq!(report.boundaries[0].rule, "trailing_comma");
+    assert_eq!(report.boundaries[1].kind, CueBoundaryKind::SentenceTerminal);
+    assert_eq!(report.boundaries[1].rule, "terminal_punctuation");
+    assert_eq!(report.sentence_groups, 2);
+    assert_eq!(report.unclosed_groups, 0);
+    assert!(report.unclosed_group_cue_ids.is_empty());
+    assert!(report.cut_cue_ids.is_empty());
+}
+
+#[test]
+fn cue_integrity_flags_vietnamese_dangling_patterns_as_mid_phrase_cuts() {
+    let cases: &[(&str, &str, &str)] = &[
+        // (first cue text, completing cue text, expected rule)
+        ("Tôi nhìn thấy cái", "sách ở trên bàn.", "dangling_classifier"),
+        ("Tôi mua một", "quyển sách mới.", "dangling_classifier"),
+        ("Cô ấy đứng trong", "phòng học rộng.", "dangling_preposition"),
+        ("Sách của", "anh ấy ở trên bàn.", "dangling_preposition"),
+        ("Tôi không", "thích món này đâu.", "dangling_negation_auxiliary"),
+        ("Cô ấy sẽ", "đến vào ngày mai.", "dangling_negation_auxiliary"),
+        ("Cô ấy nặng 50", "kilôgam.", "mid_number_unit"),
+        ("Anh ấy đếm đến hai mươi", "lăm người.", "mid_number_unit"),
+    ];
+    for (first, second, rule) in cases {
+        let report = measure_cue_integrity(&cue_pairs(&[("1", first), ("2", second)]));
+        assert_eq!(
+            report.boundaries[0].kind,
+            CueBoundaryKind::MidPhraseCut,
+            "{first:?} must be a cut"
+        );
+        assert_eq!(report.boundaries[0].rule, *rule, "{first:?}");
+        assert_eq!(report.cut_cue_ids, vec!["1".to_string()], "{first:?}");
+        assert_eq!(report.cut_count, 1, "{first:?}");
+        assert_eq!(report.boundaries[1].kind, CueBoundaryKind::SentenceTerminal);
+    }
+}
+
+#[test]
+fn cue_integrity_comma_and_conjunction_endings_are_open_continuations_not_cuts() {
+    let report = measure_cue_integrity(&cue_pairs(&[
+        ("1", "Tôi đi chợ, và"),
+        ("2", "mua rau về nấu cơm."),
+    ]));
+    assert_eq!(report.boundaries[0].kind, CueBoundaryKind::OpenContinuation);
+    assert_eq!(report.boundaries[0].rule, "trailing_conjunction");
+    assert_eq!(report.cut_count, 0);
+    assert_eq!(report.sentence_groups, 1);
+    assert_eq!(report.unclosed_groups, 0);
+}
+
+#[test]
+fn cue_integrity_reports_sentence_group_that_never_closes() {
+    let report = measure_cue_integrity(&cue_pairs(&[
+        ("1", "Tôi đi chợ,"),
+        ("2", "và mua rau"),
+    ]));
+    assert_eq!(report.terminal_count, 0);
+    assert_eq!(report.sentence_groups, 0);
+    assert_eq!(report.unclosed_groups, 1);
+    assert_eq!(
+        report.unclosed_group_cue_ids,
+        vec!["1".to_string(), "2".to_string()]
+    );
+    // Uncertain tails prefer open_continuation over inventing a cut.
+    assert_eq!(report.boundaries[1].kind, CueBoundaryKind::OpenContinuation);
+    assert_eq!(report.boundaries[1].rule, "unterminated_tail");
+}
+
+#[test]
+fn aggregate_lessons_sums_cue_integrity_counts_rates_and_cut_ids() {
+    let lesson_a = LessonMeasurement {
+        title: "A".to_string(),
+        display: measure_display(&[], &[]),
+        spoken: None,
+        soft_fail_cues: Vec::new(),
+        integrity: measure_cue_integrity(&cue_pairs(&[
+            ("1", "Tôi nhìn thấy cái"),
+            ("2", "sách ở trên bàn."),
+        ])),
+    };
+    let lesson_b = LessonMeasurement {
+        title: "B".to_string(),
+        display: measure_display(&[], &[]),
+        spoken: None,
+        soft_fail_cues: Vec::new(),
+        integrity: measure_cue_integrity(&cue_pairs(&[("9", "Trời hôm nay đẹp.")])),
+    };
+    let aggregate = aggregate_lessons(&[lesson_a, lesson_b]);
+    assert_eq!(aggregate.integrity.cues, 3);
+    assert_eq!(aggregate.integrity.terminal_count, 2);
+    assert_eq!(aggregate.integrity.cut_count, 1);
+    assert_eq!(aggregate.integrity.cut_rate, 1.0 / 3.0);
+    assert_eq!(aggregate.integrity.cut_cue_ids, vec!["1".to_string()]);
+    assert_eq!(aggregate.integrity.sentence_groups, 2);
+}
+
+#[test]
+fn lesson_and_aggregate_json_without_integrity_deserialize_to_default() {
+    let recorded = LessonMeasurement {
+        title: "old".to_string(),
+        display: measure_display(&[], &[translated("Xin chào.")]),
+        spoken: None,
+        soft_fail_cues: vec![1],
+        integrity: measure_cue_integrity(&cue_pairs(&[("1", "Xin chào.")])),
+    };
+    let mut value = serde_json::to_value(&recorded).expect("serialize lesson");
+    value.as_object_mut().expect("object").remove("integrity");
+    let back: LessonMeasurement =
+        serde_json::from_value(value).expect("old sidecar without integrity parses");
+    assert_eq!(back.integrity, Default::default());
+
+    let aggregate = aggregate_lessons(&[recorded]);
+    let mut value = serde_json::to_value(&aggregate).expect("serialize aggregate");
+    value.as_object_mut().expect("object").remove("integrity");
+    let back_agg: video_dubber::measurement::AggregateMeasurement =
+        serde_json::from_value(value).expect("old aggregate without integrity parses");
+    assert_eq!(back_agg.integrity, Default::default());
+}
+
+#[test]
+fn cue_integrity_entries_measure_srt_entries_by_index_and_skip_empty_cues() {
+    let entries = vec![
+        entry(7, 0, 1000, "Tôi đã ăn cơm."),
+        entry(8, 1000, 2000, "   "),
+        entry(9, 2000, 3000, "Rồi tôi uống nước."),
+    ];
+    let report = measure_cue_integrity_entries(&entries);
+    assert_eq!(report.cues, 3);
+    assert_eq!(report.terminal_count, 2);
+    assert_eq!(report.sentence_groups, 2);
+    let ids: Vec<&str> = report.boundaries.iter().map(|b| b.cue_id.as_str()).collect();
+    assert_eq!(ids, vec!["7", "9"]);
 }

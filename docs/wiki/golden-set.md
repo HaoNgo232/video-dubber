@@ -80,3 +80,10 @@ and same source zips produce a byte-identical file (verified by SHA-256).
   a hard error naming the missing cues, never a silent regeneration. Frozen
   runs skip brief generation: lessons report `brief_generated: false` and
   the glossary/term-consistency signals come back empty.
+- Listen-first cue integrity (ticket 08, 2026-12-22): every arm report
+  carries additive `integrity` (terminal/open/cut counts and rates,
+  `cut_cue_ids`, per-cue boundary rules, sentence-group closure), measured
+  per lesson then merged. Frozen runs produce the same fields with zero
+  translator calls. Definitions, rules, and the prosody limitation live in
+  [Translation Measurement Suite](translation-measurement-suite.md),
+  ticket 08 section.

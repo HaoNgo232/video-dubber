@@ -20,6 +20,136 @@ On 2026-12-21, the user decided to adopt the 18-check suite in [subtitle transla
   cue (allowed window vs produced audio duration at speed 1.0, before
   client-side speed-up), closing the ticket-04 follow-up.
 
+## Ticket 08 listen-first cue integrity (2026-12-22)
+
+On 2026-12-22 the user set the listen-first standard: narration quality is
+judged by whether a viewer follows it by listening alone, without staring
+at subtitles. A cue boundary that cuts mid-phrase and jumps to a new cue is
+the defect this check exists to catch. Semantic translation quality stays
+model-dependent and out of scope here; delivery completeness is the scope.
+
+Priority rationale (2026-12-22, from the AI dubbing systems research):
+listen-first wins over completeness of wording when the two conflict under
+timing pressure — the ElevenLabs timing-fit finding is to break at clauses
+so the voice starts on time and shorten the first element rather than
+delay the whole cue. Speed-up stays a last resort (YouTube and HeyGen
+findings). This ticket changes no budget or repair behavior; it only
+measures.
+
+The boundary classes adopt the published BBC Subtitle Guidelines v1.2.5 /
+Netflix Vietnamese Timed Text Guide alignment rules instead of any
+fixed-window behavior: clause boundaries first, then major phrases, never
+split mid-phrase or inside a noun phrase, one contained sentence per
+speaker line, and ellipsis only for pauses of 2 seconds or more. The
+mapping is direct: `sentence_terminal` closes one contained sentence
+group; `open_continuation` is an allowed clause or major-phrase join;
+`mid_phrase_cut` is the banned split. The Vietnamese dangling-token rules
+below stay as the detectors under that naming: a cue ending on a
+classifier or determiner ends inside a noun phrase, and a cue ending on a
+preposition, a governed negation or auxiliary, or mid-number cuts a phrase
+in half.
+
+The text-side metric is pure and deterministic (`measure_cue_integrity` in
+`src/measurement.rs`, no model calls). It takes the ordered Displayed Text
+cues of one run and classifies every non-empty cue by its ending:
+
+- `sentence_terminal` — the cue ends a sentence.
+- `open_continuation` — the next cue completes the thought. Allowed, but
+  recorded as an open join.
+- `mid_phrase_cut` — the cue ends mid-phrase. This is the defect.
+
+Heuristic rules, in priority order. Terminal punctuation wins first, then
+the strong dangling-token cut rules, then open-continuation signals, then a
+fallback. When unsure, a cue is classified `open_continuation`, never a cut
+invented by the heuristic.
+
+- `terminal_punctuation`: ends in `.`, `!`, or `?`, optionally followed by
+  a closing quote or bracket.
+- `dangling_classifier` (cut): last token is a classifier or determiner —
+  `cái, con, chiếc, quyển, cuốn, cây, quả, trái, bộ, đôi, tờ, trang, một,
+  các, những, mọi, mỗi, vài, mấy`.
+- `dangling_preposition` (cut): last token is a preposition — `trong,
+  trên, dưới, của, cho, với, tại, từ, đến, về, bên, cạnh, trước, sau,
+  giữa, qua, theo, bằng, nhờ, vào, ra, lên, xuống, ở`.
+- `dangling_negation_auxiliary` (cut): last token is a negation or
+  auxiliary separated from what it governs — `không, chưa, đừng, sẽ, đã,
+  đang, được, bị, phải, cần, muốn`.
+- `mid_number_unit` (cut): last token is `mươi` (a tens compound cannot end
+  there), or a numeric last token whose next cue opens with a unit or scale
+  token (`kg, kilôgam, gam, km, cm, mm, ml, lít, mét, nghìn, ngàn, triệu,
+  tỷ, trăm, mươi, lẻ, đồng, đô, usd, vnd, phần, tuổi, ngày, năm, tháng,
+  giờ, phút, giây`, and full forms of the same), or a scale token (`trăm,
+  nghìn, ngàn, triệu, tỷ`) after a number whose next cue continues the
+  number.
+- `trailing_conjunction` (open): last token is `và, nhưng, mà, vì, nên,
+  rồi, thì, khi, nếu, để, hoặc, hay, còn`.
+- `trailing_subordinator` (open): last token is `rằng` or `là`.
+- `trailing_comparative` (open): last token is `hơn` or `như`.
+- `trailing_comma` (open): ends in `,`.
+- `trailing_clause_punctuation` (open): ends in `;`, `:`, or `—`.
+- `trailing_ellipsis` (open): ends in `…` or `...`. Checked before
+  terminal punctuation, so an ellipsis never closes a group. Ellipsis is
+  display-only: the Spoken Text renders this pause as a comma or a pause,
+  never voiced as "chấm chấm". No spoken-text derivation currently converts
+  the marker, so this is the stated rule the metric records against, not
+  yet an enforced transform. The
+  2-second minimum-pause rule for ellipsis is a timing property; this
+  text-only metric records the open join and cannot verify the pause
+  length.
+- `unterminated_tail` (open, fallback): none of the above matched.
+
+Sentence groups are formed in cue order and close only on a
+`sentence_terminal` cue. A group still open at the end of the run is
+reported in `unclosed_groups` with its cue ids in
+`unclosed_group_cue_ids`; `sentence_groups` counts closed groups. Empty
+cues count in `cues` but are not classified, and rates use classified cues
+as the denominator.
+
+Surfaced additively, with serde defaults so older JSON still parses:
+`LessonMeasurement.integrity` in the lesson sidecar (written by the engine
+over the translated entries, and recomputed from the translated SRT by
+`measure_lesson_files`), `AggregateMeasurement.integrity` merged across
+lessons, and `ArmReport.integrity` per golden arm A/B/C (measured per
+lesson, then merged; frozen `--golden-texts` runs produce the same fields
+with zero translator calls). Each report carries terminal/open/cut counts
+and rates, `cut_cue_ids`, per-cue `boundaries` with rule names, and the
+sentence-group counts above. It gates nothing yet; it reports.
+
+Limitations, honestly:
+
+- This is a last-token heuristic, not a syntax parse. Multi-syllable
+  phrases match only on their final token.
+- Known false positives without terminal punctuation: an elliptical
+  complete ending (`một` as "one", final `được` in "là được"). A trailing
+  period makes the cue terminal before any cut rule applies.
+- An abbreviation ending in `.` counts as terminal.
+- Token matching is exact after lowercasing and punctuation trimming. No
+  diacritic folding, so unaccented or differently normalized text matches
+  fewer rules and falls back to `open_continuation`.
+- Audio prosody is not measured. `UtteranceFitSample` carries no cue ids,
+  no cue text, and no utterance start time, it is per merged utterance
+  rather than per cue, and its `after_silence_ms` is internal-silence
+  compression inside one utterance. Source SRT gaps exist in the display
+  timings but are source timing, not synthesized pause, so they are not
+  used as a pause proxy. The exact future data needed: per utterance, the
+  cue ids it realizes, its start time, its audible end time (hence the
+  trailing silence before the next utterance), and a prosody-reset signal
+  such as end-of-utterance F0. Per-cue synthesis tending to sound
+  sentence-final is the known risk that data would expose; text alone
+  cannot.
+
+Named follow-up, deliberately not in ticket 08 (2026-12-22): gate
+`merge_short_entries_for_tts` (`src/engine.rs`, the 2000/1000/12000 ms
+merge gates) on weak boundaries plus same-speaker. The research treats
+merge-for-TTS across weak boundaries as the prosody mitigation, and a
+sentence-final boundary must never merge. Today the merge crosses
+sentence-terminal boundaries too, and `SrtEntry` (`src/srt.rs`) carries no
+speaker field, so the same-speaker half needs a data-model extension
+(speaker parsed onto the entry), not a small condition. The follow-up:
+carry speaker on `SrtEntry`, merge only when the previous cue is not
+`sentence_terminal` under this classifier and the speaker matches. Ticket
+08 stays measurement-first and changes no synthesis behavior.
+
 ## Related pages and sources
 
 - [Dubbing Quality Decisions](dubbing-quality-decisions.md)

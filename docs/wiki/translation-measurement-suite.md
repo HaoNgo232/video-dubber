@@ -90,9 +90,9 @@ invented by the heuristic.
 - `trailing_ellipsis` (open): ends in `…` or `...`. Checked before
   terminal punctuation, so an ellipsis never closes a group. Ellipsis is
   display-only: the Spoken Text renders this pause as a comma or a pause,
-  never voiced as "chấm chấm". No spoken-text derivation currently converts
-  the marker, so this is the stated rule the metric records against, not
-  yet an enforced transform. The
+  never voiced as "chấm chấm". Spoken-text derivation converts the marker
+  to a comma pause, so TTS never voices a literal ellipsis while Displayed
+  Text keeps it. The
   2-second minimum-pause rule for ellipsis is a timing property; this
   text-only metric records the open join and cannot verify the pause
   length.

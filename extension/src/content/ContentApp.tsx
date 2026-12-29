@@ -64,7 +64,8 @@ export default function ContentApp() {
       video: HTMLVideoElement | null,
       cuesList: ScheduledCue[],
       currentMs: number,
-      dubbingEnabled: boolean
+      dubbingEnabled: boolean,
+      audioEnabled: boolean
     ): ScheduledCue | null => {
       if (!video) {
         setActiveCue(null)
@@ -75,15 +76,26 @@ export default function ContentApp() {
       const nextCue =
         activeIndex >= 0 && activeIndex + 1 < cuesList.length ? cuesList[activeIndex + 1] : null
       setActiveCue(active)
-      if (dubbingEnabled && active && !active.translated_text) {
+      const missingTranslation = active && !active.translated_text
+      const missingAudio = active && audioEnabled && !active.audioData && !active.error
+      if (dubbingEnabled && active && (missingTranslation || missingAudio)) {
         if (!video.paused) {
           pausedForBufferingRef.current = true
           video.pause()
           logEvent('info', 'ContentApp', `paused for buffering at cue ${active.id}`)
         }
-        const readyCount = cuesList.filter((c) => Boolean(c.translated_text)).length
-        setStatusText(`Đang dịch & tạo giọng (${readyCount}/${cuesList.length} câu)…`)
-      } else if (dubbingEnabled && (!active || active.translated_text)) {
+        if (missingAudio) {
+          void schedulerRef.current?.updatePlayhead(currentMs)
+        }
+        const readyCount = cuesList.filter(
+          (c) => Boolean(c.translated_text) && (!audioEnabled || Boolean(c.audioData) || Boolean(c.error))
+        ).length
+        setStatusText(
+          audioEnabled
+            ? `Preparing audio (${readyCount}/${cuesList.length})…`
+            : `Translating subtitles (${readyCount}/${cuesList.length})…`
+        )
+      } else if (dubbingEnabled && !missingTranslation && !missingAudio) {
         if (pausedForBufferingRef.current) {
           pausedForBufferingRef.current = false
           logEvent('info', 'ContentApp', `resumed from buffering at cue ${active?.id ?? 'none'}`)
@@ -99,7 +111,7 @@ export default function ContentApp() {
         videoTimeMs: currentMs,
         videoPaused: video.paused,
         videoPlaybackRate: video.playbackRate,
-        enabled: dubbingEnabled,
+        enabled: audioEnabled,
         setVideoPlaybackRate: (rate) => {
           if (Math.abs(video.playbackRate - rate) >= 0.001) {
             video.playbackRate = rate
@@ -162,6 +174,7 @@ export default function ContentApp() {
           videoId,
           targetLang: activeSettings.targetLang,
           cues: sourceCues,
+          synthesizeEnabled: activeSettings.voiceEnabled,
           cache: cacheRef.current,
           dubBatch: async (payload, signal) => {
             if (signal.aborted) {
@@ -195,7 +208,14 @@ export default function ContentApp() {
             const video = getYouTubeVideoElement()
             if (video) {
               const currentMs = Math.round(video.currentTime * 1000)
-              syncPlaybackState(video, updated, currentMs, activeSettings.dubbingEnabled)
+              const liveSettings = settingsRef.current
+              syncPlaybackState(
+                video,
+                updated,
+                currentMs,
+                liveSettings.dubbingEnabled,
+                liveSettings.dubbingEnabled && liveSettings.voiceEnabled
+              )
             }
           },
           onError: () => {
@@ -304,19 +324,21 @@ export default function ContentApp() {
 
     const syncToVideo = () => {
       const currentMs = Math.round(video.currentTime * 1000)
-      syncPlaybackState(video, cuesRef.current, currentMs, settings.dubbingEnabled)
-      if (settings.dubbingEnabled) {
+      const s = settingsRef.current
+      syncPlaybackState(video, cuesRef.current, currentMs, s.dubbingEnabled, s.dubbingEnabled && s.voiceEnabled)
+      if (s.dubbingEnabled) {
         void schedulerRef.current?.updatePlayhead(currentMs)
       }
     }
 
     const onSeeked = () => {
       const currentMs = Math.round(video.currentTime * 1000)
+      const s = settingsRef.current
       player.handleSeek()
-      if (settings.dubbingEnabled) {
+      if (s.dubbingEnabled) {
         void schedulerRef.current?.seek(currentMs)
       }
-      syncPlaybackState(video, cuesRef.current, currentMs, settings.dubbingEnabled)
+      syncPlaybackState(video, cuesRef.current, currentMs, s.dubbingEnabled, s.dubbingEnabled && s.voiceEnabled)
     }
 
     syncToVideo()
@@ -337,7 +359,24 @@ export default function ContentApp() {
         playerRef.current = null
       }
     }
-  }, [videoEl, settings.dubbingEnabled, syncPlaybackState])
+  }, [videoEl, syncPlaybackState])
+
+  useEffect(() => {
+    schedulerRef.current?.setSynthesizeEnabled(settings.voiceEnabled)
+    if (settings.dubbingEnabled) {
+      const video = getYouTubeVideoElement()
+      if (video) {
+        const currentMs = Math.round(video.currentTime * 1000)
+        syncPlaybackState(
+          video,
+          cuesRef.current,
+          currentMs,
+          settings.dubbingEnabled,
+          settings.dubbingEnabled && settings.voiceEnabled
+        )
+      }
+    }
+  }, [settings.voiceEnabled, settings.dubbingEnabled, syncPlaybackState])
 
   useEffect(() => {
     const STYLE_ID = 'vd-hide-yt-captions-style'

@@ -236,4 +236,23 @@ describe('DubbingScheduler', () => {
     )
     expect(scheduler.getCueById('c1')?.translated_text).toBe('Dùng Claude API')
   })
+
+  it('translates but never synthesizes when voice is muted', async () => {
+    const requests: DubBatchRequest[] = []
+    const scheduler = new DubbingScheduler({
+      videoId: 'vid-muted',
+      targetLang: 'vi',
+      cues: makeCues(3, 10_000),
+      synthesizeEnabled: false,
+      dubBatch: async (req) => {
+        requests.push(req)
+        return makeFakeResponse(req)
+      },
+      cancel: vi.fn(async () => undefined)
+    })
+
+    await scheduler.updatePlayhead(0)
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => !r.synthesize)).toBe(true)
+  })
 })

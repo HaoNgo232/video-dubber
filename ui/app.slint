@@ -269,6 +269,10 @@ export component AppWindow inherits Window {
                         clicked => { root.active-tab = 1; }
                     }
                     Button {
+                        text: "Thử lại";
+                        clicked => { root.check-env-clicked(); }
+                    }
+                    Button {
                         text: "Ẩn";
                         clicked => { root.env-warning = ""; }
                     }

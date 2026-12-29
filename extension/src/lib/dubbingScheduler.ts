@@ -28,6 +28,7 @@ export interface DubbingSchedulerOptions {
   translateLookaheadMs?: number
   pastGraceMs?: number
   maxBatchSize?: number
+  synthesizeEnabled?: boolean
   cache?: OpfsAudioCache | null
   initialTtsModel?: string | null
   dubBatch: (request: DubBatchRequest, signal: AbortSignal) => Promise<DubBatchResponse>
@@ -56,6 +57,7 @@ export class DubbingScheduler {
   private readonly pastGraceMs: number
   private readonly maxBatchSize: number
   private readonly cache: OpfsAudioCache | null
+  private synthesizeEnabled: boolean
   private activeTtsModel: string | null
   private readonly dubBatch: DubbingSchedulerOptions['dubBatch']
   private readonly cancel: DubbingSchedulerOptions['cancel']
@@ -83,6 +85,7 @@ export class DubbingScheduler {
     this.pastGraceMs = options.pastGraceMs ?? DEFAULT_PAST_GRACE_MS
     this.maxBatchSize = options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE
     this.cache = options.cache ?? null
+    this.synthesizeEnabled = options.synthesizeEnabled ?? true
     this.activeTtsModel = options.initialTtsModel ?? null
     this.dubBatch = options.dubBatch
     this.cancel = options.cancel
@@ -114,6 +117,10 @@ export class DubbingScheduler {
     return idx === undefined ? null : {...this.cueStates[idx]}
   }
 
+  setSynthesizeEnabled(enabled: boolean): void {
+    this.synthesizeEnabled = enabled
+  }
+
   async updatePlayhead(currentTimeMs: number): Promise<void> {
     if (this.disposed) return
 
@@ -131,6 +138,13 @@ export class DubbingScheduler {
 
       if (src.end_ms < minTimeMs) continue
       if (src.start_ms > translateEndMs) break
+
+      if (!this.synthesizeEnabled) {
+        if (!state.translated_text && !this.inFlightTranslate.has(src.id)) {
+          translateCandidates.push(src)
+        }
+        continue
+      }
 
       const inSynthWindow = src.start_ms <= synthEndMs
       if (inSynthWindow) {

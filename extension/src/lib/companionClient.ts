@@ -41,6 +41,25 @@ export interface DubBatchCueResult {
   audio_base64: string | null
   audio_mime: string | null
   error: string | null
+  soft_fail?: boolean
+}
+
+export interface SpokenFitReport {
+  utterances: number
+  fits_at_1_0: number
+  fit_at_1_0_rate: number
+  fits_after_silence: number
+  after_silence_fit_rate: number
+  atempo_applied_count: number
+  speed_factor_mean: number | null
+  speed_factor_p95: number | null
+  speed_factor_max: number | null
+  speed_factor_samples: number[]
+  speed_factor_over_1_4_count: number
+  overflow_after_cap_count: number
+  overflow_after_cap_rate: number
+  truncated_count: number
+  truncated_rate: number
 }
 
 export interface DubBatchResponse {
@@ -49,6 +68,7 @@ export interface DubBatchResponse {
   active_tts_model: string
   cancelled: boolean
   cues: DubBatchCueResult[]
+  spoken_fit?: SpokenFitReport | null
 }
 
 export interface CancelRequest {

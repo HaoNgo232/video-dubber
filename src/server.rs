@@ -1,10 +1,17 @@
 use crate::adapters::{HybridTranscriber, YtDlpDownloader};
-use crate::engine::{sanitize_tts_text, synthesize_tts_with_fallback, translate_batch_with_retry};
-use crate::seams::{
-    AppConfig, MediaAudioDownloader, NoopTranscriber, Transcriber, Translator, TtsEngine,
-    TtsProviderMode,
+use crate::engine::{
+    allowed_window_ms, budgets_for_entries, count_syllables, critic_pass, derive_spoken_text,
+    make_translation_brief, parse_brief_terminology, repair_over_budget, soft_fail_cue_indexes,
+    BudgetRepair, sanitize_tts_text, synthesize_tts_with_fallback,
+    translate_batch_with_retry_and_budgets, wav_duration_secs, BRIEF_OPENING_CUES,
+    DEFAULT_SYLLABLES_PER_SEC,
 };
-use crate::srt::SrtEntry;
+use crate::measurement::{measure_spoken_fit, SpokenFitReport, UtteranceFitSample};
+use crate::seams::{
+    AppConfig, MediaAudioDownloader, NoopTranscriber, SyllableRateCache, Transcriber,
+    Translator, TtsEngine, TtsProviderMode,
+};
+use crate::srt::{extract_speaker_prefix, normalize_speaker_key, SrtEntry};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -68,11 +75,15 @@ pub struct DubBatchCueInput {
     pub translated_text: Option<String>,
     #[serde(default)]
     pub tts_text: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DubBatchRequest {
     pub video_id: String,
+    #[serde(default)]
+    pub title: String,
     #[serde(default)]
     pub request_id: Option<String>,
     #[serde(default = "default_target_lang")]
@@ -106,6 +117,9 @@ pub struct DubBatchCueResult {
     pub audio_base64: Option<String>,
     pub audio_mime: Option<String>,
     pub error: Option<String>,
+    /// True when this cue stayed over its spoken budget after repair and
+    /// the critic pass (soft-fail: full wording kept on purpose).
+    pub soft_fail: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +129,10 @@ pub struct DubBatchResponse {
     pub active_tts_model: String,
     pub cancelled: bool,
     pub cues: Vec<DubBatchCueResult>,
+    /// Spoken-fit samples recorded from this batch's synthesized audio
+    /// (absent when nothing was synthesized). Soft signal only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spoken_fit: Option<SpokenFitReport>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -133,6 +151,8 @@ pub struct TranscribeCueOutput {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,6 +190,7 @@ struct ServerState {
     transcriber_available: bool,
     shutdown: Arc<AtomicBool>,
     active_requests: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
+    syllable_rates: SyllableRateCache,
 }
 
 pub struct CompanionServer {
@@ -222,6 +243,7 @@ impl CompanionServer {
             transcriber_available,
             shutdown: shutdown.clone(),
             active_requests: Mutex::new(HashMap::new()),
+            syllable_rates: SyllableRateCache::new(),
         });
 
         let accept_thread = std::thread::spawn(move || {
@@ -503,7 +525,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
 
     let _watcher = spawn_disconnect_watcher(stream, cancel_flag.clone(), state.shutdown.clone());
 
-    let mut translated_pairs: Vec<(Option<String>, Option<String>)> = req
+    let mut translated_pairs: Vec<(Option<String>, Option<String>, bool)> = req
         .cues
         .iter()
         .map(|c| {
@@ -517,7 +539,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                 .as_ref()
                 .filter(|s| !s.trim().is_empty())
                 .cloned();
-            (tr, tts)
+            (tr, tts, false)
         })
         .collect();
 
@@ -535,10 +557,31 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                     end_ms: c.end_ms,
                     text: c.text.clone(),
                     tts_text: None,
+                    speaker: c
+                        .speaker
+                        .as_deref()
+                        .and_then(normalize_speaker_key)
+                        .or_else(|| extract_speaker_prefix(&c.text)),
                 },
             )
         })
         .collect();
+
+    let brief = if to_translate.is_empty() {
+        None
+    } else {
+        let opening: Vec<SrtEntry> = to_translate
+            .iter()
+            .take(BRIEF_OPENING_CUES)
+            .map(|(_, e)| e.clone())
+            .collect();
+        make_translation_brief(
+            state.translator.as_ref(),
+            &state.cfg,
+            &req.title,
+            &opening,
+        )
+    };
 
     let mut cancelled = false;
     for chunk in to_translate.chunks(30) {
@@ -547,16 +590,59 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
             break;
         }
         let entries: Vec<SrtEntry> = chunk.iter().map(|(_, e)| e.clone()).collect();
-        match translate_batch_with_retry(
+        let syllables_per_sec = state
+            .syllable_rates
+            .rate_for(&state.cfg.tts_model, DEFAULT_SYLLABLES_PER_SEC);
+        let budgets = budgets_for_entries(&entries, syllables_per_sec);
+        match translate_batch_with_retry_and_budgets(
             state.translator.as_ref(),
             &state.cfg,
             &entries,
+            brief.as_deref(),
+            &budgets,
             200,
             &cancel_flag,
         ) {
-            Ok(out) => {
+            Ok(mut out) => {
+                let repair_ctx = BudgetRepair {
+                    translator: state.translator.as_ref(),
+                    cfg: &state.cfg,
+                    brief: brief.as_deref(),
+                    source: &entries,
+                    budgets: &budgets,
+                    cancel_flag: &cancel_flag,
+                };
+                repair_over_budget(
+                    &repair_ctx,
+                    &mut out,
+                    &mut |msg| {
+                        log_companion_event(
+                            "INFO",
+                            "/api/dub-batch",
+                            200,
+                            started.elapsed().as_millis(),
+                            msg,
+                        )
+                    },
+                );
+                critic_pass(
+                    &repair_ctx,
+                    &mut out,
+                    &mut |msg| {
+                        log_companion_event(
+                            "INFO",
+                            "/api/dub-batch",
+                            200,
+                            started.elapsed().as_millis(),
+                            msg,
+                        )
+                    },
+                );
+                let soft_fail_indexes: std::collections::HashSet<usize> =
+                    soft_fail_cue_indexes(&out, &budgets).into_iter().collect();
                 for ((idx, _), tr) in chunk.iter().zip(out) {
-                    translated_pairs[*idx] = (Some(tr.text), tr.tts_text);
+                    let soft_fail = soft_fail_indexes.contains(&tr.index);
+                    translated_pairs[*idx] = (Some(tr.text), tr.tts_text, soft_fail);
                 }
             }
             Err((status, err)) => {
@@ -568,6 +654,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                         active_tts_model: state.cfg.tts_model.clone(),
                         cancelled: true,
                         cues: Vec::new(),
+                        spoken_fit: None,
                     };
                     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
                     write_json_response(stream, 200, "OK", &json);
@@ -582,9 +669,38 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
     }
 
     let mut active_tts_model = state.cfg.tts_model.clone();
+    // Same derivation policy as the desktop path, applied again at synthesis
+    // so client-supplied spoken text cannot voice raw English spelling.
+    let brief_terms: Vec<crate::engine::BriefTerm> = brief
+        .as_deref()
+        .map(parse_brief_terminology)
+        .unwrap_or_default();
+    let window_entries: Vec<SrtEntry> = req
+        .cues
+        .iter()
+        .enumerate()
+        .map(|(i, c)| SrtEntry {
+            index: i + 1,
+            start_ms: c.start_ms,
+            end_ms: c.end_ms,
+            text: c.text.clone(),
+            tts_text: None,
+            speaker: c
+                .speaker
+                .as_deref()
+                .and_then(normalize_speaker_key)
+                .or_else(|| extract_speaker_prefix(&c.text)),
+        })
+        .collect();
+    let windows: Vec<u64> = (0..window_entries.len())
+        .map(|i| allowed_window_ms(&window_entries, i))
+        .collect();
+    let mut fit_samples: Vec<UtteranceFitSample> = Vec::new();
     let mut cues = Vec::with_capacity(translated_pairs.len());
     if !cancelled {
-        for (input, (tr_text, tts_text)) in req.cues.into_iter().zip(translated_pairs) {
+        for (pos, (input, (tr_text, tts_text, soft_fail))) in
+            req.cues.into_iter().zip(translated_pairs).enumerate()
+        {
             let tr_text = tr_text.unwrap_or_default();
             if cancel_flag.load(Ordering::Relaxed) || state.shutdown.load(Ordering::Relaxed) {
                 cancelled = true;
@@ -595,8 +711,8 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
             let mut cue_error = None;
 
             if req.synthesize {
-                let spoken_source = tts_text.as_deref().unwrap_or(&tr_text);
-                let clean_text = sanitize_tts_text(spoken_source);
+                let spoken_source = derive_spoken_text(&tr_text, tts_text.as_deref(), &brief_terms);
+                let clean_text = sanitize_tts_text(&spoken_source);
                 if !clean_text.is_empty() {
                     match synthesize_tts_with_fallback(
                         state.tts.as_ref(),
@@ -608,6 +724,31 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                         &mut |_| {},
                     ) {
                         Ok(bytes) => {
+                            if let Some(secs) = wav_duration_secs(&bytes) {
+                                state.syllable_rates.record(
+                                    &state.cfg.tts_model,
+                                    count_syllables(&clean_text) as f64,
+                                    secs,
+                                );
+                                let allowed_ms =
+                                    windows.get(pos).copied().unwrap_or(200) as f64;
+                                let duration_ms = secs * 1000.0;
+                                fit_samples.push(UtteranceFitSample {
+                                    allowed_ms,
+                                    raw_trimmed_ms: duration_ms,
+                                    after_silence_ms: duration_ms,
+                                    speed_factor_applied: 1.0,
+                                    final_ms: duration_ms,
+                                    written_ms: duration_ms,
+                                    max_speed: state.cfg.max_speed.clamp(1.0, 1.5) as f64,
+                                    cue_ids: Vec::new(),
+                                    start_ms: 0.0,
+                                    audible_end_ms: 0.0,
+                                    trailing_silence_ms: None,
+                                    boundary_kind: None,
+                                    f0_fall_semitones: None,
+                                });
+                            }
                             audio_mime = Some(detect_audio_mime(&bytes).to_string());
                             audio_base64 = Some(encode_base64(&bytes));
                         }
@@ -632,6 +773,7 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
                 audio_base64,
                 audio_mime,
                 error: cue_error,
+                soft_fail,
             });
         }
     }
@@ -639,19 +781,33 @@ fn handle_dub_batch(stream: &mut TcpStream, body_bytes: &[u8], state: &ServerSta
     drop(_watcher);
 
     let cue_count = cues.len();
+    let soft_fail_count = cues.iter().filter(|c| c.soft_fail).count();
+    let spoken_fit = if fit_samples.is_empty() {
+        None
+    } else {
+        Some(measure_spoken_fit(&fit_samples))
+    };
     let resp = DubBatchResponse {
         video_id: req.video_id,
         target_lang: req.target_lang,
         active_tts_model,
         cancelled,
         cues,
+        spoken_fit: spoken_fit.clone(),
+    };
+    let spoken_detail = match &spoken_fit {
+        Some(fit) => format!(
+            " spoken_fit={}/{} soft_fail={}",
+            fit.fits_at_1_0, fit.utterances, soft_fail_count
+        ),
+        None => format!(" soft_fail={}", soft_fail_count),
     };
     log_companion_event(
         "INFO",
         "/api/dub-batch",
         200,
         started.elapsed().as_millis(),
-        &format!("cues={} cancelled={}", cue_count, cancelled),
+        &format!("cues={} cancelled={}{}", cue_count, cancelled, spoken_detail),
     );
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
     write_json_response(stream, 200, "OK", &json);
@@ -796,6 +952,7 @@ fn handle_transcribe_url(stream: &mut TcpStream, body_bytes: &[u8], state: &Serv
                         start_ms: e.start_ms,
                         end_ms: e.end_ms,
                         text: e.text,
+                        speaker: e.speaker,
                     })
                     .collect();
                 let resp = TranscribeUrlResponse {

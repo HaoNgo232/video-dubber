@@ -1,6 +1,8 @@
+use crate::engine::protected_tokens;
 use crate::seams::{
-    AppConfig, AudioProcessor, EnvCheckReport, HttpError, LessonItem, MediaAudioDownloader,
-    Transcriber, Translator, TtsEngine, TtsProviderMode,
+    normalized_base_url, AppConfig, AudioProcessor, CriticFinding, CriticRequest, EnvCheckReport,
+    GuidedRetranslationRequest, HttpError, LessonItem, MediaAudioDownloader, RepairRequest,
+    RepairStage, Transcriber, Translator, TtsEngine, TtsProviderMode, UtteranceBudget,
 };
 use crate::srt::{is_valid_audio_artifact, is_valid_srt_artifact, parse_srt_str, SrtEntry};
 use reqwest::blocking::Client;
@@ -25,7 +27,7 @@ use tungstenite::Message;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn apply_no_window(cmd: &mut Command) {
+pub(crate) fn apply_no_window(cmd: &mut Command) {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
@@ -45,6 +47,267 @@ struct BatchOutputLine {
     tts_text: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct BudgetBatchInputLine {
+    id: usize,
+    text: String,
+    window_ms: u64,
+    display_chars: usize,
+    spoken_syllables: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct RepairInputLine {
+    id: usize,
+    source: String,
+    draft_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_tts_text: Option<String>,
+    window_ms: u64,
+    spoken_syllables: usize,
+    must_keep: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CriticInputLine {
+    id: usize,
+    source: String,
+    draft_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_tts_text: Option<String>,
+    flags: Vec<String>,
+    window_ms: u64,
+    spoken_syllables: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct GuidedInputLine {
+    id: usize,
+    source: String,
+    draft_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_tts_text: Option<String>,
+    hint: String,
+    must_keep: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CriticOutputLine {
+    id: usize,
+    category: String,
+    evidence: String,
+    hint: String,
+}
+
+fn brief_block(brief: Option<&str>) -> String {
+    match brief {
+        Some(b) if !b.trim().is_empty() => {
+            format!("\nTRANSLATION BRIEF (apply to every line below):\n{}\n", b.trim())
+        }
+        _ => String::new(),
+    }
+}
+
+fn build_critic_prompt(brief: Option<&str>, requests: &[CriticRequest]) -> String {
+    let lines: Vec<CriticInputLine> = requests
+        .iter()
+        .enumerate()
+        .map(|(i, req)| CriticInputLine {
+            id: i + 1,
+            source: req.source_text.clone(),
+            draft_text: req.draft.text.clone(),
+            draft_tts_text: req
+                .draft
+                .tts_text
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            flags: req.flags.iter().map(|f| f.as_str().to_string()).collect(),
+            window_ms: req.budget.window_ms,
+            spoken_syllables: req.budget.spoken_syllables,
+        })
+        .collect();
+    format!(
+        "You are a skeptical critic auditing flagged Vietnamese dub lines against their English source. Audit ONLY the lines below and ONLY the categories listed in each line's \"flags\" (over_budget, dropped_never_drop, terminology, respelling).\nRules:\n- Default to no defect. Report a defect only when you can quote the exact offending text: \"evidence\" must copy a verbatim substring of that line's source, draft_text, or draft_tts_text.\n- \"hint\" is a single one-line correction hint for the translator (no line breaks).\n- Return ONLY a valid JSON array of objects with keys \"id\", \"category\", \"evidence\", and \"hint\", matching the exact count ({}) and order. Return [] when no flagged line has a confirmed defect.\n{}\nLines to audit:\n{}",
+        requests.len(),
+        brief_block(brief),
+        serde_json::to_string(&lines).unwrap()
+    )
+}
+
+fn build_guided_prompt(brief: Option<&str>, requests: &[GuidedRetranslationRequest]) -> String {
+    let lines: Vec<GuidedInputLine> = requests
+        .iter()
+        .enumerate()
+        .map(|(i, req)| GuidedInputLine {
+            id: i + 1,
+            source: req.source_text.clone(),
+            draft_text: req.draft.text.clone(),
+            draft_tts_text: req
+                .draft
+                .tts_text
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            hint: req.hint.clone(),
+            must_keep: protected_tokens(&req.source_text, &req.draft),
+        })
+        .collect();
+    format!(
+        "Rewrite each Vietnamese dub line below, applying its one-line \"hint\" exactly once.\nRules:\n- \"text\" is the displayed subtitle: keep every meaning in full, keep English technical terms, product names, and acronyms in their original English spelling, and never drop any \"must_keep\" item (negations, numbers, names).\n- \"tts_text\" is the same sentence for speech: phonetically respell every English word left in the draft (e.g. Docker -> Đóc-cơ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai) so a Vietnamese-only TTS voice reads it naturally. Omit \"tts_text\" only when the line needs no respelling and no shortening.\n- Return ONLY a valid JSON array of objects with keys \"id\", \"text\", and \"tts_text\", matching the exact count ({}) and order.\n{}\nLines to rewrite:\n{}",
+        requests.len(),
+        brief_block(brief),
+        serde_json::to_string(&lines).unwrap()
+    )
+}
+
+fn parse_critic_output(content: &str, count: usize) -> Result<Vec<CriticFinding>, String> {
+    let cleaned = strip_code_fences(content);
+    let json_slice = match (cleaned.find('['), cleaned.rfind(']')) {
+        (Some(start), Some(end)) if start < end => &cleaned[start..=end],
+        _ => cleaned,
+    };
+    let parsed: Vec<CriticOutputLine> = serde_json::from_str(json_slice)
+        .map_err(|e| format!("Failed to parse critic JSON: {e}"))?;
+    let mut out = Vec::with_capacity(parsed.len());
+    for item in parsed {
+        if item.id < 1 || item.id > count {
+            return Err(format!(
+                "Out-of-range critic id {} in response (expected 1..={count})",
+                item.id
+            ));
+        }
+        out.push(CriticFinding {
+            id: item.id,
+            category: item.category,
+            evidence: item.evidence,
+            hint: item.hint,
+        });
+    }
+    Ok(out)
+}
+
+fn build_batch_prompt(
+    cfg: &AppConfig,
+    cues: &[SrtEntry],
+    brief: Option<&str>,
+    budgets: Option<&[UtteranceBudget]>,
+) -> String {
+    let batch_input_json = match budgets {
+        Some(budgets) if budgets.len() == cues.len() => {
+            let lines: Vec<BudgetBatchInputLine> = cues
+                .iter()
+                .enumerate()
+                .map(|(i, e)| BudgetBatchInputLine {
+                    id: i + 1,
+                    text: e.text.clone(),
+                    window_ms: budgets[i].window_ms,
+                    display_chars: budgets[i].display_chars,
+                    spoken_syllables: budgets[i].spoken_syllables,
+                })
+                .collect();
+            serde_json::to_string(&lines).unwrap()
+        }
+        _ => {
+            let lines: Vec<BatchInputLine> = cues
+                .iter()
+                .enumerate()
+                .map(|(i, e)| BatchInputLine {
+                    id: i + 1,
+                    text: e.text.clone(),
+                })
+                .collect();
+            serde_json::to_string(&lines).unwrap()
+        }
+    };
+
+    let edge_voice = cfg
+        .tts_model
+        .strip_prefix("edge-tts/")
+        .unwrap_or("vi-VN-NamMinhNeural");
+    let needs_vi_phonetic = AppConfig::tts_mode(&cfg.tts_model) == TtsProviderMode::EdgeTts
+        && edge_voice.to_ascii_lowercase().starts_with("vi-vn");
+
+    let budget_section = if budgets.is_some() {
+        "\nLength budgets: \"display_chars\" is a soft reading-speed signal for the displayed text — never cut meaning to meet it; the displayed text must preserve every meaning in full. \"spoken_syllables\" is the speaking budget for the spoken text (what gets read aloud in \"window_ms\" milliseconds); keep the spoken wording the same as the displayed text except for respelling foreign terms — a later repair step shortens it only if it overflows. Never drop negations, numbers, names, or anything the lesson hinges on; tighten phrasing instead of dropping meaning."
+    } else {
+        ""
+    };
+
+    let base_prompt = if needs_vi_phonetic {
+        format!(
+            "Translate the following video subtitle lines into natural Vietnamese suitable for voiceover dubbing, preserving every meaning in full. Return ONLY a valid JSON array of objects matching the exact count ({}) and order, with keys:\n- \"id\": integer line id\n- \"text\": Vietnamese subtitle for display, keeping English technical terms, product names, and acronyms in their original English spelling (e.g. Claude, API, Docker, workflow)\n- \"tts_text\": (only when \"text\" contains English words, product names, or acronyms) the same Vietnamese sentence where those English words/acronyms are phonetically respelled into Vietnamese syllables with hyphens so a Vietnamese-only TTS voice reads them naturally (e.g. Claude -> Clo-đờ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai, AI -> ây-ai, Docker -> Đóc-cơ). Omit \"tts_text\" if there are no English terms.{}\n\n{}",
+            cues.len(),
+            budget_section,
+            batch_input_json
+        )
+    } else {
+        format!(
+            "Translate the following video subtitle lines into natural Vietnamese suitable for voiceover dubbing, preserving every meaning in full (keep domain-specific and technical terms clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.{}\n\n{}",
+            cues.len(),
+            budget_section,
+            batch_input_json
+        )
+    };
+
+    match brief {
+        Some(b) if !b.trim().is_empty() => format!(
+            "TRANSLATION BRIEF (apply to every line below):\n{}\n\n{}",
+            b.trim(),
+            base_prompt
+        ),
+        _ => base_prompt,
+    }
+}
+
+fn parse_batch_output(content: &str, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
+    let cleaned = strip_code_fences(content);
+    let json_slice = match (cleaned.find('['), cleaned.rfind(']')) {
+        (Some(start), Some(end)) if start < end => &cleaned[start..=end],
+        _ => cleaned,
+    };
+    let parsed: Vec<BatchOutputLine> = serde_json::from_str(json_slice).map_err(|e| {
+        let mut end = cleaned.len().min(200);
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!(
+            "Failed to parse translated JSON: {} | raw: {}",
+            e,
+            &cleaned[..end]
+        )
+    })?;
+
+    let mut seen = vec![false; cues.len()];
+    let mut out = cues.to_vec();
+    for item in parsed {
+        if item.id < 1 || item.id > cues.len() {
+            return Err(format!(
+                "Out-of-range cue id {} in translation response (expected 1..={})",
+                item.id,
+                cues.len()
+            ));
+        }
+        if seen[item.id - 1] {
+            return Err(format!(
+                "Duplicate cue id {} in translation response",
+                item.id
+            ));
+        }
+        seen[item.id - 1] = true;
+        out[item.id - 1].text = item.text;
+        out[item.id - 1].tts_text = item
+            .tts_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if let Some(missing_idx) = seen.iter().position(|&s| !s) {
+        return Err(format!(
+            "Missing cue id {} in translation response",
+            missing_idx + 1
+        ));
+    }
+    Ok(out)
+}
+
 fn strip_code_fences(s: &str) -> &str {
     let s = s.trim();
     let s = s
@@ -62,55 +325,25 @@ pub struct HttpTranslator {
 impl HttpTranslator {
     pub fn new() -> Result<Self, String> {
         let client = Client::builder()
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(300))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self { client })
     }
 }
 
-impl Translator for HttpTranslator {
-    fn translate_batch(&self, cfg: &AppConfig, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
+impl HttpTranslator {
+    fn chat_text(&self, cfg: &AppConfig, system: &str, user: &str) -> Result<String, String> {
         let url = format!(
             "{}/v1/chat/completions",
-            cfg.ninerouter_url.trim_end_matches('/')
+            normalized_base_url(&cfg.ninerouter_url)
         );
-        let batch_input: Vec<BatchInputLine> = cues
-            .iter()
-            .enumerate()
-            .map(|(i, e)| BatchInputLine {
-                id: i + 1,
-                text: e.text.clone(),
-            })
-            .collect();
-
-        let edge_voice = cfg
-            .tts_model
-            .strip_prefix("edge-tts/")
-            .unwrap_or("vi-VN-NamMinhNeural");
-        let needs_vi_phonetic = AppConfig::tts_mode(&cfg.tts_model) == TtsProviderMode::EdgeTts
-            && edge_voice.to_ascii_lowercase().starts_with("vi-vn");
-
-        let prompt = if needs_vi_phonetic {
-            format!(
-                "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing. Return ONLY a valid JSON array of objects matching the exact count ({}) and order, with keys:\n- \"id\": integer line id\n- \"text\": Vietnamese subtitle for display, keeping English technical terms, product names, and acronyms in their original English spelling (e.g. Claude, API, Docker, workflow)\n- \"tts_text\": (only when \"text\" contains English words, product names, or acronyms) the same Vietnamese sentence where those English words/acronyms are phonetically respelled into Vietnamese syllables with hyphens so a Vietnamese-only TTS voice reads them naturally (e.g. Claude -> Clo-đờ, workflow -> uốc-phờ-lâu, API -> ây-pi-ai, AI -> ây-ai, Docker -> Đóc-cơ). Omit \"tts_text\" if there are no English terms.\n\n{}",
-                cues.len(),
-                serde_json::to_string(&batch_input).unwrap()
-            )
-        } else {
-            format!(
-                "Translate the following video subtitle lines into natural, concise Vietnamese suitable for voiceover dubbing (keep domain-specific and technical terms clear and natural). Return ONLY a valid JSON array of objects with keys \"id\" and \"text\", matching the exact count ({}) and order.\n\n{}",
-                cues.len(),
-                serde_json::to_string(&batch_input).unwrap()
-            )
-        };
-
-        let send_chat = |disable_reasoning: bool| -> Result<reqwest::blocking::Response, String> {
+        let send = |disable_reasoning: bool| -> Result<reqwest::blocking::Response, String> {
             let mut body = json!({
                 "model": cfg.chat_model,
                 "messages": [
-                    {"role": "system", "content": "You are a professional Vietnamese subtitle translator. Output valid JSON array only."},
-                    {"role": "user", "content": prompt}
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user}
                 ],
                 "temperature": 0.2,
                 "stream": false
@@ -123,14 +356,13 @@ impl Translator for HttpTranslator {
                 req = req.bearer_auth(cfg.ninerouter_key.trim());
             }
             req.send()
-                .map_err(|e| format!("LLM chat request failed: {}", e))
+                .map_err(|e| format!("LLM chat request failed: {:#}", e))
         };
 
-        let mut resp = send_chat(true)?;
+        let mut resp = send(true)?;
         if resp.status().as_u16() == 400 {
-            // Some models/providers reject reasoning_effort="none" (e.g. thinkingCanDisable=false)
             let err_txt = resp.text().unwrap_or_default();
-            let retry_resp = send_chat(false)?;
+            let retry_resp = send(false)?;
             if retry_resp.status().is_success() {
                 resp = retry_resp;
             } else {
@@ -147,62 +379,175 @@ impl Translator for HttpTranslator {
             let err_txt = resp.text().unwrap_or_default();
             return Err(format!("LLM chat HTTP {}: {}", status, err_txt));
         }
-
         let resp_json: serde_json::Value = resp
             .json()
-            .map_err(|e| format!("Invalid chat JSON response: {}", e))?;
-        let content = resp_json["choices"][0]["message"]["content"]
+            .map_err(|e| format!("Invalid chat JSON response: {:#}", e))?;
+        resp_json["choices"][0]["message"]["content"]
             .as_str()
-            .ok_or_else(|| "Missing choices[0].message.content in chat response".to_string())?;
-
-        let cleaned = strip_code_fences(content);
-        let json_slice = match (cleaned.find('['), cleaned.rfind(']')) {
-            (Some(start), Some(end)) if start < end => &cleaned[start..=end],
-            _ => cleaned,
-        };
-        let parsed: Vec<BatchOutputLine> = serde_json::from_str(json_slice).map_err(|e| {
-            let mut end = cleaned.len().min(200);
-            while !cleaned.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!(
-                "Failed to parse translated JSON: {} | raw: {}",
-                e,
-                &cleaned[..end]
-            )
-        })?;
-
-        let mut seen = vec![false; cues.len()];
-        let mut out = cues.to_vec();
-        for item in parsed {
-            if item.id < 1 || item.id > cues.len() {
-                return Err(format!(
-                    "Out-of-range cue id {} in translation response (expected 1..={})",
-                    item.id,
-                    cues.len()
-                ));
-            }
-            if seen[item.id - 1] {
-                return Err(format!(
-                    "Duplicate cue id {} in translation response",
-                    item.id
-                ));
-            }
-            seen[item.id - 1] = true;
-            out[item.id - 1].text = item.text;
-            out[item.id - 1].tts_text = item
-                .tts_text
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-        }
-        if let Some(missing_idx) = seen.iter().position(|&s| !s) {
-            return Err(format!(
-                "Missing cue id {} in translation response",
-                missing_idx + 1
-            ));
-        }
-        Ok(out)
+            .map(|s| s.to_string())
+            .ok_or_else(|| "Missing choices[0].message.content in chat response".to_string())
     }
+}
+
+impl Translator for HttpTranslator {
+    fn translate_batch(&self, cfg: &AppConfig, cues: &[SrtEntry]) -> Result<Vec<SrtEntry>, String> {
+        self.translate_batch_with_brief(cfg, cues, None)
+    }
+
+    fn generate_brief(
+        &self,
+        cfg: &AppConfig,
+        title: &str,
+        opening_cues: &[SrtEntry],
+    ) -> Result<String, String> {
+        if title.trim().is_empty() && opening_cues.is_empty() {
+            return Err("Translation Brief needs a title or opening cues".to_string());
+        }
+        let mut opening = String::new();
+        for (i, cue) in opening_cues.iter().enumerate() {
+            let _ = writeln!(opening, "{}. {}", i + 1, cue.text.trim());
+        }
+        let prompt = format!(
+            "Write a Translation Brief for dubbing this video into natural Vietnamese voice-over.\nTitle: {}\nOpening subtitle lines (English):\n{}\nReturn ONLY the brief as plain text with exactly these sections:\nStyle: register, tone, and audience in one or two sentences.\nTerminology: one line per recurring English term or name, formatted as \"English term -> displayed form | spoken respelling\" where the displayed form keeps the term readable on screen and the spoken respelling is how a Vietnamese-only TTS voice should pronounce it (hyphenated Vietnamese syllables). Only include terms that actually appear in the title or opening lines.\nNever drop: the meanings that must survive in every line (negations, numbers, names, and anything the lesson hinges on), as a short comma-separated list.",
+            title.trim(),
+            opening.trim_end()
+        );
+        let raw = self.chat_text(
+            cfg,
+            "You write short translation briefs for a Vietnamese dubbing translator. Output the brief only.",
+            &prompt,
+        )?;
+        let brief = strip_code_fences(&raw).trim().to_string();
+        if brief.is_empty() {
+            return Err("LLM returned an empty Translation Brief".to_string());
+        }
+        Ok(brief)
+    }
+
+    fn translate_batch_with_brief(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+        brief: Option<&str>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        let prompt = build_batch_prompt(cfg, cues, brief, None);
+        let raw = self.chat_text(
+            cfg,
+            "You are a professional Vietnamese subtitle translator. Output valid JSON array only.",
+            &prompt,
+        )?;
+        parse_batch_output(&raw, cues)
+    }
+
+    fn translate_batch_with_budgets(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+        brief: Option<&str>,
+        budgets: &[UtteranceBudget],
+    ) -> Result<Vec<SrtEntry>, String> {
+        let prompt = build_batch_prompt(cfg, cues, brief, Some(budgets));
+        let raw = self.chat_text(
+            cfg,
+            "You are a professional Vietnamese subtitle translator. Output valid JSON array only.",
+            &prompt,
+        )?;
+        parse_batch_output(&raw, cues)
+    }
+
+    fn repair_batch(
+        &self,
+        cfg: &AppConfig,
+        brief: Option<&str>,
+        requests: &[RepairRequest],
+    ) -> Result<Vec<SrtEntry>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stage_instruction = match requests[0].stage {
+            RepairStage::MinimalEdit => {
+                "Make the smallest edit that fits the budget: delete filler words and tighten phrasing, keeping the draft's sentence structure and wording as much as possible."
+            }
+            RepairStage::Rewrite => {
+                "You may rephrase the Vietnamese sentence from the source meaning, as long as every must_keep item survives and the line fits its budget."
+            }
+        };
+        let brief_block = match brief {
+            Some(b) if !b.trim().is_empty() => {
+                format!("\nTRANSLATION BRIEF (apply to every line below):\n{}\n", b.trim())
+            }
+            _ => String::new(),
+        };
+        let lines: Vec<RepairInputLine> = requests
+            .iter()
+            .enumerate()
+            .map(|(i, req)| RepairInputLine {
+                id: i + 1,
+                source: req.source_text.clone(),
+                draft_text: req.draft.text.clone(),
+                draft_tts_text: req
+                    .draft
+                    .tts_text
+                    .clone()
+                    .filter(|s| !s.trim().is_empty()),
+                window_ms: req.budget.window_ms,
+                spoken_syllables: req.budget.spoken_syllables,
+                must_keep: protected_tokens(&req.source_text, &req.draft),
+            })
+            .collect();
+        let prompt = format!(
+            "These Vietnamese dub lines are too long to speak inside their time window. Shorten only the spoken text of each line so it fits its \"spoken_syllables\" budget.\nRules:\n- {}\n- The displayed \"text\" is canonical: return it exactly unchanged. Put the shortened wording only in \"tts_text\", with foreign terms phonetically respelled as in \"draft_tts_text\" when present.\n- Never drop meaning in the spoken text: keep every item listed in \"must_keep\" (negations, numbers, names) and anything the lesson hinges on.\n- Return ONLY a valid JSON array of objects with keys \"id\", \"text\" (unchanged), and \"tts_text\" (the shortened spoken text), matching the exact count ({}) and order.\n{}\nLines to repair:\n{}",
+            stage_instruction,
+            requests.len(),
+            brief_block,
+            serde_json::to_string(&lines).unwrap()
+        );
+        let raw = self.chat_text(
+            cfg,
+            "You shorten Vietnamese dub lines to fit speaking time. Output valid JSON array only.",
+            &prompt,
+        )?;
+        let drafts: Vec<SrtEntry> = requests.iter().map(|r| r.draft.clone()).collect();
+        parse_batch_output(&raw, &drafts)
+    }
+
+    fn critique_batch(
+        &self,
+        cfg: &AppConfig,
+        brief: Option<&str>,
+        requests: &[CriticRequest],
+    ) -> Result<Vec<CriticFinding>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prompt = build_critic_prompt(brief, requests);
+        let raw = self.chat_text(
+            cfg,
+            "You are a skeptical critic of Vietnamese dub lines. Output valid JSON array only.",
+            &prompt,
+        )?;
+        parse_critic_output(&raw, requests.len())
+    }
+
+    fn guided_retranslate_batch(
+        &self,
+        cfg: &AppConfig,
+        brief: Option<&str>,
+        requests: &[GuidedRetranslationRequest],
+    ) -> Result<Vec<SrtEntry>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prompt = build_guided_prompt(brief, requests);
+        let raw = self.chat_text(
+            cfg,
+            "You rewrite Vietnamese dub lines from one-line correction hints. Output valid JSON array only.",
+            &prompt,
+        )?;
+        let drafts: Vec<SrtEntry> = requests.iter().map(|r| r.draft.clone()).collect();
+        parse_batch_output(&raw, &drafts)
+    }
+
 }
 
 const EDGE_TTS_TRUSTED_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
@@ -437,7 +782,7 @@ impl HttpTtsEngine {
     ) -> Result<Vec<u8>, HttpError> {
         let url = format!(
             "{}/v1/audio/speech",
-            cfg.effective_tts_url().trim_end_matches('/')
+            normalized_base_url(cfg.effective_tts_url())
         );
         let body = json!({
             "model": model,
@@ -1010,7 +1355,7 @@ pub fn check_environment_with_probes<F>(
 where
     F: FnMut(&str, Option<&str>) -> bool,
 {
-    let llm_base = cfg.ninerouter_url.trim().trim_end_matches('/');
+    let llm_base = normalized_base_url(cfg.ninerouter_url.trim());
     let llm_models_url = format!("{}/v1/models", llm_base);
     let ninerouter_ok = probe_http(&llm_models_url, Some(&cfg.ninerouter_key));
 
@@ -1257,7 +1602,7 @@ impl HybridTranscriber {
         } else {
             cfg.stt_model.trim()
         };
-        let endpoint = format!("{}/v1/audio/transcriptions", base_url.trim_end_matches('/'));
+        let endpoint = format!("{}/v1/audio/transcriptions", normalized_base_url(base_url));
 
         let mut last_err = String::new();
         for attempt in 0..3 {
@@ -1587,7 +1932,7 @@ pub fn fetch_ninerouter_models(url: &str, key: &str) -> Result<Vec<String>, Stri
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let endpoint = format!("{}/v1/models", url.trim_end_matches('/'));
+    let endpoint = format!("{}/v1/models", normalized_base_url(url));
     let mut req = client.get(&endpoint);
     if !key.trim().is_empty() {
         req = req.bearer_auth(key.trim());
@@ -1645,4 +1990,63 @@ pub fn fetch_ninerouter_models_with_retry(
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seams::{CriticKind, GuidedRetranslationRequest, UtteranceBudget};
+
+    fn draft(text: &str) -> SrtEntry {
+        SrtEntry {
+            index: 1,
+            start_ms: 0,
+            end_ms: 4000,
+            text: text.to_string(),
+            tts_text: None,
+            speaker: None,
+        }
+    }
+
+    #[test]
+    fn critic_prompt_defaults_to_no_defect_and_demands_quoted_evidence() {
+        let requests = vec![CriticRequest {
+            source_text: "I use Docker today".to_string(),
+            draft: draft("Tôi dùng Docker hôm nay"),
+            budget: UtteranceBudget {
+                window_ms: 4000,
+                display_chars: 84,
+                spoken_syllables: 18,
+            },
+            flags: vec![CriticKind::Respelling],
+        }];
+        let prompt = build_critic_prompt(None, &requests);
+        assert!(prompt.contains("Default to no defect"), "{prompt}");
+        assert!(prompt.contains("verbatim substring"), "{prompt}");
+        assert!(prompt.contains("respelling"), "{prompt}");
+    }
+
+    #[test]
+    fn critic_output_parses_findings_and_rejects_out_of_range_ids() {
+        let raw = r#"[{"id":1,"category":"respelling","evidence":"Docker","hint":"Respell Docker as Đóc-cơ"}]"#;
+        let findings = parse_critic_output(raw, 1).expect("valid critic output");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence, "Docker");
+        let bad = r#"[{"id":2,"category":"respelling","evidence":"Docker","hint":"x"}]"#;
+        assert!(parse_critic_output(bad, 1).is_err());
+    }
+
+    #[test]
+    fn guided_prompt_carries_hint_and_must_keep_items() {
+        let requests = vec![GuidedRetranslationRequest {
+            source_text: "Use 42 samples, do not drop Docker".to_string(),
+            draft: draft("Dùng mẫu hôm nay"),
+            hint: "Restore the number 42".to_string(),
+            flags: vec![CriticKind::DroppedNeverDrop],
+        }];
+        let prompt = build_guided_prompt(None, &requests);
+        assert!(prompt.contains("Restore the number 42"), "{prompt}");
+        assert!(prompt.contains("\"must_keep\""), "{prompt}");
+        assert!(prompt.contains("42"), "{prompt}");
+    }
 }

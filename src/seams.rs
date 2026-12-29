@@ -1,9 +1,10 @@
 use crate::srt::SrtEntry;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -69,6 +70,142 @@ fn default_companion_port() -> u16 {
     DEFAULT_COMPANION_PORT
 }
 
+/// Vietnamese adult displayed-subtitle reading speed (characters per second).
+pub const DISPLAY_CHARS_PER_SEC: f64 = 17.0;
+pub const DISPLAY_MAX_LINE_CHARS: usize = 42;
+pub const DISPLAY_MAX_LINES: usize = 2;
+
+/// Time and text budgets one translated Utterance must fit before synthesis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtteranceBudget {
+    pub window_ms: u64,
+    pub display_chars: usize,
+    pub spoken_syllables: usize,
+}
+
+impl UtteranceBudget {
+    pub fn for_window(window_ms: u64, syllables_per_sec: f64) -> Self {
+        let secs = window_ms as f64 / 1000.0;
+        let display_cap = (DISPLAY_MAX_LINE_CHARS * DISPLAY_MAX_LINES) as f64;
+        let display_chars = ((secs * DISPLAY_CHARS_PER_SEC).floor() as usize).min(display_cap as usize);
+        let spoken_syllables = ((secs * syllables_per_sec).floor() as usize).max(1);
+        Self {
+            window_ms,
+            display_chars,
+            spoken_syllables,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairStage {
+    MinimalEdit,
+    Rewrite,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepairRequest {
+    pub source_text: String,
+    pub draft: SrtEntry,
+    pub budget: UtteranceBudget,
+    pub stage: RepairStage,
+}
+
+/// Deterministic defect category flagged before the critic pass audits an
+/// utterance. The critic may only confirm categories that were flagged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CriticKind {
+    OverBudget,
+    DroppedNeverDrop,
+    Terminology,
+    Respelling,
+}
+
+impl CriticKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CriticKind::OverBudget => "over_budget",
+            CriticKind::DroppedNeverDrop => "dropped_never_drop",
+            CriticKind::Terminology => "terminology",
+            CriticKind::Respelling => "respelling",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "over_budget" | "budget" => Some(CriticKind::OverBudget),
+            "dropped_never_drop" | "dropped" | "never_drop" => Some(CriticKind::DroppedNeverDrop),
+            "terminology" | "glossary" => Some(CriticKind::Terminology),
+            "respelling" | "respell" | "spelling" => Some(CriticKind::Respelling),
+            _ => None,
+        }
+    }
+}
+
+/// One flagged utterance handed to the critic audit.
+#[derive(Debug, Clone)]
+pub struct CriticRequest {
+    pub source_text: String,
+    pub draft: SrtEntry,
+    pub budget: UtteranceBudget,
+    pub flags: Vec<CriticKind>,
+}
+
+/// One proposed defect from the critic audit. `id` is the 1-based position
+/// of the request inside the audited batch, `evidence` must quote concrete
+/// offending text from the cue, and `hint` is a one-line correction hint.
+#[derive(Debug, Clone)]
+pub struct CriticFinding {
+    pub id: usize,
+    pub category: String,
+    pub evidence: String,
+    pub hint: String,
+}
+
+/// One verified defect handed back for guided retranslation.
+#[derive(Debug, Clone)]
+pub struct GuidedRetranslationRequest {
+    pub source_text: String,
+    pub draft: SrtEntry,
+    pub hint: String,
+    pub flags: Vec<CriticKind>,
+}
+
+/// Measured speak rates (syllables/sec) per TTS voice, calibrated from this
+/// app's own synthesized utterances and reused for later budget checks.
+#[derive(Debug, Default)]
+pub struct SyllableRateCache {
+    totals: Mutex<HashMap<String, (f64, f64)>>,
+}
+
+impl SyllableRateCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, model: &str, syllables: f64, seconds: f64) {
+        if syllables <= 0.0 || seconds < 0.2 {
+            return;
+        }
+        let mut totals = self.totals.lock().unwrap();
+        let entry = totals.entry(model.to_string()).or_insert((0.0, 0.0));
+        entry.0 += syllables;
+        entry.1 += seconds;
+    }
+
+    pub fn rate_for(&self, model: &str, fallback: f64) -> f64 {
+        self.measured_rate(model).unwrap_or(fallback)
+    }
+
+    pub fn measured_rate(&self, model: &str) -> Option<f64> {
+        let totals = self.totals.lock().unwrap();
+        match totals.get(model) {
+            Some((syllables, seconds)) if *seconds > 0.0 => Some(syllables / seconds),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LessonStage {
     Pending,
@@ -126,6 +263,20 @@ impl Default for AppConfig {
             companion_enabled: false,
             start_on_windows_startup: false,
         }
+    }
+}
+
+/// Base URL with trailing slashes and one trailing `/v1` path segment removed,
+/// so callers can append their own `/v1/...` paths without doubling the segment.
+/// A `/v1` that is part of the host is left alone.
+pub fn normalized_base_url(base: &str) -> &str {
+    let trimmed = base.trim_end_matches('/');
+    let Some(stripped) = trimmed.strip_suffix("/v1") else {
+        return trimmed;
+    };
+    match trimmed.find("://") {
+        Some(scheme_end) if !trimmed[scheme_end + 3..].contains('/') => trimmed,
+        _ => stripped,
     }
 }
 
@@ -278,6 +429,61 @@ pub trait Translator: Sync {
         cfg: &AppConfig,
         cues: &[SrtEntry],
     ) -> Result<Vec<SrtEntry>, String>;
+
+    fn translate_batch_with_brief(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+        _brief: Option<&str>,
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.translate_batch(cfg, cues)
+    }
+
+    fn generate_brief(
+        &self,
+        _cfg: &AppConfig,
+        _title: &str,
+        _opening_cues: &[SrtEntry],
+    ) -> Result<String, String> {
+        Err("Translation Brief generation is not supported by this translator".to_string())
+    }
+
+    fn translate_batch_with_budgets(
+        &self,
+        cfg: &AppConfig,
+        cues: &[SrtEntry],
+        brief: Option<&str>,
+        _budgets: &[UtteranceBudget],
+    ) -> Result<Vec<SrtEntry>, String> {
+        self.translate_batch_with_brief(cfg, cues, brief)
+    }
+
+    fn repair_batch(
+        &self,
+        _cfg: &AppConfig,
+        _brief: Option<&str>,
+        _requests: &[RepairRequest],
+    ) -> Result<Vec<SrtEntry>, String> {
+        Err("budget repair is not supported by this translator".to_string())
+    }
+
+    fn critique_batch(
+        &self,
+        _cfg: &AppConfig,
+        _brief: Option<&str>,
+        _requests: &[CriticRequest],
+    ) -> Result<Vec<CriticFinding>, String> {
+        Err("critic pass is not supported by this translator".to_string())
+    }
+
+    fn guided_retranslate_batch(
+        &self,
+        _cfg: &AppConfig,
+        _brief: Option<&str>,
+        _requests: &[GuidedRetranslationRequest],
+    ) -> Result<Vec<SrtEntry>, String> {
+        Err("guided retranslation is not supported by this translator".to_string())
+    }
 }
 
 /// Seam 2: Speech synthesis provider.
@@ -366,4 +572,46 @@ pub fn check_preflight_api_key(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalized_base_url;
+
+    #[test]
+    fn normalized_base_url_keeps_origin_only_bases() {
+        assert_eq!(normalized_base_url("http://h"), "http://h");
+        assert_eq!(normalized_base_url("http://h/"), "http://h");
+        assert_eq!(
+            normalized_base_url("http://localhost:20128"),
+            "http://localhost:20128"
+        );
+    }
+
+    #[test]
+    fn normalized_base_url_strips_one_trailing_v1_segment() {
+        assert_eq!(
+            normalized_base_url("http://localhost:20128/v1"),
+            "http://localhost:20128"
+        );
+        assert_eq!(
+            normalized_base_url("http://localhost:20128/v1/"),
+            "http://localhost:20128"
+        );
+        assert_eq!(
+            normalized_base_url("http://localhost:20128/v1///"),
+            "http://localhost:20128"
+        );
+        assert_eq!(normalized_base_url("http://h/api/v1"), "http://h/api");
+        assert_eq!(normalized_base_url("http://h/v1/v1"), "http://h/v1");
+    }
+
+    #[test]
+    fn normalized_base_url_leaves_hosts_containing_v1_alone() {
+        assert_eq!(
+            normalized_base_url("http://v1.local:20128"),
+            "http://v1.local:20128"
+        );
+        assert_eq!(normalized_base_url("http://v1"), "http://v1");
+    }
 }
